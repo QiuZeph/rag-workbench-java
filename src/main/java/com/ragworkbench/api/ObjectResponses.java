@@ -1,5 +1,6 @@
 package com.ragworkbench.api;
 
+import com.ragworkbench.storage.object.StoredObjectMeta;
 import com.ragworkbench.storage.object.StoredObjectStream;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
@@ -16,16 +17,20 @@ final class ObjectResponses {
 
     private ObjectResponses() {}
 
-    static ResponseEntity<StreamingResponseBody> stream(StoredObjectStream object, String range) throws IOException {
-        long length = object.contentLength();
+    @FunctionalInterface
+    interface StreamOpener {
+        StoredObjectStream open() throws IOException;
+    }
+
+    static ResponseEntity<StreamingResponseBody> stream(StoredObjectMeta metadata, StreamOpener opener, String range) {
+        long length = metadata.contentLength();
         var headers = new HttpHeaders();
-        headers.setContentType(MediaType.parseMediaType(object.mime()));
+        headers.setContentType(MediaType.parseMediaType(metadata.mime()));
         headers.set("Accept-Ranges", "bytes");
         headers.set("X-Content-Type-Options", "nosniff");
         var selection = range == null || range.isEmpty() ? new Range(0, length - 1) : parse(range, length);
         boolean partial = range != null && !range.isEmpty();
         if (selection == null) {
-            object.close();
             headers.set("Content-Range", "bytes */" + length);
             return new ResponseEntity<>(null, headers, HttpStatus.REQUESTED_RANGE_NOT_SATISFIABLE);
         }
@@ -33,7 +38,7 @@ final class ObjectResponses {
         headers.setContentLength(count);
         if (partial) headers.set("Content-Range", "bytes " + selection.start() + "-" + selection.end() + "/" + length);
         StreamingResponseBody body = output -> {
-            try (object) {
+            try (var object = opener.open()) {
                 var input = object.input();
                 input.skipNBytes(selection.start());
                 var buffer = new byte[16_384];

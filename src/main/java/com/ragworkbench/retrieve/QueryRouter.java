@@ -55,20 +55,25 @@ public final class QueryRouter {
         RouteDecision rule = ruleRoute(query);
         if (rule != null) return rule;
         if (gateway == null) return FALLBACK;
+        var routeCancel = new CancellationToken();
+        int attemptTimeout = (int) Math.min(Integer.MAX_VALUE, Math.max(1L, timeoutMs) + 1_000L);
         var request = new GatewayRequest(Tier.FAST, List.of(
                 new Message("system", "分类问题。仅返回 JSON {intent: CONCEPT|FACT_LOOKUP|CHITCHAT, complexity: fast|balanced|premium, needsHyde: boolean, reason: string}。"),
-                new Message("user", query)), true, 100, ProviderHttp.json(FALLBACK), budget, rateLimited, timeoutMs);
-        try {
-            var data = ProviderHttp.read(cancel.within(timeoutMs, () -> gateway.complete(request, cancel)));
+                new Message("user", query)), true, 100, ProviderHttp.json(FALLBACK), budget, rateLimited, attemptTimeout);
+        try (var registration = cancel.onCancel(routeCancel::cancel)) {
+            var data = ProviderHttp.read(routeCancel.within(timeoutMs, () -> gateway.complete(request, routeCancel)));
             if (data == null || !data.path("needsHyde").isBoolean() || !data.path("reason").isTextual()) return FALLBACK;
             var intent = RouteIntent.fromValue(data.path("intent").asText(""));
             var complexity = ModelComplexity.fromValue(data.path("complexity").asText(""));
             return new RouteDecision(intent, intent == RouteIntent.CONCEPT && data.path("needsHyde").booleanValue(),
                     complexity, data.path("reason").textValue());
         } catch (IOException | TimeoutException ignored) {
+            routeCancel.cancel();
             cancel.throwIfCancelled();
         } catch (RuntimeException error) {
             ModelGateway.rethrowControlFailure(error, cancel);
+        } finally {
+            routeCancel.cancel();
         }
         return FALLBACK;
     }

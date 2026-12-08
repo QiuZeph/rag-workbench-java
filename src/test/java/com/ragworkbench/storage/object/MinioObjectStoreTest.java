@@ -2,9 +2,11 @@ package com.ragworkbench.storage.object;
 
 import com.ragworkbench.error.RagException;
 import io.minio.BucketExistsArgs;
+import io.minio.GetObjectArgs;
 import io.minio.MinioClient;
 import io.minio.PutObjectArgs;
 import io.minio.StatObjectArgs;
+import io.minio.StatObjectResponse;
 import io.minio.errors.ErrorResponseException;
 import io.minio.messages.ErrorResponse;
 import org.junit.jupiter.api.Test;
@@ -75,6 +77,20 @@ class MinioObjectStoreTest {
         when(minio.statObject(any(StatObjectArgs.class))).thenThrow(error);
         assertThatThrownBy(() -> new MinioObjectStore(minio, "workbench").openStream("doc/original"))
                 .isInstanceOfSatisfying(RagException.class, e -> assertThat(e.status().value()).isEqualTo(404));
+        verify(minio, never()).getObject(any(GetObjectArgs.class));
+    }
+
+    @Test
+    void statReadsOnlyMetadataWithoutOpeningAnObject() throws Exception {
+        var minio = mock(MinioClient.class);
+        var metadata = mock(StatObjectResponse.class);
+        when(metadata.size()).thenReturn(37L);
+        when(minio.statObject(any(StatObjectArgs.class))).thenReturn(metadata);
+        var store = new MinioObjectStore(minio, "workbench");
+        assertThat(store.stat("doc/original")).isEqualTo(new StoredObjectMeta("doc/original", "application/octet-stream", 37, null));
+        when(metadata.contentType()).thenReturn("application/pdf");
+        assertThat(store.stat("doc/original")).isEqualTo(new StoredObjectMeta("doc/original", "application/pdf", 37, null));
+        verify(minio, never()).getObject(any(GetObjectArgs.class));
     }
 
     private static final class GeneratedInput extends InputStream {

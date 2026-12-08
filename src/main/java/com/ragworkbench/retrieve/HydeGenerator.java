@@ -37,11 +37,11 @@ public final class HydeGenerator {
 
     public static String hypothetical(String query, ModelGateway gateway, CacheService cache, EvalBudget budget,
                                       CancellationToken cancel) {
-        return hypothetical(query, gateway, cache, budget, cancel, false);
+        return hypothetical(query, gateway, cache, budget, cancel, false, null);
     }
 
     static String hypothetical(String query, ModelGateway gateway, CacheService cache, EvalBudget budget,
-                               CancellationToken cancel, boolean rateLimited) {
+                               CancellationToken cancel, boolean rateLimited, Integer timeoutMs) {
         cancel.throwIfCancelled();
         if (cache != null) {
             try {
@@ -54,7 +54,7 @@ public final class HydeGenerator {
         }
         String doc = gateway.complete(new GatewayRequest(Tier.FAST, List.of(
                 new Message("system", "为检索写一段假设性说明，涵盖用户问题的关键词和专业术语。它不是真实证据。"),
-                new Message("user", query)), false, 180, query, budget, rateLimited, null), cancel);
+                new Message("user", query)), false, 180, query, budget, rateLimited, timeoutMs), cancel);
         if (cache != null && !doc.isBlank()) {
             try {
                 cancel.throwIfCancelled();

@@ -17,15 +17,18 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
 
 import java.time.Clock;
+import java.time.Duration;
 import java.util.*;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static com.ragworkbench.Phase1Fixtures.JSON;
 import static com.ragworkbench.Phase3Fixtures.*;
 import static org.assertj.core.api.Assertions.*;
+import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.*;
 
@@ -159,6 +162,101 @@ class HybridRetrievalServiceTest {
         assertThatThrownBy(() -> cancelling.retrieve(request(QUERY, null, true, true), noCache, cancelled))
                 .isInstanceOf(CancellationException.class);
         Thread.interrupted();
+    }
+
+    @Test
+    void hydeTimeoutPreservesOriginalRecall() throws Exception {
+        var hit = search("baseline", "allowed", .7, QUERY);
+        when(store.searchBm25(anyString(), any())).thenReturn(List.of(hit));
+        when(store.searchVector(any(), any())).thenReturn(List.of(hit));
+        var interrupted = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var child = new AtomicReference<CancellationToken>();
+        var service = service(repository, texts -> {
+            if (texts.getFirst().equals("hypothetical")) {
+                try {
+                    release.await();
+                } catch (InterruptedException e) {
+                    interrupted.countDown();
+                    Thread.currentThread().interrupt();
+                    throw new CancellationException();
+                }
+            }
+            return List.of(new float[]{1});
+        }, (call, sink, token) -> {
+            child.set(token);
+            assertThat(call.timeoutMs()).isPositive().isLessThanOrEqualTo(800);
+            return new ModelBackend.Result("hypothetical", 1, 1);
+        });
+        var options = new RetrievalOptions(null, false, false, false, 800, false, null, null, false, true, null, false);
+        try {
+            var result = assertTimeoutPreemptively(Duration.ofSeconds(3),
+                    () -> service.retrieve(request(QUERY, null, true, false), options, cancel));
+            assertThat(interrupted.await(2, TimeUnit.SECONDS)).isTrue();
+            assertThat(cancel.isCancelled()).isFalse();
+            assertThat(child.get()).isNotSameAs(cancel);
+            assertThat(child.get().isCancelled()).isTrue();
+            assertThat(result.hydeRollback()).isTrue();
+            assertThat(result.hydeDoc().get()).isEqualTo("hypothetical");
+            assertThat(result.hydeTop()).isEmpty();
+            for (var hits : List.of(result.bm25Top(), result.vectorTop(), result.finalTop())) {
+                assertThat(hits).extracting(RetrieveHit::chunkId).containsExactly("baseline");
+            }
+        } finally {
+            release.countDown();
+        }
+    }
+
+    @Test
+    void bypassCacheAlsoSkipsHydeCache() {
+        cache.setHyde(QUERY, "cached hypothetical");
+        cache = spy(cache);
+        var hit = search("baseline", "allowed", .7, QUERY);
+        when(store.searchBm25(anyString(), any())).thenReturn(List.of(hit));
+        when(store.searchVector(any(), any())).thenReturn(List.of(hit));
+        var service = service(repository, texts -> List.of(new float[]{1}),
+                (call, sink, token) -> new ModelBackend.Result("fresh hypothetical", 1, 1));
+        var result = service.retrieve(request(QUERY, null, true, false), cancel);
+        assertThat(result.hydeDoc().get()).isEqualTo("fresh hypothetical");
+        verify(cache, never()).getHyde(anyString());
+        verify(cache, never()).setHyde(anyString(), anyString());
+    }
+
+    @Test
+    void parallelRecallHonorsOverallDeadline() throws Exception {
+        var started = new CountDownLatch(2);
+        var interrupted = new CountDownLatch(2);
+        var release = new CountDownLatch(1);
+        java.util.function.Supplier<List<SearchHit>> stall = () -> {
+            started.countDown();
+            try {
+                release.await();
+                return List.of();
+            } catch (InterruptedException e) {
+                interrupted.countDown();
+                Thread.currentThread().interrupt();
+                throw new CancellationException();
+            }
+        };
+        when(store.searchBm25(anyString(), any())).thenAnswer(call -> stall.get());
+        when(store.searchVector(any(), any())).thenAnswer(call -> stall.get());
+        var config = properties(RagMode.MOCK);
+        var service = new HybridRetrievalService(repository, store, cache, texts -> List.of(new float[]{1}),
+                new RerankClient(config, null, meters), new ModelGateway(config, ignored -> {}, meters, null),
+                config, JSON, meters, 500);
+        try {
+            assertTimeoutPreemptively(Duration.ofSeconds(3), () ->
+                    assertThatThrownBy(() -> service.retrieve(request("VX-204", null, true, false), cancel))
+                            .isInstanceOfSatisfying(RagException.class, error -> {
+                                assertThat(error.status().value()).isEqualTo(504);
+                                assertThat(error.detail().code()).isEqualTo("RETRIEVAL_TIMEOUT");
+                                assertThat(error.detail().retryable()).isTrue();
+                            }));
+            assertThat(started.getCount()).isZero();
+            assertThat(interrupted.await(2, TimeUnit.SECONDS)).isTrue();
+        } finally {
+            release.countDown();
+        }
     }
 
     @ParameterizedTest

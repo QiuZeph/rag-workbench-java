@@ -219,8 +219,8 @@ public final class ModelGateway implements LlmTextClient {
                 if (closed) throw new CancellationException("Model attempt ended");
                 cancel.throwIfCancelled();
                 emitted = true;
+                sink.accept(delta);
             }
-            sink.accept(delta);
         }
 
         private synchronized void close() { closed = true; }

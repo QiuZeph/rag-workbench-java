@@ -47,13 +47,24 @@ public class MinioObjectStore implements ObjectStore {
     }
 
     @Override
-    public StoredObjectStream openStream(String key) throws IOException {
+    public StoredObjectMeta stat(String key) throws IOException {
         ObjectStore.safeKey(key);
         try {
             var stat = client.statObject(StatObjectArgs.builder().bucket(bucket).object(key).build());
-            var input = client.getObject(GetObjectArgs.builder().bucket(bucket).object(key).build());
             String mime = stat.contentType() == null ? "application/octet-stream" : stat.contentType();
-            return new StoredObjectStream(mime, stat.size(), input);
+            return new StoredObjectMeta(key, mime, stat.size(), null);
+        } catch (Exception e) {
+            if (isMissing(e)) throw RagException.notFound("文件");
+            throw storageFailure(e);
+        }
+    }
+
+    @Override
+    public StoredObjectStream openStream(String key) throws IOException {
+        var meta = stat(key);
+        try {
+            var input = client.getObject(GetObjectArgs.builder().bucket(bucket).object(key).build());
+            return new StoredObjectStream(meta.mime(), meta.contentLength(), input);
         } catch (Exception e) {
             if (isMissing(e)) throw RagException.notFound("文件");
             throw storageFailure(e);

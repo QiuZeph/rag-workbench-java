@@ -1,6 +1,7 @@
 package com.ragworkbench.generate;
 
 import com.ragworkbench.contract.*;
+import com.ragworkbench.error.RagException;
 import com.ragworkbench.generate.CitationParser.CitedSentence;
 import com.ragworkbench.provider.*;
 import com.ragworkbench.retrieve.HybridRetrievalService;
@@ -8,14 +9,21 @@ import com.ragworkbench.retrieve.RetrievalOptions;
 import com.ragworkbench.storage.cache.MockDistributedLock;
 import com.ragworkbench.storage.repo.MockRepository;
 import com.ragworkbench.storage.repo.Repository;
+import com.ragworkbench.storage.repo.SessionRecord;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.openapitools.jackson.nullable.JsonNullable;
 
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static com.ragworkbench.Phase1Fixtures.JSON;
 import static com.ragworkbench.Phase3Fixtures.*;
@@ -120,6 +128,7 @@ class GenerationAndVerifyTest {
     void crossRoleAndDepartmentFollowupsCannotReadPreviousTurnsOrCitationText() {
         var config = properties(RagMode.MOCK);
         var repo = new MockRepository(JSON);
+        repo.insertDocument(doc("doc", DocumentStatus.INDEXED, 2, 1, "ops", List.of("manager")));
         var retrieve = mock(HybridRetrievalService.class);
         when(retrieve.retrieve(any(), any(RetrievalOptions.class), any())).thenAnswer(call -> {
             RetrieveRequest request = call.getArgument(0);
@@ -138,6 +147,8 @@ class GenerationAndVerifyTest {
         chat.stream(chatRequest(sessionId, "它呢", "reader", "sales"), otherDept::add, new CancellationToken());
         assertThat(((ChatEvent.Meta) otherDept.getFirst()).resolvedQuery()).isEqualTo("它呢");
         assertThat(chat.requireSession(sessionId).scopeTurnCount()).isEqualTo(2);
+        assertThat(chat.requireSession(sessionId).state().turns()).extracting(SessionTurn::text)
+                .containsExactly("它呢", AnswerVerifier.REFUSAL);
         assertThat(chat.requireSession(sessionId).state().lastCitations()).isEmpty();
     }
 
@@ -145,6 +156,7 @@ class GenerationAndVerifyTest {
     void abortDuringStreamingLeavesNoPartialTurn() {
         var config = properties(RagMode.MOCK);
         var repo = new MockRepository(JSON);
+        repo.insertDocument(doc("doc", DocumentStatus.INDEXED, 2, 1, "ops", List.of("all")));
         var retrieve = mock(HybridRetrievalService.class);
         when(retrieve.retrieve(any(), any(RetrievalOptions.class), any())).thenReturn(result("问题",
                 List.of(hit("a", 2, "第一句话足够长可以在后续 token 到达之前输出。第二句还在生成。", null, .9, 1))));
@@ -181,6 +193,497 @@ class GenerationAndVerifyTest {
         assertThat(refusal.answer()).isEqualTo(AnswerVerifier.REFUSAL);
         assertThat(refusal.verification().gates().g4Semantic()).isEqualTo(GateResult.SKIPPED);
         verifyNoInteractions(repo, gateway);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"revoked", "deleted", "archived", "version", "department", "older-turn"})
+    void sameScopeHistoryRejectsRevokedDocument(String change) {
+        var repo = indexedRepository();
+        var gateway = mock(ModelGateway.class);
+        var first = hit("a", 2, "保密轴承校准值", null, .9, 1);
+        var current = new RetrieveHit("b", "current", "Current.pdf", 1, first.kind(), "公开维护规程", null,
+                first.positions(), first.headingPath(), first.scores());
+        repo.insertDocument(doc("current", DocumentStatus.INDEXED, 1, 1, "ops", List.of("reader")));
+        var retrieve = mock(HybridRetrievalService.class);
+        when(retrieve.retrieve(any(), any(RetrievalOptions.class), any())).thenAnswer(call -> {
+            RetrieveRequest input = call.getArgument(0);
+            return result(input.query(), switch (input.query()) {
+                case "初始问题" -> List.of(first);
+                case "无关的第二个完整问题" -> List.of();
+                default -> List.of(current);
+            });
+        });
+        var prompts = new ArrayList<String>();
+        when(gateway.stream(any(), any(), any())).thenAnswer(call -> {
+            GatewayRequest input = call.getArgument(0);
+            prompts.add(input.messages().getLast().content());
+            call.<java.util.function.Consumer<String>>getArgument(1).accept(input.mockResponse());
+            return input.mockResponse();
+        });
+        var chat = chat(repo, retrieve, gateway);
+        String id = chat.createSession(null, null).sessionId();
+        assertThat(stream(chat, chatRequest(id, "初始问题", "reader", "ops")))
+                .anyMatch(event -> event instanceof ChatEvent.Citations cited && cited.items().size() == 1);
+        if ("older-turn".equals(change)) {
+            stream(chat, chatRequest(id, "无关的第二个完整问题", "reader", "ops"));
+            assertThat(chat.requireSession(id).state().lastCitations()).isEmpty();
+        }
+        switch (change) {
+            case "deleted" -> repo.deleteDocument("doc");
+            case "archived" -> repo.saveDocument(doc("doc", DocumentStatus.ARCHIVED, 2, 2, "ops", List.of("reader")));
+            case "version" -> repo.saveDocument(doc("doc", DocumentStatus.INDEXED, 3, 2, "ops", List.of("reader")));
+            case "department" -> repo.saveDocument(doc("doc", DocumentStatus.INDEXED, 2, 2, "sales", List.of("reader")));
+            default -> repo.saveDocument(doc("doc", DocumentStatus.INDEXED, 2, 2, "ops", List.of("manager")));
+        }
+        assertThat(chat.requireSession(id, ChatService.accessScope("reader", "ops")).state().turns()).isEmpty();
+        assertThat(chat.requireSession(id, ChatService.accessScope("reader", "ops")).state().lastCitations()).isEmpty();
+        prompts.clear();
+        var followup = "older-turn".equals(change) ? "它呢" : "第1条是什么意思";
+        var events = stream(chat, chatRequest(id, followup, "reader", "ops"));
+        assertThat(((ChatEvent.Meta) events.getFirst()).resolvedQuery()).isEqualTo(followup);
+        assertThat(prompts).singleElement().asString().contains(followup)
+                .doesNotContain("Manual.pdf", "保密轴承校准值", "初始问题");
+        assertThat(chat.requireSession(id).state().turns()).extracting(SessionTurn::text)
+                .containsExactly(followup, "公开维护规程[1]。");
+        verify(gateway, never()).complete(any(GatewayRequest.class), any());
+    }
+
+    @Test
+    void inheritedExplicitDocIdsAllowArchivedHistoryUntilTheScopeIsCleared() {
+        var repo = indexedRepository();
+        var gateway = mock(ModelGateway.class);
+        when(gateway.stream(any(), any(), any())).thenAnswer(call -> {
+            GatewayRequest request = call.getArgument(0);
+            call.<java.util.function.Consumer<String>>getArgument(1).accept(request.mockResponse());
+            return request.mockResponse();
+        });
+        var retrieve = mock(HybridRetrievalService.class);
+        when(retrieve.retrieve(any(), any(RetrievalOptions.class), any())).thenAnswer(call -> {
+            RetrieveRequest input = call.getArgument(0);
+            return result(input.query(), input.docIds() == null ? List.of()
+                    : List.of(hit("a", 2, "限定版本正文", null, .9, 1)));
+        });
+        var chat = chat(repo, retrieve, gateway);
+        String id = chat.createSession(null, List.of("doc")).sessionId();
+        stream(chat, chatRequest(id, "问题", "reader", "ops"));
+        repo.saveDocument(doc("doc", DocumentStatus.ARCHIVED, 2, 2, "ops", List.of("reader")));
+        var followup = stream(chat, chatRequest(id, "第1条是什么意思", "reader", "ops"));
+        assertThat(((ChatEvent.Meta) followup.getFirst()).resolvedQuery()).contains("限定版本正文");
+        assertThat(chat.requireSession(id).state().turns()).hasSize(4);
+        var session = chat.requireSession(id);
+        var state = session.state();
+        var populated = new SessionState(id, state.turns(), state.resolvedQuery(), Map.of("entity", "限定版本正文"),
+                state.filters(), state.lastCitations(), new SessionState.HydeCache("旧查询", "限定版本正文", 1));
+        repo.saveSession(new SessionRecord(session.title(), session.createdAt(), session.updatedAt(), populated,
+                session.accessScope(), session.scopeTurnCount()));
+
+        var cleared = stream(chat, chatRequest(id, "全部文档 第1条是什么意思", "reader", "ops"));
+        assertThat(((ChatEvent.Meta) cleared.getFirst()).resolvedQuery()).isEqualTo("全部文档 第1条是什么意思");
+        var saved = chat.requireSession(id).state();
+        assertThat(saved.entities()).isEmpty();
+        assertThat(saved.hydeCache()).isNull();
+        assertThat(saved.lastCitations()).isEmpty();
+        assertThat(saved.turns()).hasSize(2);
+    }
+
+    @Test
+    void historyRevokedDuringRetrievalNeverReachesMetaOrGenerationPrompt() {
+        var repo = indexedRepository();
+        var gateway = mock(ModelGateway.class);
+        var historical = hit("old", 2, "受限历史", null, .9, 1);
+        var current = new RetrieveHit("current", "public-doc", "Public.pdf", 1, historical.kind(), "公开材料", null,
+                historical.positions(), historical.headingPath(), historical.scores());
+        repo.insertDocument(doc("public-doc", DocumentStatus.INDEXED, 1, 1, "ops", List.of("reader")));
+        when(gateway.stream(any(), any(), any())).thenAnswer(call -> {
+            call.<java.util.function.Consumer<String>>getArgument(1).accept("受限历史[1]。");
+            return "受限历史[1]。";
+        });
+        var retrieve = mock(HybridRetrievalService.class);
+        when(retrieve.retrieve(any(), any(RetrievalOptions.class), any())).thenAnswer(call -> {
+            RetrieveRequest input = call.getArgument(0);
+            if (input.query().equals("第一轮")) return result(input.query(), List.of(historical));
+            repo.deleteDocument("doc");
+            return result(input.query(), List.of(current));
+        });
+        var chat = chat(repo, retrieve, gateway);
+        String id = chat.createSession(null, null).sessionId();
+        stream(chat, chatRequest(id, "第一轮", "reader", "ops"));
+        var followup = stream(chat, chatRequest(id, "第1条是什么意思", "reader", "ops"));
+        assertThat(((ChatEvent.Meta) followup.getFirst()).resolvedQuery()).isEqualTo("第1条是什么意思");
+        assertThat(followup).filteredOn(ChatEvent.Error.class::isInstance).singleElement().satisfies(event ->
+                assertThat(((ChatEvent.Error) event).code()).isEqualTo("RETRIEVAL_CORPUS_CHANGED"));
+        verify(gateway, times(1)).stream(any(), any(), any());
+        assertThat(chat.requireSession(id).state().turns()).hasSize(2);
+    }
+
+    @Test
+    void scopedDetailAndListExcludeLegacyMixedScopeTurns() {
+        var repo = indexedRepository();
+        var chat = chat(repo, retrievalWith(List.of()), mock(ModelGateway.class));
+        var turns = List.of(new SessionTurn(SessionRole.USER, "foreign", null, 1),
+                new SessionTurn(SessionRole.ASSISTANT, "foreign answer", null, 1),
+                new SessionTurn(SessionRole.USER, "current", null, 2),
+                new SessionTurn(SessionRole.ASSISTANT, "current answer", null, 2));
+        String scope = ChatService.accessScope("reader", "ops");
+        var state = new SessionState("legacy", turns, "current", Map.of(), new SessionFilters(null, null, null), List.of(), null);
+        repo.saveSession(new SessionRecord("legacy", 1, 2, state, scope, 2));
+        assertThat(chat.requireSession("legacy", scope).state().turns()).containsExactlyElementsOf(turns.subList(2, 4));
+        assertThat(chat.listSessions(scope)).singleElement().satisfies(summary -> assertThat(summary.turnCount()).isEqualTo(1));
+        assertThat(chat.requireSession("legacy").state().turns()).containsExactlyElementsOf(turns);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void aclRevokedDuringGenerationStopsOutput(boolean streaming) {
+        var repo = indexedRepository();
+        var gateway = mock(ModelGateway.class);
+        var retrieve = retrievalWith(List.of(hit("a", 2, "受限正文", null, .9, 1)));
+        var chat = chat(repo, retrieve, gateway);
+        Runnable revoke = () -> repo.saveDocument(doc("doc", DocumentStatus.INDEXED, 2, 2, "ops", List.of("manager")));
+        if (streaming) {
+            when(gateway.stream(any(), any(), any())).thenAnswer(call -> {
+                revoke.run();
+                call.<java.util.function.Consumer<String>>getArgument(1).accept("受限正文[1]。受限正文[1]。");
+                return "受限正文[1]。";
+            });
+            String id = chat.createSession(null, null).sessionId();
+            var events = stream(chat, chatRequest(id, "问题", "reader", "ops"));
+            assertThat(events).noneMatch(ChatEvent.Token.class::isInstance);
+            assertThat(events).filteredOn(ChatEvent.Citations.class::isInstance).singleElement()
+                    .isEqualTo(new ChatEvent.Citations(List.of()));
+            assertThat(events).filteredOn(ChatEvent.Error.class::isInstance).singleElement().satisfies(event ->
+                    assertThat(((ChatEvent.Error) event).code()).isEqualTo("RETRIEVAL_CORPUS_CHANGED"));
+            assertThat(events.getLast()).isInstanceOf(ChatEvent.Done.class);
+            assertThat(chat.requireSession(id).state().turns()).isEmpty();
+        } else {
+            when(gateway.complete(any(GatewayRequest.class), any())).thenAnswer(call -> {
+                revoke.run();
+                return "受限正文[1]。";
+            });
+            assertThatThrownBy(() -> chat.ask(askRequest(), new CancellationToken()))
+                    .isInstanceOfSatisfying(RagException.class, GenerationAndVerifyTest::assertCorpusChanged);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"deleted", "archived", "version", "role", "department"})
+    void staleRetrievalIsRejectedBeforeGenerationAndEvidenceEvents(String change) {
+        var repo = indexedRepository();
+        var retrieve = mock(HybridRetrievalService.class);
+        when(retrieve.retrieve(any(), any(RetrievalOptions.class), any())).thenAnswer(call -> {
+            if ("deleted".equals(change)) repo.deleteDocument("doc");
+            else repo.saveDocument(doc("doc", "archived".equals(change) ? DocumentStatus.ARCHIVED : DocumentStatus.INDEXED,
+                    "version".equals(change) ? 3 : 2, 2, "department".equals(change) ? "sales" : "ops",
+                    List.of("role".equals(change) ? "manager" : "reader")));
+            return result("问题", List.of(hit("a", 2, "受限正文", null, .9, 1)));
+        });
+        var gateway = mock(ModelGateway.class);
+        var chat = chat(repo, retrieve, gateway);
+        String id = chat.createSession(null, null).sessionId();
+        var events = stream(chat, chatRequest(id, "问题", "reader", "ops"));
+        assertThat(events).filteredOn(ChatEvent.Retrieval.class::isInstance).singleElement().satisfies(event ->
+                assertThat(((ChatEvent.Retrieval) event).topHits()).isEmpty());
+        assertThat(events).filteredOn(ChatEvent.Error.class::isInstance).singleElement().satisfies(event ->
+                assertThat(((ChatEvent.Error) event).code()).isEqualTo("RETRIEVAL_CORPUS_CHANGED"));
+        assertThat(chat.requireSession(id).state().turns()).isEmpty();
+        assertThatThrownBy(() -> chat.ask(askRequest(), new CancellationToken()))
+                .isInstanceOfSatisfying(RagException.class, GenerationAndVerifyTest::assertCorpusChanged);
+        verifyNoInteractions(gateway);
+    }
+
+    @Test
+    void revocationBetweenBufferedTokensStopsRemainingOutput() {
+        var repo = indexedRepository();
+        String evidence = "受限内容".repeat(20);
+        var gateway = mock(ModelGateway.class);
+        when(gateway.stream(any(), any(), any())).thenAnswer(call -> {
+            String raw = evidence + "[1]。";
+            call.<java.util.function.Consumer<String>>getArgument(1).accept(raw);
+            return raw;
+        });
+        var chat = chat(repo, retrievalWith(List.of(hit("a", 2, evidence, null, .9, 1))), gateway);
+        String id = chat.createSession(null, null).sessionId();
+        var events = new ArrayList<ChatEvent>();
+        chat.stream(chatRequest(id, "问题", "reader", "ops"), event -> {
+            events.add(event);
+            if (event instanceof ChatEvent.Token) repo.deleteDocument("doc");
+        }, new CancellationToken());
+        assertThat(events).filteredOn(ChatEvent.Token.class::isInstance).hasSize(1);
+        assertThat(events).filteredOn(ChatEvent.Citations.class::isInstance).containsExactly(new ChatEvent.Citations(List.of()));
+        assertThat(events).filteredOn(ChatEvent.Error.class::isInstance).singleElement().satisfies(event ->
+                assertThat(((ChatEvent.Error) event).code()).isEqualTo("RETRIEVAL_CORPUS_CHANGED"));
+        assertThat(chat.requireSession(id).state().turns()).isEmpty();
+    }
+
+    @Test
+    void revocationDuringSemanticVerificationStopsOutput() {
+        var repo = indexedRepository();
+        var gateway = mock(ModelGateway.class);
+        var hits = List.of(hit("a", 2, "受限正文", null, .9, 1));
+        when(gateway.stream(any(), any(), any())).thenAnswer(call -> {
+            call.<java.util.function.Consumer<String>>getArgument(1).accept("受限正文[1]。");
+            return "受限正文[1]。";
+        });
+        when(gateway.complete(any(GatewayRequest.class), any())).thenAnswer(call -> {
+            repo.deleteDocument("doc");
+            return "{\"entailed\":true,\"refined\":\"\"}";
+        });
+        var chat = chat(repo, premiumRetrieval(hits), gateway);
+        String id = chat.createSession(null, null).sessionId();
+        var events = stream(chat, new ChatRequest(id, "问题", null, false, true, "reader", "ops", null, null));
+        verify(gateway).complete(any(GatewayRequest.class), any());
+        assertThat(events).noneMatch(ChatEvent.Token.class::isInstance);
+        assertThat(events).filteredOn(ChatEvent.Citations.class::isInstance).containsExactly(new ChatEvent.Citations(List.of()));
+        assertThat(events).filteredOn(ChatEvent.Error.class::isInstance).singleElement().satisfies(event ->
+                assertThat(((ChatEvent.Error) event).code()).isEqualTo("RETRIEVAL_CORPUS_CHANGED"));
+        assertThat(chat.requireSession(id).state().turns()).isEmpty();
+    }
+
+    @Test
+    void revocationAfterVerificationPreventsSavingTheTurn() {
+        var repo = indexedRepository();
+        var config = properties(RagMode.MOCK);
+        var gateway = new ModelGateway(config, ignored -> {}, meters, null);
+        var chat = chat(repo, retrievalWith(List.of(hit("a", 2, "正文", null, .9, 1))), gateway);
+        String id = chat.createSession(null, null).sessionId();
+        var events = new ArrayList<ChatEvent>();
+        chat.stream(chatRequest(id, "问题", "reader", "ops"), event -> {
+            events.add(event);
+            if (event instanceof ChatEvent.Verification) repo.deleteDocument("doc");
+        }, new CancellationToken());
+        assertThat(events).filteredOn(ChatEvent.Error.class::isInstance).singleElement().satisfies(event ->
+                assertThat(((ChatEvent.Error) event).code()).isEqualTo("RETRIEVAL_CORPUS_CHANGED"));
+        assertThat(chat.requireSession(id).state().turns()).isEmpty();
+    }
+
+    @Test
+    void semanticVerificationCannotTurnUncitedOriginalAnswerIntoG2Pass() {
+        var repo = indexedRepository();
+        var gateway = mock(ModelGateway.class);
+        String raw = "结论[1]。未引用。";
+        when(gateway.stream(any(), any(), any())).thenAnswer(call -> {
+            call.<java.util.function.Consumer<String>>getArgument(1).accept(raw);
+            return raw;
+        });
+        when(gateway.complete(any(GatewayRequest.class), any())).thenReturn("{\"entailed\":true,\"refined\":\"\"}");
+        var hits = List.of(hit("a", 2, "结论", null, .9, 1));
+        var parsed = CitationParser.parseCitations(raw, hits.size());
+        var direct = AnswerVerifier.verifyAnswer(parsed.sentences(), hits, EvidenceLevel.NORMAL, null, null).verification();
+        assertFailedG2(direct.gates(), direct.degradeLevel());
+        var chat = chat(repo, premiumRetrieval(hits), gateway);
+        String id = chat.createSession(null, null).sessionId();
+        var events = stream(chat, new ChatRequest(id, "问题", null, false, true, "reader", "ops", null, null));
+        assertThat(events).filteredOn(ChatEvent.Verification.class::isInstance).singleElement().satisfies(event -> {
+            var value = (ChatEvent.Verification) event;
+            assertFailedG2(value.gates(), value.degradeLevel());
+            assertThat(value.gates().g4Semantic()).isEqualTo(GateResult.FAIL);
+        });
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"结论[1][99]。", "结论[1][0]。", "结论[1][1]。", "结论[1][2][3][4][5]。", "结论[1]。结论。", "结论[1]。[2]", "[1]。结论[1]。"})
+    void mixedValidAndInvalidCitationsFailG2(String raw) {
+        var repo = indexedRepository();
+        var gateway = mock(ModelGateway.class);
+        var hits = List.of(hit("a", 2, "结论", null, .9, 1), hit("b", 2, "结论", null, .9, 1),
+                hit("c", 2, "结论", null, .9, 1), hit("d", 2, "结论", null, .9, 1), hit("e", 2, "结论", null, .9, 1));
+        when(gateway.stream(any(), any(), any())).thenAnswer(call -> {
+            call.<java.util.function.Consumer<String>>getArgument(1).accept(raw);
+            return raw;
+        });
+        when(gateway.complete(any(GatewayRequest.class), any())).thenReturn(raw);
+        var chat = chat(repo, retrievalWith(hits), gateway);
+        var parsed = CitationParser.parseCitations(raw, hits.size());
+        var direct = AnswerVerifier.verifyAnswer(parsed.sentences(), hits, EvidenceLevel.NORMAL, GateResult.SKIPPED, null,
+                parsed.invalidCitation() > 0 || parsed.unsupported()).verification();
+        assertFailedG2(direct.gates(), direct.degradeLevel());
+        String id = chat.createSession(null, null).sessionId();
+        assertThat(stream(chat, chatRequest(id, "问题", "reader", "ops")))
+                .filteredOn(ChatEvent.Verification.class::isInstance).singleElement().satisfies(event -> {
+                    var value = (ChatEvent.Verification) event;
+                    assertFailedG2(value.gates(), value.degradeLevel());
+                });
+        var ask = chat.ask(askRequest(), new CancellationToken()).verification();
+        assertFailedG2(ask.gates(), ask.degradeLevel());
+        var evaluation = chat.evaluationAnswer("问题", hits, new EvalBudget(2, 0)).verification();
+        assertFailedG2(evaluation.gates(), evaluation.degradeLevel());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"100", "99999999999999999999"})
+    void oversizedCitationNumberFailsG2(String marker) {
+        var parsed = CitationParser.parseCitations("结论[1][" + marker + "]。", 1);
+        assertThat(parsed.invalidCitation()).isEqualTo(1);
+        assertThat(parsed.sentences()).containsExactly(new CitedSentence("结论", List.of(1), "。"));
+        var checked = AnswerVerifier.verifyAnswer(parsed.sentences(), List.of(hit("a", 2, "结论", null, .9, 1)),
+                EvidenceLevel.NORMAL, GateResult.SKIPPED, null, parsed.invalidCitation() > 0).verification();
+        assertFailedG2(checked.gates(), checked.degradeLevel());
+    }
+
+    @Test
+    void cancelWhileWaitingSessionLock() throws Exception {
+        var repo = indexedRepository();
+        var retrieve = retrievalWith(List.of());
+        var entered = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        when(retrieve.retrieve(any(), any(RetrievalOptions.class), any())).thenAnswer(call -> {
+            entered.countDown();
+            awaitIgnoringInterrupt(release);
+            return result("首轮", List.of());
+        });
+        var chat = chat(repo, retrieve, mock(ModelGateway.class));
+        String id = chat.createSession(null, null).sessionId();
+        var token = new CancellationToken();
+        var waitingEvents = new CopyOnWriteArrayList<ChatEvent>();
+        Thread first = Thread.ofVirtual().start(() -> stream(chat, chatRequest(id, "首轮", "reader", "ops")));
+        Thread second = Thread.ofVirtual().unstarted(() ->
+                chat.stream(chatRequest(id, "下一轮", "reader", "ops"), waitingEvents::add, token));
+        try {
+            assertThat(entered.await(3, TimeUnit.SECONDS)).isTrue();
+            second.start();
+            awaitWaiting(second);
+            token.cancel();
+            assertThat(second.join(java.time.Duration.ofSeconds(2))).isTrue();
+            assertThat(first.isAlive()).isTrue();
+            assertThat(waitingEvents).isEmpty();
+            assertThat(chat.requireSession(id).state().turns()).isEmpty();
+        } finally {
+            release.countDown();
+            first.join();
+            second.join();
+        }
+        assertThat(chat.requireSession(id).state().turns()).extracting(SessionTurn::text)
+                .containsExactly("首轮", AnswerVerifier.REFUSAL);
+    }
+
+    @Test
+    void streamTimeoutCannotEmitAfterDone() throws Exception {
+        var repo = indexedRepository();
+        var config = properties(RagMode.LIVE);
+        var tokenEntered = new CountDownLatch(1);
+        var timedOut = new CountDownLatch(1);
+        var releaseToken = new CountDownLatch(1);
+        var done = new CountDownLatch(1);
+        var producerExited = new CountDownLatch(1);
+        var failure = new AtomicReference<Throwable>();
+        var realGateway = new ModelGateway(config, ignored -> {}, meters, (call, sink, cancel) -> {
+            try {
+                sink.accept("正文[1]。正文[1]。");
+                awaitIgnoringInterrupt(done);
+                sink.accept("late[1]。late[1]。");
+                return new ModelBackend.Result("late", 1, 1);
+            } finally {
+                producerExited.countDown();
+            }
+        });
+        var gateway = mock(ModelGateway.class);
+        when(gateway.stream(any(), any(), any())).thenAnswer(call -> {
+            GatewayRequest request = call.getArgument(0);
+            return realGateway.stream(new GatewayRequest(request.tier(), request.messages(), false,
+                    request.maxTokens(), request.mockResponse(), null, false, 1000), call.getArgument(1), call.getArgument(2));
+        });
+        var chat = chat(repo, retrievalWith(List.of(hit("a", 2, "正文", null, .9, 1))), gateway);
+        String id = chat.createSession(null, null).sessionId();
+        var events = new CopyOnWriteArrayList<ChatEvent>();
+        Thread turn = Thread.ofVirtual().start(() -> {
+            try {
+                chat.stream(chatRequest(id, "问题", "reader", "ops"), event -> {
+                    if (event instanceof ChatEvent.Token) {
+                        tokenEntered.countDown();
+                        try {
+                            releaseToken.await();
+                        } catch (InterruptedException e) {
+                            timedOut.countDown();
+                            awaitIgnoringInterrupt(releaseToken);
+                        }
+                    }
+                    events.add(event);
+                    if (event instanceof ChatEvent.Done) done.countDown();
+                }, new CancellationToken());
+            } catch (Throwable error) {
+                failure.set(error);
+            }
+        });
+        try {
+            assertThat(tokenEntered.await(3, TimeUnit.SECONDS)).isTrue();
+            assertThat(timedOut.await(3, TimeUnit.SECONDS)).isTrue();
+            assertThat(done.await(200, TimeUnit.MILLISECONDS)).isFalse();
+        } finally {
+            releaseToken.countDown();
+            assertThat(turn.join(java.time.Duration.ofSeconds(3))).isTrue();
+            done.countDown();
+            assertThat(producerExited.await(3, TimeUnit.SECONDS)).isTrue();
+        }
+        assertThat(failure.get()).isNull();
+        assertThat(events).extracting(ChatEvent::type)
+                .containsExactly("meta", "retrieval", "token", "citations", "verification", "error", "done");
+        assertThat(((ChatEvent.Error) events.get(5)).code()).isEqualTo("LLM_TIMEOUT");
+        assertThat(chat.requireSession(id).state().turns()).isEmpty();
+    }
+
+    private MockRepository indexedRepository() {
+        var repo = new MockRepository(JSON);
+        repo.insertDocument(doc("doc", DocumentStatus.INDEXED, 2, 1, "ops", List.of("reader")));
+        return repo;
+    }
+
+    private ChatService chat(MockRepository repo, HybridRetrievalService retrieve, ModelGateway gateway) {
+        return new ChatService(properties(RagMode.MOCK), repo, retrieve, gateway, new MockDistributedLock(), verifier);
+    }
+
+    private static HybridRetrievalService retrievalWith(List<RetrieveHit> hits) {
+        var retrieve = mock(HybridRetrievalService.class);
+        when(retrieve.retrieve(any(), any(RetrievalOptions.class), any())).thenReturn(result("问题", hits));
+        return retrieve;
+    }
+
+    private static HybridRetrievalService premiumRetrieval(List<RetrieveHit> hits) {
+        var retrieve = mock(HybridRetrievalService.class);
+        when(retrieve.retrieve(any(), any(RetrievalOptions.class), any())).thenReturn(new RetrieveDebugResult(
+                "问题", "问题", List.of(), List.of(), new RouteDecision(RouteIntent.CONCEPT, false, ModelComplexity.PREMIUM, "stub"),
+                JsonNullable.of(null), false, false, hits, hits, List.of(), false, new RetrievalFilters("reader", "ops", null),
+                hits, hits, new RetrieveTimingsMs(0, 0, 0, 0, 0, 0, 0, 0)));
+        return retrieve;
+    }
+
+    private static List<ChatEvent> stream(ChatService chat, ChatRequest request) {
+        var events = new ArrayList<ChatEvent>();
+        chat.stream(request, events::add, new CancellationToken());
+        return events;
+    }
+
+    private static AskRequest askRequest() {
+        return new AskRequest("问题", false, "reader", "ops", null, null, null, false);
+    }
+
+    private static void assertFailedG2(Verification.Gates gates, DegradeLevel degradeLevel) {
+        assertThat(gates.g2Citation()).isEqualTo(GateResult.FAIL);
+        assertThat(degradeLevel).isEqualTo(DegradeLevel.PARTIAL_UNVERIFIED);
+    }
+
+    private static void assertCorpusChanged(RagException error) {
+        assertThat(error.detail().code()).isEqualTo("RETRIEVAL_CORPUS_CHANGED");
+        assertThat(error.status().value()).isEqualTo(409);
+        assertThat(error.detail().retryable()).isTrue();
+    }
+
+    private static void awaitWaiting(Thread thread) throws InterruptedException {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
+        while (thread.getState() != Thread.State.WAITING && thread.isAlive() && System.nanoTime() < deadline) {
+            Thread.sleep(5);
+        }
+        assertThat(thread.getState()).isEqualTo(Thread.State.WAITING);
+    }
+
+    private static void awaitIgnoringInterrupt(CountDownLatch latch) {
+        for (;;) {
+            try {
+                if (!latch.await(5, TimeUnit.SECONDS)) throw new AssertionError("Latch was never released");
+                return;
+            } catch (InterruptedException ignored) {
+                // The test models a backend or sink that keeps running after interruption.
+            }
+        }
     }
 
     private static ChatRequest request(String query, List<String> ids, List<String> headings) {

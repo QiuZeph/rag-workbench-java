@@ -247,6 +247,39 @@ class RestAndSseApiTest {
         assertThat(text(metrics)).contains("rag_retrieval_stage_seconds", "rag_g1_decisions_total", "rag_model_calls_total");
     }
 
+    @Test
+    void sessionDetailCannotReadForeignScope() throws Exception {
+        String id = tree(post("/api/sessions", Map.of("title", "Scoped", "accessRole", " reader ", "department", " ops ")), 201)
+                .path("sessionId").asText();
+        String legacy = tree(post("/api/sessions", Map.of()), 201).path("sessionId").asText();
+        String session = "/api/sessions/" + id;
+        String own = "?accessRole=reader&department=ops";
+        String foreign = "?accessRole=manager&department=ops";
+        assertThat(tree(get(session + own), 200).path("turns").size()).isZero();
+        assertError(get(session + foreign), 403, "FORBIDDEN");
+        assertError(send("DELETE", session + foreign, BodyPublishers.noBody(), null, Map.of()), 403, "FORBIDDEN");
+        assertThat(tree(get("/api/sessions" + own), 200).path("items").toString()).contains(id).doesNotContain(legacy);
+        assertThat(tree(get("/api/sessions" + foreign), 200).path("items").toString()).doesNotContain(id, legacy);
+        assertThat(tree(get("/api/sessions"), 200).path("items").toString()).contains(id, legacy);
+        assertThat(tree(get("/api/sessions?accessRole=&department="), 200).path("items").toString()).contains(id, legacy);
+        assertThat(tree(get(session), 200).path("sessionId").asText()).isEqualTo(id);
+        assertError(get(session + "?accessRole=bad%20role"), 400, "INVALID_REQUEST");
+        assertError(get("/api/sessions?department=" + "x".repeat(65)), 400, "INVALID_REQUEST");
+        assertError(post("/api/sessions", Map.of("accessRole", "bad role")), 400, "INVALID_REQUEST");
+        assertError(post("/api/sessions", Map.of("department", "x".repeat(65))), 400, "INVALID_REQUEST");
+
+        events(sendJson("POST", "/api/chat", Map.of("sessionId", id, "accessRole", "reader",
+                "department", "ops", "question", "first scoped question")));
+        events(sendJson("POST", "/api/chat", Map.of("sessionId", id, "accessRole", "manager",
+                "department", "ops", "question", "second scoped question")));
+        assertError(get(session + own), 403, "FORBIDDEN");
+        var turns = tree(get(session + foreign), 200).path("turns");
+        assertThat(turns.size()).isEqualTo(2);
+        assertThat(turns.toString()).contains("second scoped question").doesNotContain("first scoped question");
+        assertThat(send("DELETE", session + foreign, BodyPublishers.noBody(), null, Map.of()).statusCode()).isEqualTo(204);
+        assertThat(send("DELETE", "/api/sessions/" + legacy, BodyPublishers.noBody(), null, Map.of()).statusCode()).isEqualTo(204);
+    }
+
     private String uploadAndIndex(String name, byte[] data, String pipeline) throws Exception {
         var uploaded = upload(name, data, Map.of("pipelineType", pipeline, "department", "ops", "accessRoles", "[\"ops\"]"));
         String id = uploaded.path("document").path("id").asText();

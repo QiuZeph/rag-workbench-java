@@ -55,6 +55,12 @@ public class AnswerVerifier {
 
     public static Result verifyAnswer(List<CitedSentence> sentences, List<RetrieveHit> hits, EvidenceLevel level,
                                       GateResult semantic, Map<String, JsonNullable<String>> imageUrls) {
+        return verifyAnswer(sentences, hits, level, semantic, imageUrls, false);
+    }
+
+    public static Result verifyAnswer(List<CitedSentence> sentences, List<RetrieveHit> hits, EvidenceLevel level,
+                                      GateResult semantic, Map<String, JsonNullable<String>> imageUrls,
+                                      boolean invalidCitation) {
         GateResult g1 = level == EvidenceLevel.REFUSED ? GateResult.FAIL : GateResult.PASS;
         GateResult g2 = GateResult.SKIPPED;
         GateResult g3 = GateResult.SKIPPED;
@@ -62,12 +68,10 @@ public class AnswerVerifier {
         var items = new TreeMap<Integer, CitationItem>();
         boolean unsupported = false;
         if (level != EvidenceLevel.REFUSED) {
-            g2 = GateResult.FAIL;
             for (var sentence : sentences) {
                 boolean supported = false;
                 for (int index : sentence.indices()) {
                     if (index < 1 || index > hits.size()) continue;
-                    g2 = GateResult.PASS;
                     var hit = hits.get(index - 1);
                     double score = supportScore(sentence.text(), hit.snippet());
                     var prior = items.get(index);
@@ -80,6 +84,9 @@ public class AnswerVerifier {
                 }
                 unsupported |= !supported;
             }
+            g2 = !invalidCitation && !sentences.isEmpty() && sentences.stream().allMatch(sentence ->
+                    !sentence.indices().isEmpty() && sentence.indices().stream().allMatch(index -> index >= 1 && index <= hits.size()))
+                    ? GateResult.PASS : GateResult.FAIL;
             if (!items.isEmpty()) g3 = items.values().stream().allMatch(item -> item.supportScore() >= .6) ? GateResult.PASS : GateResult.FAIL;
         }
         var gates = new Verification.Gates(g1, g2, g3, g4);

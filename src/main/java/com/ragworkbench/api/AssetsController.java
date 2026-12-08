@@ -17,6 +17,6 @@ public class AssetsController {
     @GetMapping("/api/assets/{docId}/{file}")
     ResponseEntity<StreamingResponseBody> asset(@PathVariable String docId, @PathVariable String file,
             @RequestHeader(name = HttpHeaders.RANGE, required = false) String range) throws IOException {
-        return ObjectResponses.stream(documents.asset(docId, file), range);
+        return ObjectResponses.stream(documents.assetMeta(docId, file), () -> documents.asset(docId, file), range);
     }
 }

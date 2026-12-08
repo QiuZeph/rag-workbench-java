@@ -99,7 +99,7 @@ public class DocumentsController {
     @GetMapping("/{id}/file")
     ResponseEntity<StreamingResponseBody> file(@PathVariable String id,
             @RequestHeader(name = HttpHeaders.RANGE, required = false) String range) throws IOException {
-        return ObjectResponses.stream(documents.documentFile(id), range);
+        return ObjectResponses.stream(documents.documentFileMeta(id), () -> documents.documentFile(id), range);
     }
 
     @GetMapping("/{id}/job")

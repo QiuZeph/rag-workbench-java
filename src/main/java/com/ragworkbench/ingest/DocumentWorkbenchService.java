@@ -154,10 +154,23 @@ public class DocumentWorkbenchService {
         return objects.openStream(source(id));
     }
 
+    public StoredObjectMeta documentFileMeta(String id) throws IOException {
+        requireDocument(id);
+        return objects.stat(source(id));
+    }
+
     public StoredObjectStream asset(String id, String filename) throws IOException {
+        return objects.openStream(assetKey(id, filename));
+    }
+
+    public StoredObjectMeta assetMeta(String id, String filename) throws IOException {
+        return objects.stat(assetKey(id, filename));
+    }
+
+    private String assetKey(String id, String filename) {
         requireDocument(id);
         if (filename == null || !IMAGE.matcher(filename).matches()) throw RagException.notFound("图片");
-        return objects.openStream(id + "/assets/" + filename);
+        return id + "/assets/" + filename;
     }
 
     public Integer resolveDocVersion(String docId) {

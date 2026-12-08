@@ -21,6 +21,12 @@ public final class AccessPolicy {
                 access.accessRoles() == null ? List.of("all") : access.accessRoles());
     }
 
+    public static boolean permits(DocumentAccess access, RetrievalFilters filters) {
+        return (filters.department() == null || filters.department().equals(access.department()))
+                && (filters.accessRole() == null || access.accessRoles().contains("all")
+                || access.accessRoles().contains(filters.accessRole()));
+    }
+
     public static RetrievalFilters effectiveFilters(RetrievalFilters filters) {
         String role = filters.accessRole();
         if (role != null && !ROLE_NAME.matcher(role).matches()) {

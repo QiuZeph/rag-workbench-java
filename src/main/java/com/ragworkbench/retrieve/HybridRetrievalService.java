@@ -17,6 +17,7 @@ import io.micrometer.core.instrument.MeterRegistry;
 import org.openapitools.jackson.nullable.JsonNullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 
@@ -24,6 +25,7 @@ import java.io.IOException;
 import java.util.*;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.LongAdder;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
@@ -42,10 +44,18 @@ public class HybridRetrievalService {
     private final RagProperties properties;
     private final ObjectMapper json;
     private final MeterRegistry meters;
+    private final long overallTimeoutMs;
 
+    @Autowired
     public HybridRetrievalService(Repository repository, DocStoreConnection store, CacheService cache,
                                   EmbeddingClient embed, RerankClient rerank, ModelGateway gateway,
                                   RagProperties properties, ObjectMapper json, MeterRegistry meters) {
+        this(repository, store, cache, embed, rerank, gateway, properties, json, meters, 30_000L);
+    }
+
+    HybridRetrievalService(Repository repository, DocStoreConnection store, CacheService cache,
+                           EmbeddingClient embed, RerankClient rerank, ModelGateway gateway,
+                           RagProperties properties, ObjectMapper json, MeterRegistry meters, long overallTimeoutMs) {
         this.repository = repository;
         this.store = store;
         this.cache = cache;
@@ -55,6 +65,7 @@ public class HybridRetrievalService {
         this.properties = properties;
         this.json = json;
         this.meters = meters;
+        this.overallTimeoutMs = overallTimeoutMs;
     }
 
     public RetrieveDebugResult retrieve(RetrieveRequest input, CancellationToken cancel) {
@@ -64,7 +75,7 @@ public class HybridRetrievalService {
     public RetrieveDebugResult retrieve(RetrieveRequest input, RetrievalOptions options, CancellationToken cancel) {
         var timings = new Timings();
         cancel.throwIfCancelled();
-        try (var registration = cancel.interruptCurrentThread(); var parallel = new Parallel(cancel)) {
+        try (var registration = cancel.interruptCurrentThread(); var parallel = new Parallel(cancel, overallTimeoutMs)) {
             return retrieve(input, options, cancel, timings, parallel);
         } catch (RuntimeException error) {
             cancel.throwIfCancelled();
@@ -127,7 +138,7 @@ public class HybridRetrievalService {
             boolean useHyde = options.allowLlm() && !options.vectorOnly() && enabled(input.enableHyde())
                     && HydeGenerator.shouldHyde(query, route, new HydeGenerator.Options(options.fastMode(), options.slaMs(),
                     rewrite.ambiguous() || options.ambiguous(), options.noHydeTerms()));
-            var hydeFuture = useHyde ? parallel.start(() -> timings.measure("hyde", () -> hyde(query, options, searches, cancel)))
+            var hydeFuture = useHyde ? parallel.start(() -> timings.measure("hyde", () -> hyde(query, options, searches, useCache, cancel)))
                     : CompletableFuture.completedFuture(hyde);
             parallel.awaitAll(List.of(bm25Future, vectorFuture, hydeFuture));
             var original = vectorFuture.join();
@@ -233,9 +244,7 @@ public class HybridRetrievalService {
         return docs.entrySet().stream().filter(entry -> {
             var doc = entry.getValue();
             var access = AccessPolicy.indexedAccess(new com.ragworkbench.shared.DocumentAccess(doc.department(), doc.roles()));
-            return (filters.department() == null || filters.department().equals(access.department()))
-                    && (filters.accessRole() == null || access.accessRoles().contains("all")
-                    || access.accessRoles().contains(filters.accessRole()));
+            return AccessPolicy.permits(access, filters);
         }).collect(Collectors.toMap(Map.Entry::getKey, Map.Entry::getValue));
     }
 
@@ -250,18 +259,32 @@ public class HybridRetrievalService {
     private record OriginalRecall(float[] embedding, List<SearchHit> hits) {}
     private record HydeRecall(String doc, boolean rollback, List<SearchHit> hits) {}
 
-    private HydeRecall hyde(String query, RetrievalOptions options, Searches searches, CancellationToken cancel) {
-        String doc = null;
-        try {
-            doc = HydeGenerator.hypothetical(query, gateway, options.isolateCache() ? null : cache,
-                    options.budget(), cancel, options.rateLimited());
-            if (doc.isBlank()) return new HydeRecall(null, false, List.of());
-            var vectors = embed.embed(List.of(doc));
-            cancel.throwIfCancelled();
-            return new HydeRecall(doc, false, searches.semantic(vectors.getFirst(), .1));
+    private HydeRecall hyde(String query, RetrievalOptions options, Searches searches, boolean useCache, CancellationToken cancel) {
+        var hydeCancel = new CancellationToken();
+        long timeout = options.slaMs() != null ? options.slaMs() : Math.max(3_000L, properties.routeTimeoutMs() * 2L);
+        long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeout);
+        var generated = new AtomicReference<String>();
+        try (var registration = cancel.onCancel(hydeCancel::cancel)) {
+            return hydeCancel.within(timeout, () -> {
+                long remaining = Math.max(1L, TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime()));
+                int modelTimeout = (int) Math.min(remaining, Integer.MAX_VALUE);
+                String doc = HydeGenerator.hypothetical(query, gateway, useCache ? cache : null,
+                        options.budget(), hydeCancel, options.rateLimited(), modelTimeout);
+                if (doc.isBlank()) return new HydeRecall(null, false, List.of());
+                generated.set(doc);
+                hydeCancel.throwIfCancelled();
+                var vectors = embed.embed(List.of(doc));
+                hydeCancel.throwIfCancelled();
+                return new HydeRecall(doc, false, searches.semantic(vectors.getFirst(), .1));
+            });
+        } catch (TimeoutException error) {
+            hydeCancel.cancel();
+            return new HydeRecall(generated.get(), true, List.of());
         } catch (RuntimeException error) {
             ModelGateway.rethrowControlFailure(error, cancel);
-            return new HydeRecall(doc, true, List.of());
+            return new HydeRecall(generated.get(), true, List.of());
+        } finally {
+            hydeCancel.cancel();
         }
     }
 
@@ -382,9 +405,13 @@ public class HybridRetrievalService {
 
     private static final class Parallel implements AutoCloseable {
         private final CancellationToken cancel;
+        private final long deadline;
         private final List<Runnable> stops = new ArrayList<>();
 
-        private Parallel(CancellationToken cancel) { this.cancel = cancel; }
+        private Parallel(CancellationToken cancel, long overallTimeoutMs) {
+            this.cancel = cancel;
+            this.deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(overallTimeoutMs);
+        }
 
         <T> CompletableFuture<T> start(Supplier<T> operation) {
             var result = new CompletableFuture<T>();
@@ -399,7 +426,7 @@ public class HybridRetrievalService {
                 }
             });
             stops.add(() -> {
-                if (result.cancel(false)) worker.interrupt();
+                if (!result.isDone() && result.cancel(false)) worker.interrupt();
             });
             worker.start();
             return result;
@@ -411,7 +438,13 @@ public class HybridRetrievalService {
                 if (error != null) failed.completeExceptionally(error);
             });
             try {
-                CompletableFuture.anyOf(failed, CompletableFuture.allOf(results.toArray(CompletableFuture[]::new))).get();
+                long remaining = Math.max(0, deadline - System.nanoTime());
+                CompletableFuture.anyOf(failed, CompletableFuture.allOf(results.toArray(CompletableFuture[]::new)))
+                        .get(remaining, TimeUnit.NANOSECONDS);
+            } catch (TimeoutException e) {
+                close();
+                throw new RagException("RETRIEVAL_TIMEOUT", "检索超时，请稍后重试。",
+                        HttpStatus.GATEWAY_TIMEOUT, true, Map.of());
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
                 throw new CancellationException("Retrieval interrupted");

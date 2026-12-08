@@ -14,10 +14,12 @@ import com.ragworkbench.storage.cache.DistributedLock;
 import com.ragworkbench.storage.repo.Repository;
 import com.ragworkbench.storage.repo.SessionRecord;
 import org.openapitools.jackson.nullable.JsonNullable;
+import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 
 import java.io.IOException;
 import java.util.*;
+import java.util.concurrent.CancellationException;
 import java.util.function.Consumer;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
@@ -26,6 +28,7 @@ import java.util.stream.Collectors;
 public class ChatService {
     private static final String UNVERIFIED = "这项结论未能核实。";
     private static final String CHAT_FAILURE = "问答处理失败，请重试。";
+    private static final String UNSCOPED = "[null,null]";
     private static final Pattern INLINE_MARKER = Pattern.compile("\\[\\d+\\]");
     private static final Verification.Gates SKIPPED = new Verification.Gates(
             GateResult.SKIPPED, GateResult.SKIPPED, GateResult.SKIPPED, GateResult.SKIPPED);
@@ -36,7 +39,7 @@ public class ChatService {
     public record AskResult(String question, String answer, EvidenceLevel evidenceLevel, RouteDecision route,
                             boolean cacheHit, RetrievalFilters appliedFilters, List<CitationItem> citations,
                             Verification verification, ChatEvent.TimingsMs timingsMs) {}
-    public record EvaluationAnswer(EvidenceLevel level, String answer, int citations) {}
+    public record EvaluationAnswer(EvidenceLevel level, String answer, int citations, Verification verification) {}
 
     private final RagProperties properties;
     private final Repository repository;
@@ -56,28 +59,95 @@ public class ChatService {
     }
 
     public CreatedSession createSession(String title, List<String> docIds) {
+        return createSession(title, docIds, null);
+    }
+
+    public CreatedSession createSession(String title, List<String> docIds, String accessScope) {
         String id = UUID.randomUUID().toString();
         long now = System.currentTimeMillis();
         repository.saveSession(new SessionRecord(title == null ? "新对话" : title, now, now,
-                SessionStateResolver.newState(id, docIds), null, null));
+                SessionStateResolver.newState(id, docIds), accessScope, null));
         return new CreatedSession(id, now);
     }
 
     public SessionRecord requireSession(String id) {
-        return repository.session(id).orElseThrow(() -> RagException.notFound("会话"));
+        return requireSession(id, null);
+    }
+
+    public SessionRecord requireSession(String id, String accessScope) {
+        var session = repository.session(id).orElseThrow(() -> RagException.notFound("会话"));
+        if (accessScope == null) return session;
+        if (!matchesScope(session, accessScope)) {
+            throw new RagException("FORBIDDEN", "无权访问该会话。", HttpStatus.FORBIDDEN, false, Map.of());
+        }
+        var state = session.state();
+        int count = scopeTurnCount(session);
+        var scoped = count < state.turns().size()
+                ? new SessionState(state.sessionId(), List.copyOf(SessionStateResolver.tail(state.turns(), count)),
+                        state.resolvedQuery(), state.entities(), state.filters(), state.lastCitations(), state.hydeCache())
+                : state;
+        var historical = historicalCitations(scoped);
+        if (!historical.isEmpty() && !citationsAuthorized(historical, currentDocuments(new CancellationToken()),
+                scopeFilters(accessScope), scoped.filters().docIds())) {
+            var cleared = SessionStateResolver.newState(scoped.sessionId(), scoped.filters().docIds());
+            return new SessionRecord(session.title(), session.createdAt(), session.updatedAt(), cleared, session.accessScope(), 0);
+        }
+        return scoped == state ? session
+                : new SessionRecord(session.title(), session.createdAt(), session.updatedAt(), scoped, session.accessScope(), count);
     }
 
     public List<SessionSummary> listSessions() {
-        return repository.sessions().stream().sorted(Comparator.comparingLong(SessionRecord::updatedAt).reversed())
+        return listSessions(null);
+    }
+
+    public List<SessionSummary> listSessions(String accessScope) {
+        return repository.sessions().stream().filter(session -> accessScope == null || matchesScope(session, accessScope))
+                .sorted(Comparator.comparingLong(SessionRecord::updatedAt).reversed())
                 .map(session -> new SessionSummary(session.state().sessionId(), session.title(), session.updatedAt(),
-                        session.state().turns().stream().filter(turn -> turn.role() == SessionRole.USER).count())).toList();
+                        SessionStateResolver.tail(session.state().turns(), accessScope == null ? session.state().turns().size()
+                                : scopeTurnCount(session)).stream().filter(turn -> turn.role() == SessionRole.USER).count())).toList();
     }
 
     public void deleteSession(String id) {
+        deleteSession(id, null);
+    }
+
+    public void deleteSession(String id, String accessScope) {
         lock.runWithLock("session:" + id, () -> {
-            requireSession(id);
+            requireSession(id, accessScope);
             repository.deleteSession(id);
         });
+    }
+
+    public static String accessScope(String role, String department) {
+        return accessScope(AccessPolicy.effectiveFilters(new RetrievalFilters(role, department, null)));
+    }
+
+    private static String accessScope(RetrievalFilters effective) {
+        return ProviderHttp.json(Arrays.asList(effective.accessRole(), effective.department()));
+    }
+
+    private static boolean matchesScope(SessionRecord session, String scope) {
+        return scope.equals(Objects.requireNonNullElse(session.accessScope(), UNSCOPED));
+    }
+
+    private static RetrievalFilters scopeFilters(String accessScope) {
+        try {
+            var node = ProviderHttp.read(accessScope);
+            if (node.isArray() && node.size() == 2) {
+                String role = node.get(0).isTextual() ? node.get(0).textValue() : null;
+                String department = node.get(1).isTextual() ? node.get(1).textValue() : null;
+                return AccessPolicy.effectiveFilters(new RetrievalFilters(role, department, null));
+            }
+        } catch (IOException ignored) {
+            // Fall through to fail-closed error below.
+        }
+        throw new RagException("FORBIDDEN", "无权访问该会话。", HttpStatus.FORBIDDEN, false, Map.of());
+    }
+
+    private static int scopeTurnCount(SessionRecord session) {
+        int count = session.state().turns().size();
+        return session.scopeTurnCount() == null ? count : Math.clamp(session.scopeTurnCount(), 0, count);
     }
 
     public List<GlossaryTerm> listTerms(String domain) {
@@ -160,29 +230,19 @@ public class ChatService {
     public void stream(ChatRequest request, Consumer<ChatEvent> sink, CancellationToken cancel) {
         long start = System.nanoTime();
         String turnId = UUID.randomUUID().toString();
-        var delivered = new HashSet<String>();
         var timings = new Timings();
-        Consumer<ChatEvent> emit = event -> {
-            cancel.throwIfCancelled();
-            try {
-                sink.accept(event);
-                delivered.add(event.type());
-            } catch (RuntimeException error) {
-                cancel.cancel();
-                throw error;
-            }
-        };
+        var delivery = new EventDelivery(sink, cancel);
         try (var registration = cancel.interruptCurrentThread()) {
-            lock.runWithLock("session:" + request.sessionId(), () -> runTurn(request, emit, cancel, timings));
+            lock.runWithLock("session:" + request.sessionId(), () -> runTurn(request, delivery::emit, cancel, timings));
         } catch (RuntimeException error) {
-            if (!cancel.isCancelled() && !(error instanceof java.util.concurrent.CancellationException)) {
-                emitFailure(request, delivered, emit, error);
+            if (!cancel.isCancelled() && !(error instanceof CancellationException)) {
+                delivery.fail(request, error);
             } else {
                 cancel.cancel();
                 return;
             }
         } finally {
-            if (!cancel.isCancelled()) emit.accept(new ChatEvent.Done(turnId, timings.result(start)));
+            if (!cancel.isCancelled()) delivery.emit(new ChatEvent.Done(turnId, timings.result(start)));
         }
     }
 
@@ -190,15 +250,24 @@ public class ChatService {
         cancel.throwIfCancelled();
         var session = requireSession(request.sessionId());
         var prior = session.state();
-        var filters = AccessPolicy.effectiveFilters(new RetrievalFilters(request.accessRole(), request.department(), request.headingPath()));
-        String accessScope = ProviderHttp.json(Arrays.asList(filters.accessRole(), filters.department()));
-        boolean sameScope = Objects.equals(accessScope, session.accessScope() == null ? "[null,null]" : session.accessScope());
-        int scopeTurns = sameScope ? Math.clamp(session.scopeTurnCount() == null ? prior.turns().size()
-                : session.scopeTurnCount(), 0, prior.turns().size()) : 0;
+        var sessionFilters = SessionStateResolver.effectiveFilters(prior.filters(), request);
+        var explicitDocIds = sessionFilters.docIds();
+        var filters = AccessPolicy.effectiveFilters(new RetrievalFilters(request.accessRole(), request.department(),
+                sessionFilters.headingPath()));
+        String accessScope = accessScope(filters);
+        boolean sameScope = matchesScope(session, accessScope);
+        int scopeTurns = sameScope ? scopeTurnCount(session) : 0;
         var previous = new SessionState(prior.sessionId(), List.copyOf(SessionStateResolver.tail(prior.turns(), scopeTurns)),
                 sameScope ? prior.resolvedQuery() : "", sameScope ? prior.entities() : Map.of(), prior.filters(),
                 sameScope ? prior.lastCitations() : List.of(), sameScope ? prior.hydeCache() : null);
-        var state = SessionStateResolver.resolveState(previous, request, gateway, cancel, null, true);
+        var historical = historicalCitations(previous);
+        boolean historyValid = historical.isEmpty()
+                || citationsAuthorized(historical, currentDocuments(cancel), filters, explicitDocIds);
+        if (!historyValid) {
+            previous = SessionStateResolver.newState(prior.sessionId(), explicitDocIds);
+        }
+        List<CitationItem> retainedCitations = historyValid ? historical : List.of();
+        var state = SessionStateResolver.resolveState(previous, request, gateway, cancel, null, true, sessionFilters);
         long phaseStart = System.nanoTime();
         boolean fast = Boolean.TRUE.equals(request.fastMode());
         var debug = retrieval.retrieve(retrieveRequest(state.resolvedQuery(), state.filters().docIds(), null, fast,
@@ -209,18 +278,23 @@ public class ChatService {
         boolean chitchat = debug.route().intent() == RouteIntent.CHITCHAT;
         var level = chitchat ? EvidenceLevel.NORMAL : verifier.evidenceLevel(debug.finalTop(), properties.evidence());
         var sources = selectSources(debug.finalTop(), level);
+        var displayHits = level == EvidenceLevel.REFUSED ? debug.finalTop().stream().limit(3).toList() : debug.finalTop();
+        verifySourcesAuthorized(displayHits, filters, explicitDocIds, cancel, retainedCitations);
         emit.accept(new ChatEvent.Meta(debug.route(), state.resolvedQuery(), debug.termHits(), debug.hydeDoc(),
                 debug.hydeRollback(), debug.cacheHit(), debug.appliedFilters()));
+        verifySourcesAuthorized(displayHits, filters, explicitDocIds, cancel, retainedCitations);
         emit.accept(new ChatEvent.Retrieval(level, debug.relaxPass(), debug.bm25Top().size(), debug.vectorTop().size(),
-                level == EvidenceLevel.REFUSED ? debug.finalTop().stream().limit(3).toList() : debug.finalTop(),
+                displayHits,
                 debug.hydeTop() == null ? null : debug.hydeTop().size(), debug.cacheHit()));
 
         phaseStart = System.nanoTime();
         boolean g4 = level != EvidenceLevel.REFUSED && !chitchat && !fast && debug.route().complexity() == ModelComplexity.PREMIUM
                 && (request.enableSemanticVerify() == null ? properties.semanticVerify() : request.enableSemanticVerify());
         boolean generate = level != EvidenceLevel.REFUSED && !chitchat;
-        var buffer = new AnswerStream(sources.size(), g4, emit);
+        Runnable verifySources = () -> verifySourcesAuthorized(sources, filters, explicitDocIds, cancel, retainedCitations);
+        var buffer = new AnswerStream(sources.size(), g4, emit, verifySources);
         if (generate) {
+            verifySources.run();
             String history = SessionStateResolver.previousSummary(previous);
             gateway.stream(generationRequest(state.resolvedQuery(), sources, debug.route().intent(), tier(debug.route(), fast),
                     history, 1000, null, true), buffer::accept, cancel);
@@ -228,9 +302,13 @@ public class ChatService {
         timings.generate = elapsed(phaseStart);
 
         phaseStart = System.nanoTime();
-        var sentences = buffer.sentences();
+        var parsed = buffer.parsed();
+        var sentences = parsed.sentences();
+        if (g4) verifySources.run();
         var semantic = g4 ? semanticVerify(sentences, sources, gateway, cancel, true) : new SemanticResult(sentences, GateResult.SKIPPED);
-        var verified = AnswerVerifier.verifyAnswer(semantic.sentences(), sources, level, semantic.gate(), imageUrls(sources, cancel));
+        var verified = AnswerVerifier.verifyAnswer(semantic.sentences(), sources, level, semantic.gate(), imageUrls(sources, cancel),
+                parsed.invalidCitation() > 0 || parsed.unsupported());
+        verifySources.run();
         String answer;
         if (generate) {
             answer = buffer.finish(semantic.sentences());
@@ -244,11 +322,13 @@ public class ChatService {
         }
         timings.verify = elapsed(phaseStart);
         var verification = chitchat ? new Verification(DegradeLevel.NORMAL, SKIPPED, null) : verified.verification();
+        verifySources.run();
         emit.accept(new ChatEvent.Citations(verified.items()));
+        verifySources.run();
         emit.accept(new ChatEvent.Verification(verification.degradeLevel(), verification.gates(), verification.notice()));
 
         long now = System.currentTimeMillis();
-        var turns = new ArrayList<>(prior.turns());
+        var turns = new ArrayList<>(previous.turns());
         turns.add(new SessionTurn(SessionRole.USER, request.question(), null, now));
         turns.add(new SessionTurn(SessionRole.ASSISTANT, answer, verified.items(), now));
         var entities = new LinkedHashMap<>(state.entities());
@@ -258,8 +338,53 @@ public class ChatService {
                 ? new SessionState.HydeCache(debug.rewrittenQuery(), hyde, now) : state.hydeCache();
         var next = new SessionState(state.sessionId(), List.copyOf(SessionStateResolver.tail(turns, 12)), state.resolvedQuery(),
                 Map.copyOf(entities), state.filters(), verified.items(), hydeCache);
+        verifySources.run();
+        repository.saveSession(new SessionRecord(session.title(), session.createdAt(), now, next, accessScope, next.turns().size()));
+    }
+
+    private static List<CitationItem> historicalCitations(SessionState previous) {
+        var citations = new ArrayList<>(previous.lastCitations());
+        for (var turn : previous.turns()) {
+            if (turn.citations() != null) citations.addAll(turn.citations());
+        }
+        return citations;
+    }
+
+    private static boolean citationsAuthorized(List<CitationItem> citations, Map<String, DocumentItem> current,
+                                               RetrievalFilters filters, List<String> explicitDocIds) {
+        return citations.stream().allMatch(citation -> authorized(current.get(citation.docId()), citation.docVersion(),
+                filters, explicitDocIds));
+    }
+
+    private void verifySourcesAuthorized(List<RetrieveHit> sources, RetrievalFilters filters, List<String> explicitDocIds,
+                                         CancellationToken cancel) {
+        verifySourcesAuthorized(sources, filters, explicitDocIds, cancel, List.of());
+    }
+
+    private void verifySourcesAuthorized(List<RetrieveHit> sources, RetrievalFilters filters, List<String> explicitDocIds,
+                                         CancellationToken cancel, List<CitationItem> history) {
         cancel.throwIfCancelled();
-        repository.saveSession(new SessionRecord(session.title(), session.createdAt(), now, next, accessScope, Math.min(12, scopeTurns + 2)));
+        if (sources.isEmpty() && history.isEmpty()) return;
+        var current = currentDocuments(cancel);
+        if (!sources.stream().allMatch(hit -> authorized(current.get(hit.docId()), hit.docVersion(), filters, explicitDocIds))
+                || !citationsAuthorized(history, current, filters, explicitDocIds)) {
+            throw new RagException("RETRIEVAL_CORPUS_CHANGED", "检索期间文档权限或语料已更新，请重试。",
+                    HttpStatus.CONFLICT, true, Map.of());
+        }
+    }
+
+    private Map<String, DocumentItem> currentDocuments(CancellationToken cancel) {
+        cancel.throwIfCancelled();
+        var current = repository.documents().stream().collect(Collectors.toMap(DocumentItem::id, doc -> doc));
+        cancel.throwIfCancelled();
+        return current;
+    }
+
+    private static boolean authorized(DocumentItem doc, Integer version, RetrievalFilters filters, List<String> explicitDocIds) {
+        return doc != null && (doc.status() == DocumentStatus.INDEXED || doc.status() == DocumentStatus.ARCHIVED
+                && explicitDocIds != null && explicitDocIds.contains(doc.id()))
+                && (version == null || version == doc.version())
+                && AccessPolicy.permits(AccessPolicy.indexedAccess(doc), filters);
     }
 
     private static void emitFailure(ChatRequest request, Set<String> delivered, Consumer<ChatEvent> emit, RuntimeException error) {
@@ -287,6 +412,8 @@ public class ChatService {
         timings.retrieve = elapsed(start);
         var level = verifier.evidenceLevel(debug.finalTop(), properties.evidence());
         var sources = selectSources(debug.finalTop(), level);
+        var filters = AccessPolicy.effectiveFilters(new RetrievalFilters(request.accessRole(), request.department(), request.headingPath()));
+        verifySourcesAuthorized(sources, filters, request.docIds(), cancel);
         String raw = "";
         if (level != EvidenceLevel.REFUSED) {
             long generating = System.nanoTime();
@@ -295,24 +422,30 @@ public class ChatService {
             timings.generate = elapsed(generating);
         }
         long verifying = System.nanoTime();
-        var verified = AnswerVerifier.verifyAnswer(CitationParser.parseCitations(raw, sources.size()).sentences(), sources,
-                level, GateResult.SKIPPED, imageUrls(sources, cancel));
+        var parsed = CitationParser.parseCitations(raw, sources.size());
+        var verified = AnswerVerifier.verifyAnswer(parsed.sentences(), sources, level, GateResult.SKIPPED, imageUrls(sources, cancel),
+                parsed.invalidCitation() > 0 || parsed.unsupported());
         timings.verify = elapsed(verifying);
         String answer = verified.answer().isEmpty() ? Objects.requireNonNullElse(verified.verification().notice(), UNVERIFIED)
                 : verified.answer();
+        verifySourcesAuthorized(sources, filters, request.docIds(), cancel);
         return new AskResult(request.question(), answer, level, debug.route(), Boolean.TRUE.equals(debug.cacheHit()),
                 debug.appliedFilters(), verified.items(), verified.verification(), timings.result(start));
     }
 
     public EvaluationAnswer evaluationAnswer(String query, List<RetrieveHit> hits, EvalBudget budget) {
         var level = verifier.evidenceLevel(hits, properties.evidence());
-        if (level == EvidenceLevel.REFUSED) return new EvaluationAnswer(level, AnswerVerifier.REFUSAL, 0);
+        if (level == EvidenceLevel.REFUSED) {
+            var refused = AnswerVerifier.verifyAnswer(List.of(), List.of(), level, GateResult.SKIPPED, null);
+            return new EvaluationAnswer(level, AnswerVerifier.REFUSAL, 0, refused.verification());
+        }
         var sources = selectSources(hits, level);
         String answer = gateway.complete(generationRequest(query, sources, RouteIntent.CONCEPT, Tier.PREMIUM,
                 "", 750, budget, false), new CancellationToken());
-        var result = AnswerVerifier.verifyAnswer(CitationParser.parseCitations(answer, sources.size()).sentences(),
-                sources, level, GateResult.SKIPPED, null);
-        return new EvaluationAnswer(level, result.answer(), result.items().size());
+        var parsed = CitationParser.parseCitations(answer, sources.size());
+        var result = AnswerVerifier.verifyAnswer(parsed.sentences(), sources, level, GateResult.SKIPPED, null,
+                parsed.invalidCitation() > 0 || parsed.unsupported());
+        return new EvaluationAnswer(level, result.answer(), result.items().size(), result.verification());
     }
 
     private Map<String, JsonNullable<String>> imageUrls(List<RetrieveHit> sources, CancellationToken cancel) {
@@ -368,41 +501,81 @@ public class ChatService {
         ChatEvent.TimingsMs result(long start) { return new ChatEvent.TimingsMs(retrieve, generate, verify, elapsed(start)); }
     }
 
+    private static final class EventDelivery {
+        private final Consumer<ChatEvent> sink;
+        private final CancellationToken cancel;
+        private final Set<String> delivered = new HashSet<>();
+        private boolean failed;
+        private boolean doneEmitted;
+
+        private EventDelivery(Consumer<ChatEvent> sink, CancellationToken cancel) {
+            this.sink = sink;
+            this.cancel = cancel;
+        }
+
+        private synchronized void emit(ChatEvent event) {
+            if (doneEmitted || failed && !(event instanceof ChatEvent.Done)) return;
+            if (event instanceof ChatEvent.Done) doneEmitted = true;
+            send(event);
+        }
+
+        private synchronized void fail(ChatRequest request, RuntimeException error) {
+            if (doneEmitted || failed) return;
+            failed = true;
+            emitFailure(request, delivered, this::send, error);
+        }
+
+        private void send(ChatEvent event) {
+            cancel.throwIfCancelled();
+            try {
+                sink.accept(event);
+                delivered.add(event.type());
+            } catch (RuntimeException error) {
+                cancel.cancel();
+                throw error;
+            }
+        }
+    }
+
     private static final class AnswerStream {
         private final StringBuilder raw = new StringBuilder();
         private final StringBuilder answer = new StringBuilder();
         private final int sources;
         private final boolean buffer;
         private final Consumer<ChatEvent> emit;
+        private final Runnable verifySources;
         private int sent;
 
-        private AnswerStream(int sources, boolean buffer, Consumer<ChatEvent> emit) {
+        private AnswerStream(int sources, boolean buffer, Consumer<ChatEvent> emit, Runnable verifySources) {
             this.sources = sources;
             this.buffer = buffer;
             this.emit = emit;
+            this.verifySources = verifySources;
         }
 
-        private void accept(String delta) {
+        private synchronized void accept(String delta) {
             raw.append(delta);
             if (buffer) return;
-            var sentences = sentences();
+            var sentences = parsed().sentences();
             // The last sentence may still receive a detached citation or complete a decimal.
             for (; sent < sentences.size() - 1; sent++) {
+                verifySources.run();
                 var rendered = CitationParser.renderSentence(sentences.get(sent));
                 answer.append(rendered);
                 emit.accept(new ChatEvent.Token(rendered));
             }
         }
 
-        private List<CitedSentence> sentences() {
-            return CitationParser.parseCitations(raw.toString(), sources).sentences();
+        private synchronized CitationParser.Result parsed() {
+            return CitationParser.parseCitations(raw.toString(), sources);
         }
 
-        private String finish(List<CitedSentence> verified) {
+        private synchronized String finish(List<CitedSentence> verified) {
             String remaining = verified.subList(Math.min(sent, verified.size()), verified.size()).stream()
                     .map(CitationParser::renderSentence).collect(Collectors.joining());
             answer.append(remaining);
             for (int start = 0; start < remaining.length(); ) {
+                verifySources.run();
                 int end = remaining.offsetByCodePoints(start, Math.min(24, remaining.codePointCount(start, remaining.length())));
                 emit.accept(new ChatEvent.Token(remaining.substring(start, end)));
                 start = end;

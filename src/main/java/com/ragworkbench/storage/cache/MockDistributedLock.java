@@ -3,6 +3,7 @@ package com.ragworkbench.storage.cache;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.stereotype.Component;
 
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Supplier;
@@ -25,12 +26,20 @@ public class MockDistributedLock implements DistributedLock {
             selected.references++;
             return selected;
         });
-        entry.lock.lock();
+        boolean acquired = false;
         try {
+            entry.lock.lockInterruptibly();
+            acquired = true;
             return work.get();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new CancellationException("Lock acquisition interrupted");
         } finally {
-            entry.lock.unlock();
-            locks.compute(key, (id, current) -> --current.references == 0 ? null : current);
+            try {
+                if (acquired) entry.lock.unlock();
+            } finally {
+                locks.compute(key, (id, current) -> --current.references == 0 ? null : current);
+            }
         }
     }
 }

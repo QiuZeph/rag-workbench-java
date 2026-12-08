@@ -6,10 +6,10 @@ import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
 public final class CitationParser {
-    private static final Pattern MARK = Pattern.compile("\\[(\\d{1,2})\\]");
+    private static final Pattern MARK = Pattern.compile("\\[([0-9]+)\\]");
     private static final Pattern PARTS = Pattern.compile("(?:[^。．.!?！？\\n]|(?<=\\d)\\.(?=\\d))++[。．.!?！？\\n]*|[。．.!?！？\\n]+");
     private static final Pattern END = Pattern.compile("[。．.!?！？\\n]+\\z");
-    private static final Pattern SUFFIX = Pattern.compile("(?:\\s*\\[\\d{1,2}\\])+\\z", Pattern.UNICODE_CHARACTER_CLASS);
+    private static final Pattern SUFFIX = Pattern.compile("(?:\\s*\\[[0-9]+\\])+\\z", Pattern.UNICODE_CHARACTER_CLASS);
     public record CitedSentence(String text, List<Integer> indices, String ending) {}
     public record Result(List<CitedSentence> sentences, int invalidCitation, boolean unsupported) {}
 
@@ -40,7 +40,13 @@ public final class CitationParser {
             var markers = MARK.matcher(body.substring(end));
             var indices = new ArrayList<Integer>();
             while (markers.find()) {
-                int index = Integer.parseInt(markers.group(1));
+                int index;
+                try {
+                    index = Integer.parseInt(markers.group(1));
+                } catch (NumberFormatException ignored) {
+                    invalid++;
+                    continue;
+                }
                 if (index < 1 || index > count || indices.size() >= 4 || indices.contains(index)) invalid++;
                 else indices.add(index);
             }
@@ -49,6 +55,8 @@ public final class CitationParser {
             } else if (!indices.isEmpty() && !sentences.isEmpty() && sentences.getLast().indices().isEmpty()) {
                 var prior = sentences.removeLast();
                 sentences.add(new CitedSentence(prior.text(), List.copyOf(indices), prior.ending() + ending));
+            } else if (!indices.isEmpty()) {
+                invalid += indices.size();
             }
         }
         return new Result(List.copyOf(sentences), invalid, sentences.stream().anyMatch(sentence -> sentence.indices().isEmpty()));

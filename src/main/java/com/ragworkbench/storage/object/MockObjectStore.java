@@ -27,10 +27,21 @@ public class MockObjectStore implements ObjectStore {
     }
 
     @Override
+    public StoredObjectMeta stat(String key) {
+        var file = requireFile(key);
+        return new StoredObjectMeta(key, file.mime(), file.bytes().length, null);
+    }
+
+    @Override
     public StoredObjectStream openStream(String key) {
+        var file = requireFile(key);
+        return new StoredObjectStream(file.mime(), file.bytes().length, new ByteArrayInputStream(file.bytes()));
+    }
+
+    private Stored requireFile(String key) {
         var file = files.get(ObjectStore.safeKey(key));
         if (file == null) throw RagException.notFound("文件");
-        return new StoredObjectStream(file.mime(), file.bytes().length, new ByteArrayInputStream(file.bytes()));
+        return file;
     }
 
     @Override

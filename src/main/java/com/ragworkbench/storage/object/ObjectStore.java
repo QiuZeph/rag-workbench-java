@@ -13,6 +13,7 @@ public interface ObjectStore {
 
     /** The caller owns the supplied input stream. Use -1 when its length is unknown. */
     StoredObjectMeta putStream(String key, InputStream input, long contentLength, String mime) throws IOException;
+    StoredObjectMeta stat(String key) throws IOException;
     StoredObjectStream openStream(String key) throws IOException;
     void deleteDocument(String docId) throws IOException;
     boolean health();

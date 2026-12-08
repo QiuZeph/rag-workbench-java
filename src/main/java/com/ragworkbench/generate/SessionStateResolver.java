@@ -30,13 +30,20 @@ public final class SessionStateResolver {
 
     static SessionState resolveState(SessionState previous, ChatRequest request, ModelGateway gateway,
                                      CancellationToken cancel, EvalBudget budget, boolean rateLimited) {
-        cancel.throwIfCancelled();
-        String question = request.question();
-        var old = previous.filters();
-        boolean clear = request.docIds() == null && CLEAR.matcher(question).find();
-        var filters = new SessionFilters(request.docIds() != null ? request.docIds() : clear ? null : old.docIds(),
+        return resolveState(previous, request, gateway, cancel, budget, rateLimited, effectiveFilters(previous.filters(), request));
+    }
+
+    static SessionFilters effectiveFilters(SessionFilters old, ChatRequest request) {
+        boolean clear = request.docIds() == null && CLEAR.matcher(request.question()).find();
+        return new SessionFilters(request.docIds() != null ? request.docIds() : clear ? null : old.docIds(),
                 request.headingPath() != null ? request.headingPath() : clear ? null : old.headingPath(),
                 clear ? null : old.dateRange());
+    }
+
+    static SessionState resolveState(SessionState previous, ChatRequest request, ModelGateway gateway,
+                                     CancellationToken cancel, EvalBudget budget, boolean rateLimited, SessionFilters filters) {
+        cancel.throwIfCancelled();
+        String question = request.question();
         var history = tail(previous.turns(), 4);
         var entities = new LinkedHashMap<>(previous.entities());
         String resolved = question;

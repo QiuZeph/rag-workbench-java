@@ -47,24 +47,37 @@ public class KnowledgeController {
     }
 
     @GetMapping("/sessions")
-    Map<String, List<ChatService.SessionSummary>> sessions() { return Map.of("items", chat.listSessions()); }
+    Map<String, List<ChatService.SessionSummary>> sessions(@RequestParam(required = false) String accessRole,
+                                                           @RequestParam(required = false) String department) {
+        return Map.of("items", chat.listSessions(scope(accessRole, department)));
+    }
 
     @PostMapping("/sessions")
     @ResponseStatus(HttpStatus.CREATED)
     ChatService.CreatedSession createSession(@RequestBody(required = false) JsonNode body) {
         var input = new ApiInput(body);
-        return chat.createSession(input.text("title"), input.ids("docIds", 0));
+        return chat.createSession(input.text("title"), input.ids("docIds", 0), scope(input.role(), input.department()));
     }
 
     @GetMapping("/sessions/{id}")
-    SessionDetail session(@PathVariable String id) {
-        var state = chat.requireSession(id).state();
+    SessionDetail session(@PathVariable String id, @RequestParam(required = false) String accessRole,
+                          @RequestParam(required = false) String department) {
+        var state = chat.requireSession(id, scope(accessRole, department)).state();
         return new SessionDetail(id, state, state.turns());
     }
 
     @DeleteMapping("/sessions/{id}")
     @ResponseStatus(HttpStatus.NO_CONTENT)
-    void deleteSession(@PathVariable String id) { chat.deleteSession(id); }
+    void deleteSession(@PathVariable String id, @RequestParam(required = false) String accessRole,
+                       @RequestParam(required = false) String department) {
+        chat.deleteSession(id, scope(accessRole, department));
+    }
+
+    private static String scope(String role, String department) {
+        String requestedRole = role == null || role.isEmpty() ? null : role.strip();
+        String requestedDepartment = department == null || department.isEmpty() ? null : ApiInput.department(department);
+        return requestedRole == null && requestedDepartment == null ? null : ChatService.accessScope(requestedRole, requestedDepartment);
+    }
 
     record SessionDetail(String sessionId, SessionState state, List<SessionTurn> turns) {}
 }
