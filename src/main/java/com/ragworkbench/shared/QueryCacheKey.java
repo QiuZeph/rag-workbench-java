@@ -11,6 +11,7 @@ import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.text.Normalizer;
 import java.util.Comparator;
+import java.util.Arrays;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -29,6 +30,11 @@ public final class QueryCacheKey {
 
     public static String build(RetrieveRequest input, List<DocumentItem> documents, List<String> corpusIds,
                                List<GlossaryTerm> glossary, RetrievalOptions options) {
+        return build(input, documents, corpusIds, glossary, options, false);
+    }
+
+    public static String build(RetrieveRequest input, List<DocumentItem> documents, List<String> corpusIds,
+                               List<GlossaryTerm> glossary, RetrievalOptions options, boolean includeAccess) {
         List<String> requested = input.docIds() == null ? null : input.docIds().stream().distinct().sorted().toList();
         Set<String> restricted = corpusIds == null ? null : Set.copyOf(corpusIds);
         Set<String> explicit = requested == null ? null : Set.copyOf(requested);
@@ -47,6 +53,9 @@ public final class QueryCacheKey {
                 .filter(id -> selected(id, explicit, restricted)).toList());
         value.put("corpusVersion", corpusVersion.stream()
                 .map(d -> List.of(d.id(), d.version(), d.updatedAt(), d.status().value())).toList());
+        if (includeAccess) {
+            value.put("corpusAccess", corpusVersion.stream().map(d -> Arrays.asList(d.department(), d.accessRoles())).toList());
+        }
         value.put("topK", input.topK() == null ? 5 : input.topK());
         value.put("enableGlossary", enabled(input.enableGlossary()));
         value.put("enableHyde", enabled(input.enableHyde()));

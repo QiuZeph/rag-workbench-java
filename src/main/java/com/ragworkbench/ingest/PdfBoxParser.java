@@ -181,8 +181,7 @@ public class PdfBoxParser {
             int number = getCurrentPageNo();
             var size = viewport.size();
             glyphs.removeIf(glyph -> {
-                if (glyph.box != null) return false;
-                if (glyph.end > glyph.start) return true;
+                if (glyph.end > glyph.start) return glyph.box == null;
                 double along = (glyph.orientation & 1) == 0 ? glyph.start : -glyph.start;
                 boolean vertical = glyph.orientation >= 2;
                 return along < 0 || along > size.get(vertical ? 1 : 0)

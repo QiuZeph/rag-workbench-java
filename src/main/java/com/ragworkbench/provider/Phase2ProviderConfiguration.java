@@ -2,6 +2,7 @@ package com.ragworkbench.provider;
 
 import com.ragworkbench.config.RagProperties;
 import com.ragworkbench.storage.cache.RateLimiterService;
+import io.micrometer.core.instrument.MeterRegistry;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 
@@ -13,8 +14,12 @@ class Phase2ProviderConfiguration {
         return EmbeddingClient.create(properties, limiter, transport);
     }
 
-    @Bean LlmTextClient llmTextClient(RagProperties properties, ProviderHttp.Transport transport) {
-        return LlmTextClient.create(properties, transport);
+    @Bean ModelGateway modelGateway(RagProperties properties, RateLimiterService limiter, MeterRegistry meters) {
+        return new ModelGateway(properties, limiter, meters, new SpringAiModelBackend(properties.llm()));
+    }
+
+    @Bean RerankClient rerankClient(RagProperties properties, ProviderHttp.Transport transport, MeterRegistry meters) {
+        return new RerankClient(properties, transport, meters);
     }
 
     @Bean MineruClient mineruClient(RagProperties properties, RateLimiterService limiter, ProviderHttp.Transport transport) {

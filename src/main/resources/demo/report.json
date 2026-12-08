@@ -1,0 +1,684 @@
+{
+    "id":  "demo-report",
+    "datasetId":  "mock",
+    "createdAt":  1796390928831,
+    "gitSha":  "uncommitted",
+    "corpusVersion":  "250940cc2a95773663326d451830b787e7e70c26a829148b394dd96ca48ef3ab",
+    "datasetVersion":  "e8ed74d00f4b5d68822ec10d95253c2506fd880e44ccf6e16df62c8390e0c459",
+    "subsets":  [
+                    {
+                        "group":  "B0",
+                        "subset":  "FACT_LOOKUP",
+                        "n":  1,
+                        "recallAt10":  1,
+                        "deltaRecallAt10VsB0":  0
+                    },
+                    {
+                        "group":  "B0",
+                        "subset":  "HYDE_ELIGIBLE",
+                        "n":  2,
+                        "recallAt10":  0.5,
+                        "deltaRecallAt10VsB0":  0
+                    },
+                    {
+                        "group":  "B0",
+                        "subset":  "GLOSSARY",
+                        "n":  2,
+                        "recallAt10":  0.5,
+                        "deltaRecallAt10VsB0":  0
+                    },
+                    {
+                        "group":  "B1",
+                        "subset":  "FACT_LOOKUP",
+                        "n":  1,
+                        "recallAt10":  1,
+                        "deltaRecallAt10VsB0":  0
+                    },
+                    {
+                        "group":  "B1",
+                        "subset":  "HYDE_ELIGIBLE",
+                        "n":  2,
+                        "recallAt10":  0.5,
+                        "deltaRecallAt10VsB0":  0
+                    },
+                    {
+                        "group":  "B1",
+                        "subset":  "GLOSSARY",
+                        "n":  2,
+                        "recallAt10":  0.5,
+                        "deltaRecallAt10VsB0":  0
+                    },
+                    {
+                        "group":  "B2",
+                        "subset":  "FACT_LOOKUP",
+                        "n":  1,
+                        "recallAt10":  1,
+                        "deltaRecallAt10VsB0":  0
+                    },
+                    {
+                        "group":  "B2",
+                        "subset":  "HYDE_ELIGIBLE",
+                        "n":  2,
+                        "recallAt10":  0.5,
+                        "deltaRecallAt10VsB0":  0
+                    },
+                    {
+                        "group":  "B2",
+                        "subset":  "GLOSSARY",
+                        "n":  2,
+                        "recallAt10":  0.5,
+                        "deltaRecallAt10VsB0":  0
+                    },
+                    {
+                        "group":  "B3",
+                        "subset":  "FACT_LOOKUP",
+                        "n":  1,
+                        "recallAt10":  1,
+                        "deltaRecallAt10VsB0":  0
+                    },
+                    {
+                        "group":  "B3",
+                        "subset":  "HYDE_ELIGIBLE",
+                        "n":  2,
+                        "recallAt10":  0.5,
+                        "deltaRecallAt10VsB0":  0
+                    },
+                    {
+                        "group":  "B3",
+                        "subset":  "GLOSSARY",
+                        "n":  2,
+                        "recallAt10":  1,
+                        "deltaRecallAt10VsB0":  0.5
+                    },
+                    {
+                        "group":  "B4",
+                        "subset":  "FACT_LOOKUP",
+                        "n":  1,
+                        "recallAt10":  1,
+                        "deltaRecallAt10VsB0":  0
+                    },
+                    {
+                        "group":  "B4",
+                        "subset":  "HYDE_ELIGIBLE",
+                        "n":  2,
+                        "recallAt10":  0.5,
+                        "deltaRecallAt10VsB0":  0
+                    },
+                    {
+                        "group":  "B4",
+                        "subset":  "GLOSSARY",
+                        "n":  2,
+                        "recallAt10":  1,
+                        "deltaRecallAt10VsB0":  0.5
+                    },
+                    {
+                        "group":  "B5",
+                        "subset":  "FACT_LOOKUP",
+                        "n":  1,
+                        "recallAt10":  1,
+                        "deltaRecallAt10VsB0":  0
+                    },
+                    {
+                        "group":  "B5",
+                        "subset":  "HYDE_ELIGIBLE",
+                        "n":  2,
+                        "recallAt10":  0.5,
+                        "deltaRecallAt10VsB0":  0
+                    },
+                    {
+                        "group":  "B5",
+                        "subset":  "GLOSSARY",
+                        "n":  2,
+                        "recallAt10":  1,
+                        "deltaRecallAt10VsB0":  0.5
+                    }
+                ],
+    "groups":  [
+                   "B0",
+                   "B1",
+                   "B2",
+                   "B3",
+                   "B4",
+                   "B5"
+               ],
+    "metrics":  [
+                    {
+                        "group":  "B0",
+                        "label":  "纯向量",
+                        "n":  4,
+                        "recallAt5":  0.5,
+                        "recallAt10":  0.5,
+                        "precisionAt5":  0.1,
+                        "mrr":  0.5,
+                        "ndcgAt10":  0.5,
+                        "hitRateAt10":  0.5,
+                        "p50LatencyMs":  0.4505000000003747,
+                        "avgCitations":  1,
+                        "noCitationRate":  0,
+                        "deltaRecallAt10VsB0":  0,
+                        "refusalAccuracy":  1,
+                        "judgeFaithfulness":  1,
+                        "judgeRelevancy":  1
+                    },
+                    {
+                        "group":  "B1",
+                        "label":  "混合检索与 RRF",
+                        "n":  4,
+                        "recallAt5":  0.5,
+                        "recallAt10":  0.5,
+                        "precisionAt5":  0.1,
+                        "mrr":  0.5,
+                        "ndcgAt10":  0.5,
+                        "hitRateAt10":  0.5,
+                        "p50LatencyMs":  0.19059999999990396,
+                        "avgCitations":  1,
+                        "noCitationRate":  0,
+                        "deltaRecallAt10VsB0":  0,
+                        "refusalAccuracy":  1,
+                        "judgeFaithfulness":  1,
+                        "judgeRelevancy":  1
+                    },
+                    {
+                        "group":  "B2",
+                        "label":  "加入精排",
+                        "n":  4,
+                        "recallAt5":  0.5,
+                        "recallAt10":  0.5,
+                        "precisionAt5":  0.1,
+                        "mrr":  0.5,
+                        "ndcgAt10":  0.5,
+                        "hitRateAt10":  0.5,
+                        "p50LatencyMs":  0.21674999999959255,
+                        "avgCitations":  1,
+                        "noCitationRate":  0,
+                        "deltaRecallAt10VsB0":  0,
+                        "refusalAccuracy":  1,
+                        "judgeFaithfulness":  1,
+                        "judgeRelevancy":  1
+                    },
+                    {
+                        "group":  "B3",
+                        "label":  "加入术语改写",
+                        "n":  4,
+                        "recallAt5":  0.75,
+                        "recallAt10":  0.75,
+                        "precisionAt5":  0.15000000000000002,
+                        "mrr":  0.75,
+                        "ndcgAt10":  0.75,
+                        "hitRateAt10":  0.75,
+                        "p50LatencyMs":  0.2874499999998079,
+                        "avgCitations":  1,
+                        "noCitationRate":  0,
+                        "deltaRecallAt10VsB0":  0.25,
+                        "refusalAccuracy":  1,
+                        "judgeFaithfulness":  1,
+                        "judgeRelevancy":  1
+                    },
+                    {
+                        "group":  "B4",
+                        "label":  "展开父块",
+                        "n":  4,
+                        "recallAt5":  0.75,
+                        "recallAt10":  0.75,
+                        "precisionAt5":  0.15000000000000002,
+                        "mrr":  0.75,
+                        "ndcgAt10":  0.75,
+                        "hitRateAt10":  0.75,
+                        "p50LatencyMs":  0.205000000000382,
+                        "avgCitations":  1,
+                        "noCitationRate":  0,
+                        "deltaRecallAt10VsB0":  0.25,
+                        "refusalAccuracy":  1,
+                        "judgeFaithfulness":  1,
+                        "judgeRelevancy":  1
+                    },
+                    {
+                        "group":  "B5",
+                        "label":  "条件 HyDE",
+                        "n":  4,
+                        "recallAt5":  0.75,
+                        "recallAt10":  0.75,
+                        "precisionAt5":  0.15000000000000002,
+                        "mrr":  0.75,
+                        "ndcgAt10":  0.75,
+                        "hitRateAt10":  0.75,
+                        "p50LatencyMs":  0.22620000000051732,
+                        "avgCitations":  1,
+                        "noCitationRate":  0,
+                        "deltaRecallAt10VsB0":  0.25,
+                        "refusalAccuracy":  1,
+                        "judgeFaithfulness":  1,
+                        "judgeRelevancy":  1
+                    }
+                ],
+    "questions":  [
+                      {
+                          "questionId":  "q-01",
+                          "query":  "变频器过热如何排查？",
+                          "group":  "B0",
+                          "retrievedIds":  [
+                                               "demo-thermal",
+                                               "demo-isolation"
+                                           ],
+                          "goldChunkIds":  [
+                                               "demo-thermal"
+                                           ],
+                          "recallAt10":  1,
+                          "latencyMs":  1.6889000000001033,
+                          "refused":  false,
+                          "docRecallAt10":  1,
+                          "deltaRecallAt10VsB0":  0
+                      },
+                      {
+                          "questionId":  "q-02",
+                          "query":  "VX-204B 的功率和检查周期？",
+                          "group":  "B0",
+                          "retrievedIds":  [
+                                               "demo-power-table"
+                                           ],
+                          "goldChunkIds":  [
+                                               "demo-power-table"
+                                           ],
+                          "recallAt10":  1,
+                          "latencyMs":  0.21420000000034634,
+                          "refused":  false,
+                          "docRecallAt10":  1,
+                          "deltaRecallAt10VsB0":  0
+                      },
+                      {
+                          "questionId":  "q-03",
+                          "query":  "北美仓库的退货政策是什么？",
+                          "group":  "B0",
+                          "retrievedIds":  [
+
+                                           ],
+                          "goldChunkIds":  [
+
+                                           ],
+                          "recallAt10":  0,
+                          "latencyMs":  0.183100000000195,
+                          "refused":  true,
+                          "deltaRecallAt10VsB0":  0
+                      },
+                      {
+                          "questionId":  "q-04",
+                          "query":  "LOTO",
+                          "group":  "B0",
+                          "retrievedIds":  [
+
+                                           ],
+                          "goldChunkIds":  [
+                                               "demo-isolation"
+                                           ],
+                          "recallAt10":  0,
+                          "latencyMs":  0.6868000000004031,
+                          "refused":  true,
+                          "docRecallAt10":  0,
+                          "deltaRecallAt10VsB0":  0
+                      },
+                      {
+                          "questionId":  "q-01",
+                          "query":  "变频器过热如何排查？",
+                          "group":  "B1",
+                          "retrievedIds":  [
+                                               "demo-thermal",
+                                               "demo-isolation"
+                                           ],
+                          "goldChunkIds":  [
+                                               "demo-thermal"
+                                           ],
+                          "recallAt10":  1,
+                          "latencyMs":  0.8697999999994863,
+                          "refused":  false,
+                          "docRecallAt10":  1,
+                          "deltaRecallAt10VsB0":  0
+                      },
+                      {
+                          "questionId":  "q-02",
+                          "query":  "VX-204B 的功率和检查周期？",
+                          "group":  "B1",
+                          "retrievedIds":  [
+                                               "demo-power-table"
+                                           ],
+                          "goldChunkIds":  [
+                                               "demo-power-table"
+                                           ],
+                          "recallAt10":  1,
+                          "latencyMs":  0.21450000000004366,
+                          "refused":  false,
+                          "docRecallAt10":  1,
+                          "deltaRecallAt10VsB0":  0
+                      },
+                      {
+                          "questionId":  "q-03",
+                          "query":  "北美仓库的退货政策是什么？",
+                          "group":  "B1",
+                          "retrievedIds":  [
+
+                                           ],
+                          "goldChunkIds":  [
+
+                                           ],
+                          "recallAt10":  0,
+                          "latencyMs":  0.16669999999976426,
+                          "refused":  true,
+                          "deltaRecallAt10VsB0":  0
+                      },
+                      {
+                          "questionId":  "q-04",
+                          "query":  "LOTO",
+                          "group":  "B1",
+                          "retrievedIds":  [
+
+                                           ],
+                          "goldChunkIds":  [
+                                               "demo-isolation"
+                                           ],
+                          "recallAt10":  0,
+                          "latencyMs":  0.15449999999964348,
+                          "refused":  true,
+                          "docRecallAt10":  0,
+                          "deltaRecallAt10VsB0":  0
+                      },
+                      {
+                          "questionId":  "q-01",
+                          "query":  "变频器过热如何排查？",
+                          "group":  "B2",
+                          "retrievedIds":  [
+                                               "demo-thermal",
+                                               "demo-isolation"
+                                           ],
+                          "goldChunkIds":  [
+                                               "demo-thermal"
+                                           ],
+                          "recallAt10":  1,
+                          "latencyMs":  0.42559999999957654,
+                          "refused":  false,
+                          "docRecallAt10":  1,
+                          "deltaRecallAt10VsB0":  0
+                      },
+                      {
+                          "questionId":  "q-02",
+                          "query":  "VX-204B 的功率和检查周期？",
+                          "group":  "B2",
+                          "retrievedIds":  [
+                                               "demo-power-table"
+                                           ],
+                          "goldChunkIds":  [
+                                               "demo-power-table"
+                                           ],
+                          "recallAt10":  1,
+                          "latencyMs":  0.24689999999918655,
+                          "refused":  false,
+                          "docRecallAt10":  1,
+                          "deltaRecallAt10VsB0":  0
+                      },
+                      {
+                          "questionId":  "q-03",
+                          "query":  "北美仓库的退货政策是什么？",
+                          "group":  "B2",
+                          "retrievedIds":  [
+
+                                           ],
+                          "goldChunkIds":  [
+
+                                           ],
+                          "recallAt10":  0,
+                          "latencyMs":  0.18659999999999854,
+                          "refused":  true,
+                          "deltaRecallAt10VsB0":  0
+                      },
+                      {
+                          "questionId":  "q-04",
+                          "query":  "LOTO",
+                          "group":  "B2",
+                          "retrievedIds":  [
+
+                                           ],
+                          "goldChunkIds":  [
+                                               "demo-isolation"
+                                           ],
+                          "recallAt10":  0,
+                          "latencyMs":  0.13040000000000873,
+                          "refused":  true,
+                          "docRecallAt10":  0,
+                          "deltaRecallAt10VsB0":  0
+                      },
+                      {
+                          "questionId":  "q-01",
+                          "query":  "变频器过热如何排查？",
+                          "group":  "B3",
+                          "retrievedIds":  [
+                                               "demo-thermal",
+                                               "demo-isolation"
+                                           ],
+                          "goldChunkIds":  [
+                                               "demo-thermal"
+                                           ],
+                          "recallAt10":  1,
+                          "latencyMs":  0.742099999999482,
+                          "refused":  false,
+                          "docRecallAt10":  1,
+                          "deltaRecallAt10VsB0":  0
+                      },
+                      {
+                          "questionId":  "q-02",
+                          "query":  "VX-204B 的功率和检查周期？",
+                          "group":  "B3",
+                          "retrievedIds":  [
+                                               "demo-power-table"
+                                           ],
+                          "goldChunkIds":  [
+                                               "demo-power-table"
+                                           ],
+                          "recallAt10":  1,
+                          "latencyMs":  0.2460000000000946,
+                          "refused":  false,
+                          "docRecallAt10":  1,
+                          "deltaRecallAt10VsB0":  0
+                      },
+                      {
+                          "questionId":  "q-03",
+                          "query":  "北美仓库的退货政策是什么？",
+                          "group":  "B3",
+                          "retrievedIds":  [
+
+                                           ],
+                          "goldChunkIds":  [
+
+                                           ],
+                          "recallAt10":  0,
+                          "latencyMs":  0.1558999999997468,
+                          "refused":  true,
+                          "deltaRecallAt10VsB0":  0
+                      },
+                      {
+                          "questionId":  "q-04",
+                          "query":  "LOTO",
+                          "group":  "B3",
+                          "retrievedIds":  [
+                                               "demo-isolation"
+                                           ],
+                          "goldChunkIds":  [
+                                               "demo-isolation"
+                                           ],
+                          "recallAt10":  1,
+                          "latencyMs":  0.32889999999952124,
+                          "refused":  false,
+                          "docRecallAt10":  1,
+                          "deltaRecallAt10VsB0":  1
+                      },
+                      {
+                          "questionId":  "q-01",
+                          "query":  "变频器过热如何排查？",
+                          "group":  "B4",
+                          "retrievedIds":  [
+                                               "demo-thermal",
+                                               "demo-isolation"
+                                           ],
+                          "goldChunkIds":  [
+                                               "demo-thermal"
+                                           ],
+                          "recallAt10":  1,
+                          "latencyMs":  0.3940999999995256,
+                          "refused":  false,
+                          "docRecallAt10":  1,
+                          "deltaRecallAt10VsB0":  0
+                      },
+                      {
+                          "questionId":  "q-02",
+                          "query":  "VX-204B 的功率和检查周期？",
+                          "group":  "B4",
+                          "retrievedIds":  [
+                                               "demo-power-table"
+                                           ],
+                          "goldChunkIds":  [
+                                               "demo-power-table"
+                                           ],
+                          "recallAt10":  1,
+                          "latencyMs":  0.21790000000055443,
+                          "refused":  false,
+                          "docRecallAt10":  1,
+                          "deltaRecallAt10VsB0":  0
+                      },
+                      {
+                          "questionId":  "q-03",
+                          "query":  "北美仓库的退货政策是什么？",
+                          "group":  "B4",
+                          "retrievedIds":  [
+
+                                           ],
+                          "goldChunkIds":  [
+
+                                           ],
+                          "recallAt10":  0,
+                          "latencyMs":  0.17699999999967986,
+                          "refused":  true,
+                          "deltaRecallAt10VsB0":  0
+                      },
+                      {
+                          "questionId":  "q-04",
+                          "query":  "LOTO",
+                          "group":  "B4",
+                          "retrievedIds":  [
+                                               "demo-isolation"
+                                           ],
+                          "goldChunkIds":  [
+                                               "demo-isolation"
+                                           ],
+                          "recallAt10":  1,
+                          "latencyMs":  0.19210000000020955,
+                          "refused":  false,
+                          "docRecallAt10":  1,
+                          "deltaRecallAt10VsB0":  1
+                      },
+                      {
+                          "questionId":  "q-01",
+                          "query":  "变频器过热如何排查？",
+                          "group":  "B5",
+                          "retrievedIds":  [
+                                               "demo-thermal",
+                                               "demo-isolation"
+                                           ],
+                          "goldChunkIds":  [
+                                               "demo-thermal"
+                                           ],
+                          "recallAt10":  1,
+                          "latencyMs":  0.43400000000019645,
+                          "refused":  false,
+                          "docRecallAt10":  1,
+                          "deltaRecallAt10VsB0":  0
+                      },
+                      {
+                          "questionId":  "q-02",
+                          "query":  "VX-204B 的功率和检查周期？",
+                          "group":  "B5",
+                          "retrievedIds":  [
+                                               "demo-power-table"
+                                           ],
+                          "goldChunkIds":  [
+                                               "demo-power-table"
+                                           ],
+                          "recallAt10":  1,
+                          "latencyMs":  0.20500000000083674,
+                          "refused":  false,
+                          "docRecallAt10":  1,
+                          "deltaRecallAt10VsB0":  0
+                      },
+                      {
+                          "questionId":  "q-03",
+                          "query":  "北美仓库的退货政策是什么？",
+                          "group":  "B5",
+                          "retrievedIds":  [
+
+                                           ],
+                          "goldChunkIds":  [
+
+                                           ],
+                          "recallAt10":  0,
+                          "latencyMs":  0.2474000000001979,
+                          "refused":  true,
+                          "deltaRecallAt10VsB0":  0
+                      },
+                      {
+                          "questionId":  "q-04",
+                          "query":  "LOTO",
+                          "group":  "B5",
+                          "retrievedIds":  [
+                                               "demo-isolation"
+                                           ],
+                          "goldChunkIds":  [
+                                               "demo-isolation"
+                                           ],
+                          "recallAt10":  1,
+                          "latencyMs":  0.2014999999992142,
+                          "refused":  false,
+                          "docRecallAt10":  1,
+                          "deltaRecallAt10VsB0":  1
+                      }
+                  ],
+    "models":  {
+                   "embedding":  "qwen3.7-text-embedding-flash",
+                   "embeddingDimensions":  1024,
+                   "rerank":  "qwen3-rerank",
+                   "llm":  "qwen4-max"
+               },
+    "judgeSamples":  [
+                         {
+                             "questionId":  "q-01",
+                             "group":  "B0",
+                             "faithfulness":  1,
+                             "relevancy":  1
+                         },
+                         {
+                             "questionId":  "q-01",
+                             "group":  "B1",
+                             "faithfulness":  1,
+                             "relevancy":  1
+                         },
+                         {
+                             "questionId":  "q-01",
+                             "group":  "B2",
+                             "faithfulness":  1,
+                             "relevancy":  1
+                         },
+                         {
+                             "questionId":  "q-01",
+                             "group":  "B3",
+                             "faithfulness":  1,
+                             "relevancy":  1
+                         },
+                         {
+                             "questionId":  "q-01",
+                             "group":  "B4",
+                             "faithfulness":  1,
+                             "relevancy":  1
+                         },
+                         {
+                             "questionId":  "q-01",
+                             "group":  "B5",
+                             "faithfulness":  1,
+                             "relevancy":  1
+                         }
+                     ]
+}

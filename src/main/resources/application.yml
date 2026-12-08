@@ -3,6 +3,13 @@ server:
   port: ${SERVER_PORT:8080}
 
 spring:
+  jackson:
+    deserialization:
+      fail-on-trailing-tokens: true
+  servlet:
+    multipart:
+      max-file-size: 60MB
+      max-request-size: 65MB
   application:
     name: rag-workbench-java
   threads:
@@ -45,6 +52,7 @@ rocketmq:
     group: rag-ingest-producer
 
 rag:
+  seed-demo: false
   mode: ${RAG_MODE:mock}
   doc-store-mode: ${DOC_STORE_MODE:hybrid-dual}
   dashscope:

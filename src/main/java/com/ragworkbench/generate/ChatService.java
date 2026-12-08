@@ -1,0 +1,413 @@
+package com.ragworkbench.generate;
+
+import com.ragworkbench.config.RagProperties;
+import com.ragworkbench.contract.*;
+import com.ragworkbench.error.RagException;
+import com.ragworkbench.generate.CitationParser.CitedSentence;
+import com.ragworkbench.provider.*;
+import com.ragworkbench.provider.LlmCompletionRequest.Message;
+import com.ragworkbench.provider.LlmCompletionRequest.Tier;
+import com.ragworkbench.retrieve.HybridRetrievalService;
+import com.ragworkbench.retrieve.RetrievalOptions;
+import com.ragworkbench.shared.AccessPolicy;
+import com.ragworkbench.storage.cache.DistributedLock;
+import com.ragworkbench.storage.repo.Repository;
+import com.ragworkbench.storage.repo.SessionRecord;
+import org.openapitools.jackson.nullable.JsonNullable;
+import org.springframework.stereotype.Service;
+
+import java.io.IOException;
+import java.util.*;
+import java.util.function.Consumer;
+import java.util.regex.Pattern;
+import java.util.stream.Collectors;
+
+@Service
+public class ChatService {
+    private static final String UNVERIFIED = "这项结论未能核实。";
+    private static final String CHAT_FAILURE = "问答处理失败，请重试。";
+    private static final Pattern INLINE_MARKER = Pattern.compile("\\[\\d+\\]");
+    private static final Verification.Gates SKIPPED = new Verification.Gates(
+            GateResult.SKIPPED, GateResult.SKIPPED, GateResult.SKIPPED, GateResult.SKIPPED);
+
+    public record CreatedSession(String sessionId, long createdAt) {}
+    public record SessionSummary(String sessionId, String title, long updatedAt, long turnCount) {}
+    public record SemanticResult(List<CitedSentence> sentences, GateResult gate) {}
+    public record AskResult(String question, String answer, EvidenceLevel evidenceLevel, RouteDecision route,
+                            boolean cacheHit, RetrievalFilters appliedFilters, List<CitationItem> citations,
+                            Verification verification, ChatEvent.TimingsMs timingsMs) {}
+    public record EvaluationAnswer(EvidenceLevel level, String answer, int citations) {}
+
+    private final RagProperties properties;
+    private final Repository repository;
+    private final HybridRetrievalService retrieval;
+    private final ModelGateway gateway;
+    private final DistributedLock lock;
+    private final AnswerVerifier verifier;
+
+    public ChatService(RagProperties properties, Repository repository, HybridRetrievalService retrieval,
+                       ModelGateway gateway, DistributedLock lock, AnswerVerifier verifier) {
+        this.properties = properties;
+        this.repository = repository;
+        this.retrieval = retrieval;
+        this.gateway = gateway;
+        this.lock = lock;
+        this.verifier = verifier;
+    }
+
+    public CreatedSession createSession(String title, List<String> docIds) {
+        String id = UUID.randomUUID().toString();
+        long now = System.currentTimeMillis();
+        repository.saveSession(new SessionRecord(title == null ? "新对话" : title, now, now,
+                SessionStateResolver.newState(id, docIds), null, null));
+        return new CreatedSession(id, now);
+    }
+
+    public SessionRecord requireSession(String id) {
+        return repository.session(id).orElseThrow(() -> RagException.notFound("会话"));
+    }
+
+    public List<SessionSummary> listSessions() {
+        return repository.sessions().stream().sorted(Comparator.comparingLong(SessionRecord::updatedAt).reversed())
+                .map(session -> new SessionSummary(session.state().sessionId(), session.title(), session.updatedAt(),
+                        session.state().turns().stream().filter(turn -> turn.role() == SessionRole.USER).count())).toList();
+    }
+
+    public void deleteSession(String id) {
+        lock.runWithLock("session:" + id, () -> {
+            requireSession(id);
+            repository.deleteSession(id);
+        });
+    }
+
+    public List<GlossaryTerm> listTerms(String domain) {
+        return repository.terms().stream().filter(term -> domain == null || domain.isEmpty() || domain.equals(term.domain())).toList();
+    }
+
+    public GlossaryTerm saveTerm(GlossaryTerm term) {
+        return lock.runWithLock("glossary", () -> {
+            String id = term.id();
+            if (id == null) id = repository.terms().stream().filter(old -> old.term().equals(term.term())
+                    && old.domain().equals(term.domain())).findFirst().map(GlossaryTerm::id).orElseGet(() -> UUID.randomUUID().toString());
+            var item = new GlossaryTerm(id, term.term(), term.synonyms(), term.definition(), term.contextTags(),
+                    term.domain(), term.usageExample(), term.stopWords());
+            repository.saveTerm(item);
+            return item;
+        });
+    }
+
+    public List<RetrieveHit> selectSources(List<RetrieveHit> hits, EvidenceLevel level) {
+        if (level == EvidenceLevel.REFUSED) return List.of();
+        if (level == EvidenceLevel.WEAK) return hits.stream().limit(1).toList();
+        var thresholds = properties.evidence();
+        return hits.stream().filter(hit -> hit.scores().rerank() == null
+                ? hit.scores().finalScore() >= thresholds.local().weak() : hit.scores().rerank() >= thresholds.rerank().weak()).toList();
+    }
+
+    public static SemanticResult semanticVerify(List<CitedSentence> sentences, List<RetrieveHit> hits,
+                                                 ModelGateway gateway, CancellationToken cancel) {
+        return semanticVerify(sentences, hits, gateway, cancel, false);
+    }
+
+    private static SemanticResult semanticVerify(List<CitedSentence> sentences, List<RetrieveHit> hits,
+                                                  ModelGateway gateway, CancellationToken cancel, boolean online) {
+        var checked = new ArrayList<CitedSentence>();
+        GateResult gate = GateResult.PASS;
+        for (var sentence : sentences) {
+            cancel.throwIfCancelled();
+            var sources = sentence.indices().stream().filter(index -> index >= 1 && index <= hits.size())
+                    .map(index -> hits.get(index - 1).snippet()).toList();
+            if (sources.isEmpty() || sources.size() != sentence.indices().size()) {
+                gate = GateResult.FAIL;
+                continue;
+            }
+            try {
+                var result = assess(sentence.text(), sources, gateway, cancel, online);
+                if (result.path("entailed").isBoolean() && result.path("entailed").booleanValue()) {
+                    checked.add(sentence);
+                    continue;
+                }
+                var refinement = result.path("refined");
+                String refined = refinement.isTextual() ? INLINE_MARKER.matcher(refinement.textValue().strip()).replaceAll("") : "";
+                if (!refined.isBlank() && assess(refined, sources, gateway, cancel, online).path("entailed").equals(
+                        com.fasterxml.jackson.databind.node.BooleanNode.TRUE)) {
+                    checked.add(new CitedSentence(refined, sentence.indices(), sentence.ending()));
+                } else {
+                    gate = GateResult.FAIL;
+                }
+            } catch (IOException ignored) {
+                cancel.throwIfCancelled();
+                gate = GateResult.FAIL;
+            } catch (RuntimeException error) {
+                ModelGateway.rethrowControlFailure(error, cancel);
+                gate = GateResult.FAIL;
+            }
+        }
+        return new SemanticResult(List.copyOf(checked), gate);
+    }
+
+    private static com.fasterxml.jackson.databind.JsonNode assess(String claim, List<String> sources,
+                                                                  ModelGateway gateway, CancellationToken cancel,
+                                                                  boolean online) throws IOException {
+        String mock = ProviderHttp.json(Map.of("entailed", sources.stream().anyMatch(source -> source.contains(claim)), "refined", ""));
+        String raw = gateway.complete(new GatewayRequest(Tier.BALANCED, List.of(
+                new Message("system", "根据证据判断结论是否完全成立。只返回 JSON {entailed:boolean, refined:string}。不成立时可给出一句证据可直接支持的修订。"),
+                new Message("user", ProviderHttp.json(Map.of("claim", claim, "sources", sources)))),
+                true, 220, mock, null, online, null), cancel);
+        return ProviderHttp.read(raw);
+    }
+
+    public void stream(ChatRequest request, Consumer<ChatEvent> sink, CancellationToken cancel) {
+        long start = System.nanoTime();
+        String turnId = UUID.randomUUID().toString();
+        var delivered = new HashSet<String>();
+        var timings = new Timings();
+        Consumer<ChatEvent> emit = event -> {
+            cancel.throwIfCancelled();
+            try {
+                sink.accept(event);
+                delivered.add(event.type());
+            } catch (RuntimeException error) {
+                cancel.cancel();
+                throw error;
+            }
+        };
+        try (var registration = cancel.interruptCurrentThread()) {
+            lock.runWithLock("session:" + request.sessionId(), () -> runTurn(request, emit, cancel, timings));
+        } catch (RuntimeException error) {
+            if (!cancel.isCancelled() && !(error instanceof java.util.concurrent.CancellationException)) {
+                emitFailure(request, delivered, emit, error);
+            } else {
+                cancel.cancel();
+                return;
+            }
+        } finally {
+            if (!cancel.isCancelled()) emit.accept(new ChatEvent.Done(turnId, timings.result(start)));
+        }
+    }
+
+    private void runTurn(ChatRequest request, Consumer<ChatEvent> emit, CancellationToken cancel, Timings timings) {
+        cancel.throwIfCancelled();
+        var session = requireSession(request.sessionId());
+        var prior = session.state();
+        var filters = AccessPolicy.effectiveFilters(new RetrievalFilters(request.accessRole(), request.department(), request.headingPath()));
+        String accessScope = ProviderHttp.json(Arrays.asList(filters.accessRole(), filters.department()));
+        boolean sameScope = Objects.equals(accessScope, session.accessScope() == null ? "[null,null]" : session.accessScope());
+        int scopeTurns = sameScope ? Math.clamp(session.scopeTurnCount() == null ? prior.turns().size()
+                : session.scopeTurnCount(), 0, prior.turns().size()) : 0;
+        var previous = new SessionState(prior.sessionId(), List.copyOf(SessionStateResolver.tail(prior.turns(), scopeTurns)),
+                sameScope ? prior.resolvedQuery() : "", sameScope ? prior.entities() : Map.of(), prior.filters(),
+                sameScope ? prior.lastCitations() : List.of(), sameScope ? prior.hydeCache() : null);
+        var state = SessionStateResolver.resolveState(previous, request, gateway, cancel, null, true);
+        long phaseStart = System.nanoTime();
+        boolean fast = Boolean.TRUE.equals(request.fastMode());
+        var debug = retrieval.retrieve(retrieveRequest(state.resolvedQuery(), state.filters().docIds(), null, fast,
+                request.accessRole(), request.department(), state.filters().headingPath(), request.bypassCache()),
+                retrievalOptions(fast, true, true), cancel);
+        timings.retrieve = elapsed(phaseStart);
+        cancel.throwIfCancelled();
+        boolean chitchat = debug.route().intent() == RouteIntent.CHITCHAT;
+        var level = chitchat ? EvidenceLevel.NORMAL : verifier.evidenceLevel(debug.finalTop(), properties.evidence());
+        var sources = selectSources(debug.finalTop(), level);
+        emit.accept(new ChatEvent.Meta(debug.route(), state.resolvedQuery(), debug.termHits(), debug.hydeDoc(),
+                debug.hydeRollback(), debug.cacheHit(), debug.appliedFilters()));
+        emit.accept(new ChatEvent.Retrieval(level, debug.relaxPass(), debug.bm25Top().size(), debug.vectorTop().size(),
+                level == EvidenceLevel.REFUSED ? debug.finalTop().stream().limit(3).toList() : debug.finalTop(),
+                debug.hydeTop() == null ? null : debug.hydeTop().size(), debug.cacheHit()));
+
+        phaseStart = System.nanoTime();
+        boolean g4 = level != EvidenceLevel.REFUSED && !chitchat && !fast && debug.route().complexity() == ModelComplexity.PREMIUM
+                && (request.enableSemanticVerify() == null ? properties.semanticVerify() : request.enableSemanticVerify());
+        boolean generate = level != EvidenceLevel.REFUSED && !chitchat;
+        var buffer = new AnswerStream(sources.size(), g4, emit);
+        if (generate) {
+            String history = SessionStateResolver.previousSummary(previous);
+            gateway.stream(generationRequest(state.resolvedQuery(), sources, debug.route().intent(), tier(debug.route(), fast),
+                    history, 1000, null, true), buffer::accept, cancel);
+        }
+        timings.generate = elapsed(phaseStart);
+
+        phaseStart = System.nanoTime();
+        var sentences = buffer.sentences();
+        var semantic = g4 ? semanticVerify(sentences, sources, gateway, cancel, true) : new SemanticResult(sentences, GateResult.SKIPPED);
+        var verified = AnswerVerifier.verifyAnswer(semantic.sentences(), sources, level, semantic.gate(), imageUrls(sources, cancel));
+        String answer;
+        if (generate) {
+            answer = buffer.finish(semantic.sentences());
+            if (answer.isEmpty()) {
+                answer = UNVERIFIED;
+                emit.accept(new ChatEvent.Token(answer));
+            }
+        } else {
+            answer = chitchat ? "你好！可以向我提问知识库中的资料。" : AnswerVerifier.REFUSAL;
+            emit.accept(new ChatEvent.Token(answer));
+        }
+        timings.verify = elapsed(phaseStart);
+        var verification = chitchat ? new Verification(DegradeLevel.NORMAL, SKIPPED, null) : verified.verification();
+        emit.accept(new ChatEvent.Citations(verified.items()));
+        emit.accept(new ChatEvent.Verification(verification.degradeLevel(), verification.gates(), verification.notice()));
+
+        long now = System.currentTimeMillis();
+        var turns = new ArrayList<>(prior.turns());
+        turns.add(new SessionTurn(SessionRole.USER, request.question(), null, now));
+        turns.add(new SessionTurn(SessionRole.ASSISTANT, answer, verified.items(), now));
+        var entities = new LinkedHashMap<>(state.entities());
+        debug.termHits().forEach(hit -> entities.put(hit.surface(), hit.term()));
+        String hyde = debug.hydeDoc().orElse(null);
+        var hydeCache = hyde != null && !hyde.isEmpty() && !Boolean.TRUE.equals(debug.hydeRollback())
+                ? new SessionState.HydeCache(debug.rewrittenQuery(), hyde, now) : state.hydeCache();
+        var next = new SessionState(state.sessionId(), List.copyOf(SessionStateResolver.tail(turns, 12)), state.resolvedQuery(),
+                Map.copyOf(entities), state.filters(), verified.items(), hydeCache);
+        cancel.throwIfCancelled();
+        repository.saveSession(new SessionRecord(session.title(), session.createdAt(), now, next, accessScope, Math.min(12, scopeTurns + 2)));
+    }
+
+    private static void emitFailure(ChatRequest request, Set<String> delivered, Consumer<ChatEvent> emit, RuntimeException error) {
+        if (!delivered.contains("meta")) emit.accept(new ChatEvent.Meta(new RouteDecision(RouteIntent.CONCEPT, false,
+                ModelComplexity.BALANCED, "问答流程中断"), request.question(), List.of(), null, null, null, null));
+        if (!delivered.contains("retrieval")) emit.accept(new ChatEvent.Retrieval(EvidenceLevel.REFUSED, false,
+                0, 0, List.of(), null, null));
+        if (!delivered.contains("citations")) emit.accept(new ChatEvent.Citations(List.of()));
+        if (!delivered.contains("verification")) {
+            var gates = new Verification.Gates(delivered.contains("token") ? GateResult.PASS : GateResult.SKIPPED,
+                    GateResult.SKIPPED, GateResult.SKIPPED, GateResult.SKIPPED);
+            emit.accept(new ChatEvent.Verification(DegradeLevel.REFUSED, gates, "问答处理失败。"));
+        }
+        emit.accept(error instanceof RagException rag ? new ChatEvent.Error(rag.detail().code(), rag.detail().message())
+                : new ChatEvent.Error("CHAT_FAILED", CHAT_FAILURE));
+    }
+
+    public AskResult ask(AskRequest request, CancellationToken cancel) {
+        long start = System.nanoTime();
+        boolean fast = Boolean.TRUE.equals(request.fastMode());
+        var debug = retrieval.retrieve(retrieveRequest(request.question(), request.docIds(), request.topK(), fast,
+                request.accessRole(), request.department(), request.headingPath(), request.bypassCache()),
+                retrievalOptions(fast, false, false), cancel);
+        var timings = new Timings();
+        timings.retrieve = elapsed(start);
+        var level = verifier.evidenceLevel(debug.finalTop(), properties.evidence());
+        var sources = selectSources(debug.finalTop(), level);
+        String raw = "";
+        if (level != EvidenceLevel.REFUSED) {
+            long generating = System.nanoTime();
+            raw = gateway.complete(generationRequest(debug.rewrittenQuery(), sources, debug.route().intent(), tier(debug.route(), fast),
+                    "", 1000, null, false), cancel);
+            timings.generate = elapsed(generating);
+        }
+        long verifying = System.nanoTime();
+        var verified = AnswerVerifier.verifyAnswer(CitationParser.parseCitations(raw, sources.size()).sentences(), sources,
+                level, GateResult.SKIPPED, imageUrls(sources, cancel));
+        timings.verify = elapsed(verifying);
+        String answer = verified.answer().isEmpty() ? Objects.requireNonNullElse(verified.verification().notice(), UNVERIFIED)
+                : verified.answer();
+        return new AskResult(request.question(), answer, level, debug.route(), Boolean.TRUE.equals(debug.cacheHit()),
+                debug.appliedFilters(), verified.items(), verified.verification(), timings.result(start));
+    }
+
+    public EvaluationAnswer evaluationAnswer(String query, List<RetrieveHit> hits, EvalBudget budget) {
+        var level = verifier.evidenceLevel(hits, properties.evidence());
+        if (level == EvidenceLevel.REFUSED) return new EvaluationAnswer(level, AnswerVerifier.REFUSAL, 0);
+        var sources = selectSources(hits, level);
+        String answer = gateway.complete(generationRequest(query, sources, RouteIntent.CONCEPT, Tier.PREMIUM,
+                "", 750, budget, false), new CancellationToken());
+        var result = AnswerVerifier.verifyAnswer(CitationParser.parseCitations(answer, sources.size()).sentences(),
+                sources, level, GateResult.SKIPPED, null);
+        return new EvaluationAnswer(level, result.answer(), result.items().size());
+    }
+
+    private Map<String, JsonNullable<String>> imageUrls(List<RetrieveHit> sources, CancellationToken cancel) {
+        var images = new HashMap<String, JsonNullable<String>>();
+        for (var hit : sources) {
+            cancel.throwIfCancelled();
+            repository.chunk(hit.chunkId()).filter(chunk -> hit.docId().equals(chunk.docId()))
+                    .ifPresent(chunk -> images.put(hit.chunkId(), chunk.imageUrl()));
+        }
+        cancel.throwIfCancelled();
+        return images;
+    }
+
+    private static RetrieveRequest retrieveRequest(String query, List<String> docIds, Integer topK, boolean fast,
+                                                    String role, String department, List<String> heading, Boolean bypass) {
+        return new RetrieveRequest(query, docIds, topK, null, null, !fast, null, role, department, heading, bypass);
+    }
+
+    private static RetrievalOptions retrievalOptions(boolean fast, boolean allowLlm, boolean online) {
+        return new RetrievalOptions(null, false, false, fast, null, false, null, null, false, allowLlm, null, online);
+    }
+
+    private static Tier tier(RouteDecision route, boolean fast) {
+        return fast ? Tier.FAST : Tier.valueOf(route.complexity().name());
+    }
+
+    private static GatewayRequest generationRequest(String query, List<RetrieveHit> sources, RouteIntent intent, Tier tier,
+                                                    String history, int maxTokens, EvalBudget budget, boolean online) {
+        return new GatewayRequest(tier, List.of(new Message("user", PromptBuilder.buildPrompt(query, sources, intent, history))),
+                false, maxTokens, mockAnswer(query, sources), budget, online, null);
+    }
+
+    static String mockAnswer(String query, List<RetrieveHit> hits) {
+        if (hits.isEmpty()) return "";
+        var hit = hits.getFirst();
+        if (hit.kind() == ChunkKind.TABLE) {
+            var best = hit.snippet().lines().filter(line -> line.startsWith("|")).skip(2)
+                    .sorted(Comparator.comparingDouble((String row) -> RerankClient.termCoverage(query, row)).reversed()).findFirst();
+            if (best.isPresent()) {
+                return Arrays.stream(best.get().split("\\|")).map(String::strip).filter(cell -> !cell.isEmpty())
+                        .collect(Collectors.joining("，")) + "[1]。";
+            }
+        }
+        return Arrays.stream(hit.snippet().split("[。！？!?\\n]")).map(String::strip).filter(sentence -> !sentence.isEmpty())
+                .limit(2).map(sentence -> sentence.replaceFirst("\\.$", "") + "[1]。").collect(Collectors.joining());
+    }
+
+    private static double elapsed(long start) { return (System.nanoTime() - start) / 1_000_000.0; }
+    private static final class Timings {
+        private double retrieve;
+        private double generate;
+        private double verify;
+        ChatEvent.TimingsMs result(long start) { return new ChatEvent.TimingsMs(retrieve, generate, verify, elapsed(start)); }
+    }
+
+    private static final class AnswerStream {
+        private final StringBuilder raw = new StringBuilder();
+        private final StringBuilder answer = new StringBuilder();
+        private final int sources;
+        private final boolean buffer;
+        private final Consumer<ChatEvent> emit;
+        private int sent;
+
+        private AnswerStream(int sources, boolean buffer, Consumer<ChatEvent> emit) {
+            this.sources = sources;
+            this.buffer = buffer;
+            this.emit = emit;
+        }
+
+        private void accept(String delta) {
+            raw.append(delta);
+            if (buffer) return;
+            var sentences = sentences();
+            // The last sentence may still receive a detached citation or complete a decimal.
+            for (; sent < sentences.size() - 1; sent++) {
+                var rendered = CitationParser.renderSentence(sentences.get(sent));
+                answer.append(rendered);
+                emit.accept(new ChatEvent.Token(rendered));
+            }
+        }
+
+        private List<CitedSentence> sentences() {
+            return CitationParser.parseCitations(raw.toString(), sources).sentences();
+        }
+
+        private String finish(List<CitedSentence> verified) {
+            String remaining = verified.subList(Math.min(sent, verified.size()), verified.size()).stream()
+                    .map(CitationParser::renderSentence).collect(Collectors.joining());
+            answer.append(remaining);
+            for (int start = 0; start < remaining.length(); ) {
+                int end = remaining.offsetByCodePoints(start, Math.min(24, remaining.codePointCount(start, remaining.length())));
+                emit.accept(new ChatEvent.Token(remaining.substring(start, end)));
+                start = end;
+            }
+            return answer.toString();
+        }
+    }
+}
