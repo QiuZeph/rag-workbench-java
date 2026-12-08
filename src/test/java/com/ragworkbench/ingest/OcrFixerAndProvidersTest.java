@@ -19,6 +19,7 @@ import java.net.http.HttpRequest;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
@@ -125,6 +126,27 @@ class OcrFixerAndProvidersTest {
         assertThat(pos.rect().get(1)).isCloseTo(673.512, Offset.offset(.001));
         assertThat(pos.rect().get(2)).isCloseTo(59.528, Offset.offset(.001));
         assertThat(pos.rect().get(3)).isCloseTo(178.584, Offset.offset(.001));
+    }
+
+    @Test void mineruRejectsMoreThanTenThousandEmptyZipEntries() throws Exception {
+        var props = Phase2Fixtures.providers(RagMode.LIVE, "test-token");
+        var entries = new LinkedHashMap<String, String>();
+        for (int i = 0; i < 10_000; i++) {
+            entries.put(i % 2 == 0 ? "directory-" + i + "/" : "empty-" + i + ".txt", "");
+        }
+        var atLimit = zip(entries);
+        entries.put("last-empty.txt", "");
+        var overLimit = zip(entries);
+        var mineru = new MineruClient(props, bucket -> { throw new AssertionError(bucket); }, request ->
+                new ProviderHttp.Response(200, request.uri().getPath().equals("/at-limit") ? atLimit : overLimit));
+
+        assertThat(mineru.fetchArtifact("https://downloads.example/at-limit").assets()).isEmpty();
+        assertThatThrownBy(() -> mineru.fetchArtifact("https://downloads.example/over-limit"))
+                .isInstanceOfSatisfying(RagException.class, e -> {
+                    assertThat(e.detail().code()).isEqualTo("MINERU_ARTIFACT_TOO_LARGE");
+                    assertThat(e.status().value()).isEqualTo(502);
+                    assertThat(e.detail().retryable()).isFalse();
+                });
     }
 
     @Test void automaticMineruFailureFallsBackToVlm() throws Exception {

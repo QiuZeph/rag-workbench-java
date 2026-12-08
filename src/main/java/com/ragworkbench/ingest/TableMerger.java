@@ -10,6 +10,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Set;
 import java.util.stream.Collectors;
+import java.util.stream.IntStream;
 import java.util.stream.Stream;
 
 public final class TableMerger {
@@ -75,11 +76,19 @@ public final class TableMerger {
                 result.add(current);
                 continue;
             }
-            int columns = previous.rows().getFirst().size();
-            boolean dedup = jaccard(String.join("|", previous.rows().getFirst()), String.join("|", current.rows().getFirst())) >= .9;
+            var previousHeader = previous.rows().getFirst();
+            var currentHeader = current.rows().getFirst();
+            int columns = previousHeader.size();
+            boolean dedup = jaccard(String.join("|", previousHeader), String.join("|", currentHeader)) >= .9;
+            boolean incompatibleHeader = dedup && currentHeader.size() == columns
+                    && IntStream.range(0, columns).anyMatch(i -> {
+                        String before = previousHeader.get(i);
+                        String after = currentHeader.get(i);
+                        return !codePoints(before).equals(codePoints(after)) && jaccard(before, after) < .9;
+                    });
             var rows = new ArrayList<>(previous.rows());
             rows.addAll(current.rows().subList(dedup ? 1 : 0, current.rows().size()));
-            if (Stream.concat(previous.rows().stream(), current.rows().stream()).anyMatch(row -> row.size() != columns)
+            if (incompatibleHeader || Stream.concat(previous.rows().stream(), current.rows().stream()).anyMatch(row -> row.size() != columns)
                     || !withinRowLimit(rows.size(), previous.rows().size(), current.rows().size())) {
                 result.set(result.size() - 1, previous.revise(previous.text(), true, previous.meta()));
                 result.add(current.revise(current.text(), true, current.meta()));

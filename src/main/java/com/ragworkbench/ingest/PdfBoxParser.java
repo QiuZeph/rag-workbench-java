@@ -259,6 +259,8 @@ public class PdfBoxParser {
             Glyph previous = null;
             Box segment = null;
             for (var glyph : line) {
+                // Clipped characters have no box, as do zero-advance combining marks.
+                if (glyph.box == null && glyph.end > glyph.start) continue;
                 if (glyph.text.isBlank() && glyph.text.codePoints().noneMatch(PdfBoxParser::badGlyph)) {
                     if (!text.isEmpty() && !Character.isWhitespace(text.charAt(text.length() - 1))) text.append(' ');
                     continue;

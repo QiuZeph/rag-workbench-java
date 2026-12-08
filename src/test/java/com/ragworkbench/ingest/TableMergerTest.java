@@ -51,9 +51,24 @@ class TableMergerTest {
         assertThat(TableMerger.withinRowLimit(13, 4, 3)).isFalse();
     }
 
+    @Test void keepsTablesSeparateWhenContinuationHeaderColumnsAreSwapped() {
+        var first = table(1, 800, 40, List.of(List.of("输入电压", "输出电压"), List.of("220 V", "12 V")));
+        var second = table(2, 600, 40, List.of(List.of("输出电压", "输入电压"), List.of("24 V", "220 V")));
+
+        var merged = TableMerger.mergeTables(List.of(first, second));
+
+        assertThat(merged).hasSize(2).allMatch(ParsedBlock::needsReview);
+        assertThat(merged).extracting(ParsedBlock::rows).containsExactly(first.rows(), second.rows());
+        assertThat(merged).extracting(ParsedBlock::text).containsExactly(first.text(), second.text());
+    }
+
     private static ParsedBlock table(int page, double height, double top, String header) {
-        return new ParsedBlock("p" + page, ChunkKind.TABLE, "", List.of(new ChunkPosition(page,
+        return table(page, height, top, List.of(List.of(header), List.of(String.valueOf(page))));
+    }
+
+    private static ParsedBlock table(int page, double height, double top, List<List<String>> rows) {
+        return new ParsedBlock("p" + page, ChunkKind.TABLE, TableMerger.markdownTable(rows), List.of(new ChunkPosition(page,
                 List.of(0d, 100d, top, height - 40), List.of(200d, height))), List.of(), page, 10d,
-                List.of(List.of(header), List.of(String.valueOf(page))), null, false, null);
+                rows, null, false, null);
     }
 }

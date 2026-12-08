@@ -107,6 +107,49 @@ class PdfBoxBboxRegressionTest {
         }
     }
 
+    @Test void cropBoxOmitsHiddenTextAndKeepsZeroAdvanceCombiningMarks() {
+        var bytes = rawPdf(List.of("<< /Type /Catalog /Pages 2 0 R >>",
+                "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /CropBox [50 50 200 200]"
+                        + " /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>",
+                "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /FirstChar 65 /LastChar 66"
+                        + " /Widths [667 0] /ToUnicode 6 0 R >>",
+                stream("""
+                        BT /F1 12 Tf
+                        1 0 0 1 60 120 Tm (AB) Tj
+                        1 0 0 1 210 120 Tm (AAA) Tj
+                        1 0 0 1 60 230 Tm (AA) Tj
+                        ET
+                        """),
+                stream("""
+                        /CIDInit /ProcSet findresource begin
+                        12 dict begin
+                        begincmap
+                        /CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def
+                        /CMapName /CombiningMark def
+                        /CMapType 2 def
+                        1 begincodespacerange
+                        <00> <FF>
+                        endcodespacerange
+                        2 beginbfchar
+                        <41> <0041>
+                        <42> <0301>
+                        endbfchar
+                        endcmap
+                        CMapName currentdict /CMap defineresource pop
+                        end end
+                        """)));
+
+        assertThat(parser.parse(bytes, null).blocks()).singleElement().satisfies(block -> {
+            assertThat(block.text()).isEqualTo("A\u0301");
+            assertThat(block.positions()).singleElement().satisfies(position -> {
+                assertThat(PositionUtils.valid(position)).isTrue();
+                near(position.rect().get(0), 10, .01);
+                near(position.rect().get(1), 18.004, .01);
+            });
+        });
+    }
+
     @Test void usesThePackagedChineseCmapWithoutMisclassifyingChineseAsGarbled() {
         var result = parser.parse(cmapPdf(false), null);
         assertThat(result.blocks()).extracting(ParsedBlock::text).containsExactly("中文");

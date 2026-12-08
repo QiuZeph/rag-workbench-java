@@ -19,6 +19,7 @@ import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
 
 import java.io.ByteArrayInputStream;
 import java.io.InputStream;
+import java.util.HashMap;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.*;
@@ -29,6 +30,7 @@ import static org.mockito.Mockito.verify;
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.NONE, properties = "rag.mode=mock")
 class Phase2EndToEndWorkbenchTest {
     private static final ParseRequest OPTIONS = new ParseRequest(null, ParserMode.PDFJS, null, 2, 2, 0d);
+    private static final ParseRequest PAGE_OPTIONS = new ParseRequest(PipelineType.TABLE_KV, ParserMode.PDFJS, null, null, null, null);
     @Autowired DocumentWorkbenchService workbench;
     @Autowired IngestPipelineService pipeline;
     @Autowired MockRepository repo;
@@ -100,9 +102,6 @@ class Phase2EndToEndWorkbenchTest {
         assertThat(acl2.document().status()).isEqualTo(DocumentStatus.INDEXED);
         assertThat(acl2.syncedChunks()).isEqualTo(doc(v2).chunkCount());
 
-        await(v1, pipeline.index(v1, null));
-        assertThat(doc(v1).status()).isEqualTo(DocumentStatus.INDEXED);
-        assertThat(doc(v2).status()).isEqualTo(DocumentStatus.INDEXED);
         String v3 = uploadAndIndex(pdf("maintenance expanded", "version three"), 3);
         assertThat(doc(v1).status()).isEqualTo(DocumentStatus.ARCHIVED);
         assertThat(doc(v2).status()).isEqualTo(DocumentStatus.ARCHIVED);
@@ -119,6 +118,66 @@ class Phase2EndToEndWorkbenchTest {
         assertThat(repo.chunkEdits(v1)).isEmpty();
         assertThat(store.versionsByDoc(v1)).isEmpty();
         assertThatThrownBy(() -> objects.openStream(v1 + "/original")).isInstanceOf(RagException.class);
+    }
+
+    @Test void archivesOlderVersionWhenNewerVersionFinishesIndexingFirst() throws Exception {
+        String name = "out-of-order.pdf";
+        var v1 = upload(name, pdf("older draft", "older appendix")).document();
+        var v2 = upload(name, pdf("newer draft", "newer appendix")).document();
+        assertThat(v1.version()).isEqualTo(1);
+        assertThat(v2.version()).isEqualTo(2);
+
+        parseAndIndex(v2.id());
+        assertThat(doc(v1.id()).status()).isEqualTo(DocumentStatus.UPLOADED);
+        parseAndIndex(v1.id());
+
+        assertThat(doc(v1.id()).status()).isEqualTo(DocumentStatus.ARCHIVED);
+        assertThat(doc(v2.id()).status()).isEqualTo(DocumentStatus.INDEXED);
+        assertThat(store.versionsByDoc(v1.id())).hasSize(doc(v1.id()).chunkCount());
+    }
+
+    @Test void rearchivesOlderVersionAfterReindexing() throws Exception {
+        String name = "archived-reindex.pdf";
+        String v1 = upload(name, pdf("archived draft", "archived appendix")).document().id();
+        parseAndIndex(v1);
+        String v2 = upload(name, pdf("current draft", "current appendix")).document().id();
+        parseAndIndex(v2);
+        assertThat(doc(v1).status()).isEqualTo(DocumentStatus.ARCHIVED);
+
+        await(v1, pipeline.index(v1, null));
+
+        assertThat(doc(v1).status()).isEqualTo(DocumentStatus.ARCHIVED);
+        assertThat(doc(v2).status()).isEqualTo(DocumentStatus.INDEXED);
+    }
+
+    @Test void reparsesTheContinuousClosureOfOverlappingChunkPagesInOrder() throws Exception {
+        String id = upload("overlapping-pages.pdf", pdf("Page one", "Page two", "Page three", "Page four",
+                "Page five", "Page six", "Page seven", "Page eight")).document().id();
+        await(id, pipeline.parse(id, PAGE_OPTIONS));
+        var original = repo.chunks(id);
+        assertThat(original).hasSize(8);
+        var pages = new HashMap<>(repo.chunkPages(id));
+        var target = original.get(2);
+        pages.put(target.id(), List.of(3, 5));
+        pages.put(original.get(1).id(), List.of(2, 6));
+        pages.put(original.get(3).id(), List.of(4, 6));
+        pages.put(original.get(4).id(), List.of(5, 7));
+        // Page seven is represented only by the chunk spanning pages five and seven.
+        var previous = new java.util.ArrayList<>(original);
+        previous.remove(6);
+        repo.saveDocument(IngestRecords.withCounts(doc(id), previous), previous, List.of(), pages);
+
+        await(id, pipeline.reparse(target.id(), PAGE_OPTIONS, null));
+
+        var chunks = repo.chunks(id);
+        var refreshedPages = repo.chunkPages(id);
+        assertThat(chunks).extracting(ChunkItem::content).containsExactly("Page one", "Page two", "Page three",
+                "Page four", "Page five", "Page six", "Page seven", "Page eight");
+        assertThat(chunks).extracting(c -> refreshedPages.get(c.id())).containsExactly(
+                List.of(1), List.of(2), List.of(3), List.of(4), List.of(5), List.of(6), List.of(7), List.of(8));
+        assertThat(chunks.getFirst()).isEqualTo(original.getFirst());
+        assertThat(chunks.getLast()).isEqualTo(original.getLast());
+        assertThat(chunks.subList(1, 7)).allMatch(ChunkItem::needsReview);
     }
 
     @Test void enforcesUnknownUploadLengthWhileStreaming() {
@@ -157,9 +216,13 @@ class Phase2EndToEndWorkbenchTest {
     private String uploadAndIndex(byte[] bytes, int version) throws Exception {
         var uploaded = upload("versioned.pdf", bytes).document();
         assertThat(uploaded.version()).isEqualTo(version);
-        await(uploaded.id(), pipeline.parse(uploaded.id(), OPTIONS));
-        await(uploaded.id(), pipeline.approve(uploaded.id(), true).jobId());
+        parseAndIndex(uploaded.id());
         return uploaded.id();
+    }
+
+    private void parseAndIndex(String id) throws Exception {
+        await(id, pipeline.parse(id, OPTIONS));
+        await(id, pipeline.approve(id, true).jobId());
     }
 
     private DocumentWorkbenchService.UploadResult upload(String name, byte[] bytes) throws Exception {
@@ -193,10 +256,11 @@ class Phase2EndToEndWorkbenchTest {
         return new SearchOptions(10, List.of(id), null, role, null, null);
     }
 
-    private static byte[] pdf(String a, String b) throws Exception {
+    private static byte[] pdf(String... pages) throws Exception {
         try (var doc = new PDDocument()) {
-            PdfBoxBboxRegressionTest.addPage(doc, 200, 250, 10, 120, a, ignored -> {});
-            PdfBoxBboxRegressionTest.addPage(doc, 200, 250, 10, 120, b, ignored -> {});
+            for (String text : pages) {
+                PdfBoxBboxRegressionTest.addPage(doc, 200, 250, 10, 120, text, ignored -> {});
+            }
             return PdfBoxBboxRegressionTest.save(doc);
         }
     }

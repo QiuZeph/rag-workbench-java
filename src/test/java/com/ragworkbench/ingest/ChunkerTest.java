@@ -51,6 +51,21 @@ class ChunkerTest {
         assertThat(pages.get(scan.id())).containsExactly(3);
     }
 
+    @Test void preservesEveryCellInIrregularCsvWithReviewFlag() {
+        var rows = OfficeAndTextParsers.parseCsv("Name,Value\nAlpha,Ten,Extra\nBeta");
+        var table = OfficeAndTextParsers.tableBlock("csv", rows, List.of());
+        var chunks = Chunker.chunkBlocks(Phase2Fixtures.document(PipelineType.TABLE_KV), List.of(table), null, List.of(), null);
+        String markdown = "| Name | Value |\n| --- | --- |\n| Alpha | Ten | Extra |\n| Beta |";
+
+        assertThat(chunks).singleElement().satisfies(chunk -> {
+            assertThat(chunk.needsReview()).isTrue();
+            assertThat(chunk.content()).isEqualTo(markdown);
+            assertThat(chunk.contentForEmbed()).isEqualTo(markdown);
+            assertThat(chunk.meta().tableHtml()).isEqualTo("<table><tr><th>Name</th><th>Value</th></tr>"
+                    + "<tr><td>Alpha</td><td>Ten</td><td>Extra</td></tr><tr><td>Beta</td></tr></table>");
+        });
+    }
+
     private static ParsedBlock block(String id, String text, int page) {
         return ParsedBlock.text(id, text, List.of("Section")).onPage(page, false);
     }

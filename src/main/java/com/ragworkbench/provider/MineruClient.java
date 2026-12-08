@@ -23,6 +23,7 @@ import java.util.zip.ZipInputStream;
 
 public class MineruClient {
     private static final long MAX_EXPANDED = 256L * 1024 * 1024;
+    private static final int MAX_ENTRIES = 10_000;
     private static final long TIMEOUT_MS = 600_000;
 
     public record SubmitInput(byte[] file, String name, String mode, boolean ocr, String lang, List<Integer> pageRange) {}
@@ -141,9 +142,13 @@ public class MineruClient {
         var assets = new LinkedHashMap<String, byte[]>();
         boolean contentRead = false, markdownRead = false;
         long expanded = 0;
+        int entries = 0;
         byte[] buffer = new byte[8192];
         try (var zip = new ZipInputStream(input)) {
             for (var entry = zip.getNextEntry(); entry != null; entry = zip.getNextEntry()) {
+                if (++entries > MAX_ENTRIES) {
+                    throw badGateway("MINERU_ARTIFACT_TOO_LARGE", "MinerU 产物包含过多条目。", false);
+                }
                 String name = entry.getName();
                 boolean safe = !entry.isDirectory() && safePath(name);
                 String basename = name.substring(name.lastIndexOf('/') + 1);

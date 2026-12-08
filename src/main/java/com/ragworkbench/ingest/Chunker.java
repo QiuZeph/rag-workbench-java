@@ -218,6 +218,10 @@ public final class Chunker {
         var whole = new Slice(List.of(block), block.text());
         if (block.kind() != ChunkKind.TABLE || block.rows().isEmpty()) return List.of(whole);
         var header = block.rows().getFirst();
+        if (block.rows().stream().anyMatch(row -> row.size() != header.size())) {
+            whole.review = true;
+            return List.of(whole);
+        }
         var carried = new String[header.size()];
         var slices = new ArrayList<Slice>();
         var kvRows = new ArrayList<String>();
@@ -225,7 +229,7 @@ public final class Chunker {
             var values = new ArrayList<String>(header.size());
             var pairs = new ArrayList<String>(header.size());
             for (int i = 0; i < header.size(); i++) {
-                String value = i < row.size() ? row.get(i).strip() : "";
+                String value = row.get(i).strip();
                 if (!value.isEmpty()) carried[i] = value;
                 String filled = carried[i] == null ? "" : carried[i];
                 values.add(filled);

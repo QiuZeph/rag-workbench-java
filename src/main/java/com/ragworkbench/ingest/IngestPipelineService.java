@@ -34,14 +34,17 @@ import org.springframework.stereotype.Service;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.TreeSet;
 import java.util.UUID;
 import java.util.stream.Collectors;
+import java.util.stream.IntStream;
 
 import static com.ragworkbench.contract.DocumentStatus.*;
 import static com.ragworkbench.ingest.DocumentWorkbenchService.error;
@@ -182,10 +185,21 @@ public class IngestPipelineService implements IngestJobHandler {
         if (work.chunkId() != null) {
             var target = previous.stream().filter(c -> c.id().equals(work.chunkId())).findFirst()
                     .orElseThrow(() -> RagException.notFound("分块"));
-            pages = IngestRecords.pages(target, provenance);
-            if (pages.isEmpty()) throw new RagException("REPARSE_POSITION_REQUIRED", "该分块缺少可定位的 PDF 页码。");
-            var selected = Set.copyOf(pages);
-            affected = previous.stream().filter(c -> IngestRecords.pages(c, provenance).stream().anyMatch(selected::contains)).toList();
+            var selected = new TreeSet<>(IngestRecords.pages(target, provenance));
+            if (selected.isEmpty()) throw new RagException("REPARSE_POSITION_REQUIRED", "该分块缺少可定位的 PDF 页码。");
+            // Replace one continuous page range without discarding pages shared with other chunks.
+            int previousSize;
+            do {
+                previousSize = selected.size();
+                IntStream.rangeClosed(selected.getFirst(), selected.getLast()).forEach(selected::add);
+                for (var chunk : previous) {
+                    var chunkPages = IngestRecords.pages(chunk, provenance);
+                    if (chunkPages.stream().anyMatch(selected::contains)) selected.addAll(chunkPages);
+                }
+            } while (selected.size() != previousSize);
+            pages = List.copyOf(selected);
+            affected = previous.stream()
+                    .filter(c -> IngestRecords.pages(c, provenance).stream().anyMatch(selected::contains)).toList();
         }
         PipelineType type = options.pipelineType() == null ? doc.pipelineType() : options.pipelineType();
         doc = IngestRecords.withParse(doc, type, doc.parser(), doc.chunker(), doc.pageCount());
@@ -294,17 +308,24 @@ public class IngestPipelineService implements IngestJobHandler {
         if (job.status().type() != JobType.INDEX) return;
         var indexed = repo.document(job.status().docId()).orElse(null);
         if (indexed == null || indexed.status() != INDEXED && indexed.status() != ARCHIVED) return;
-        for (var candidate : repo.documents()) {
-            if (!olderIndexed(indexed, candidate)) continue;
-            lock.runWithLock(candidate.id(), () -> repo.document(candidate.id()).ifPresent(current -> {
-                if (olderIndexed(indexed, current)) repo.saveDocument(IngestRecords.transition(current, ARCHIVED));
-            }));
-        }
+        // The coordinator releases the job's document lock before this hook takes the name lock.
+        lock.runWithLock("ingest-archive:" + indexed.name(), () -> {
+            var documents = repo.documents();
+            var newest = documents.stream().filter(d -> d.name().equals(indexed.name()) && d.status() == INDEXED)
+                    .max(Comparator.comparingInt(DocumentItem::version)).orElse(null);
+            if (newest == null) return;
+            for (var candidate : documents) {
+                if (!olderIndexed(newest, candidate)) continue;
+                lock.runWithLock(candidate.id(), () -> repo.document(candidate.id()).ifPresent(current -> {
+                    if (olderIndexed(newest, current)) repo.saveDocument(IngestRecords.transition(current, ARCHIVED));
+                }));
+            }
+        });
     }
 
-    private static boolean olderIndexed(DocumentItem indexed, DocumentItem candidate) {
-        return !indexed.id().equals(candidate.id()) && indexed.name().equals(candidate.name())
-                && candidate.status() == INDEXED && candidate.version() < indexed.version();
+    private static boolean olderIndexed(DocumentItem newest, DocumentItem candidate) {
+        return newest.name().equals(candidate.name()) && candidate.status() == INDEXED
+                && candidate.version() < newest.version();
     }
 
     private void stage(ParseJobStatus status, JobStage stage, int progress, String message) {
