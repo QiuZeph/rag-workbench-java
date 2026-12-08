@@ -83,7 +83,7 @@ public class RocketMqIngestQueue implements IngestQueue {
     void consume(byte[] message, JobType expected, boolean deadLetter, IngestJobHandler handler) throws IOException {
         IngestJob job = json.readValue(message, IngestJob.class);
         if (job.status().type() != expected) throw new IOException("Job was delivered to the wrong ingest topic");
-        if (deadLetter) coordinator.handleDeadLetter(job, null);
+        if (deadLetter) coordinator.handleDeadLetter(job, null, handler);
         else coordinator.executeForBroker(job, handler);
     }
 

@@ -97,69 +97,105 @@ public class IngestExecutionCoordinator {
     }
 
     private void process(IngestJob job, IngestJobHandler handler, boolean finalizeLocally) {
-        var queued = job.status();
-        lock.runWithLock(queued.docId(), () -> {
-            var current = latest(queued.docId());
-            if (!isCurrent(current, queued)) return;
-            var doc = repository.document(queued.docId()).orElse(null);
-            if (doc == null) {
-                fail(job, current, null, "找不到文档。");
-                return;
-            }
-            if (workCommitted(doc, current)) {
-                cache.setJob(done(current));
-                return;
-            }
-            // The repository write may have succeeded before the terminal Redis write failed.
-            if (current.state() == JobState.RUNNING && doc.status() == failedState(queued.type())) {
-                recordExhausted(job, current, doc,
-                        doc.errorMsg() == null ? EXHAUSTED : sanitize(doc.errorMsg()), finalizeLocally);
-                return;
-            }
-
-            var active = activeState(queued.type());
-            if (doc.status() != active) {
-                try {
-                    repository.saveDocument(DocumentStateMachine.transition(doc, active, clock.millis(), null));
-                } catch (RagException e) {
-                    if (!"INVALID_DOCUMENT_STATE".equals(e.detail().code())) throw e;
-                    fail(job, current, doc, e.getMessage());
-                    return;
-                }
-            }
-
-            int retry = Math.max(current.retryCount(), queued.retryCount());
-            long started = current.startedAt() == null ? clock.millis() : current.startedAt();
-            while (true) {
-                var running = withStatus(current, JobState.RUNNING, current.stage(), current.progress(),
-                        current.message(), retry, started, null);
-                cache.setJob(running);
-                Exception failure = invoke(handler, new IngestJob(running, job.work()));
-                current = latest(queued.docId());
-                if (!isCurrent(current, queued)) return;
-                doc = repository.document(queued.docId()).orElse(null);
-                if (failure == null || doc != null && workCommitted(doc, current)) {
-                    cache.setJob(done(current));
-                    return;
-                }
-                int retriesUsed = retry - queued.retryCount();
-                if (retriesUsed >= maxRetries) {
-                    recordExhausted(job, current, doc, failureReason(failure), finalizeLocally);
-                    return;
-                }
-
-                cache.setJob(withStatus(current, JobState.RUNNING, current.stage(), current.progress(),
-                        RETRYING, ++retry, started, null));
-                sleeper.accept(Math.min(5000L, 100L << Math.min(6, retriesUsed)));
-                current = latest(queued.docId());
-                if (!isCurrent(current, queued)) return;
-            }
+        lock.runWithLock(executionKey(job), () -> {
+            var running = lock.runWithLock(job.status().docId(), () -> commitWork(job, handler, finalizeLocally));
+            if (running != null) finishCommitted(job, handler, running, finalizeLocally);
         });
     }
 
-    private static Exception invoke(IngestJobHandler handler, IngestJob job) {
+    private static String executionKey(IngestJob job) {
+        return "ingest-job:" + job.status().jobId();
+    }
+
+    private ParseJobStatus commitWork(IngestJob job, IngestJobHandler handler, boolean finalizeLocally) {
+        var queued = job.status();
+        var current = latest(queued.docId());
+        if (!isCurrent(current, queued)) return null;
+        var doc = repository.document(queued.docId()).orElse(null);
+        if (doc == null) {
+            fail(job, current, null, "找不到文档。");
+            return null;
+        }
+        if (workCommitted(doc, current)) return current;
+        // The repository write may have succeeded before the terminal Redis write failed.
+        if (current.state() == JobState.RUNNING && doc.status() == failedState(queued.type())) {
+            recordExhausted(job, current, doc,
+                    doc.errorMsg() == null ? EXHAUSTED : sanitize(doc.errorMsg()), finalizeLocally);
+            return null;
+        }
+
+        var active = activeState(queued.type());
+        if (doc.status() != active) {
+            try {
+                repository.saveDocument(DocumentStateMachine.transition(doc, active, clock.millis(), null));
+            } catch (RagException e) {
+                if (!"INVALID_DOCUMENT_STATE".equals(e.detail().code())) throw e;
+                fail(job, current, doc, e.getMessage());
+                return null;
+            }
+        }
+
+        int retry = Math.max(current.retryCount(), queued.retryCount());
+        long started = current.startedAt() == null ? clock.millis() : current.startedAt();
+        while (true) {
+            var running = withStatus(current, JobState.RUNNING, current.stage(), current.progress(),
+                    current.message(), retry, started, null);
+            cache.setJob(running);
+            Exception failure = invoke(() -> handler.handle(new IngestJob(running, job.work())));
+            current = latest(queued.docId());
+            if (!isCurrent(current, queued)) return null;
+            doc = repository.document(queued.docId()).orElse(null);
+            if (failure == null || doc != null && workCommitted(doc, current)) return current;
+            int retriesUsed = retry - queued.retryCount();
+            if (retriesUsed >= maxRetries) {
+                recordExhausted(job, current, doc, failureReason(failure), finalizeLocally);
+                return null;
+            }
+
+            cache.setJob(withStatus(current, JobState.RUNNING, current.stage(), current.progress(),
+                    RETRYING, ++retry, started, null));
+            sleeper.accept(Math.min(5000L, 100L << Math.min(6, retriesUsed)));
+            current = latest(queued.docId());
+            if (!isCurrent(current, queued)) return null;
+        }
+    }
+
+    private void finishCommitted(IngestJob job, IngestJobHandler handler, ParseJobStatus running, boolean finalizeLocally) {
+        var submitted = job.status();
+        ParseJobStatus status = running;
+        while (status != null) {
+            var attempt = new IngestJob(status, job.work());
+            Exception failure = invoke(() -> handler.afterCommit(attempt));
+            status = lock.runWithLock(submitted.docId(), () -> {
+                var current = latest(submitted.docId());
+                if (!isCurrent(current, submitted)) return null;
+                if (failure == null) {
+                    cache.setJob(done(current));
+                    return null;
+                }
+                if (current.retryCount() - submitted.retryCount() >= maxRetries) {
+                    recordExhausted(job, current, repository.document(submitted.docId()).orElse(null),
+                            failureReason(failure), finalizeLocally);
+                    return null;
+                }
+                var retry = withStatus(current, JobState.RUNNING, current.stage(), current.progress(),
+                        RETRYING, current.retryCount() + 1, current.startedAt(), null);
+                cache.setJob(retry);
+                return retry;
+            });
+            if (status != null) {
+                int retriesUsed = Math.max(0, status.retryCount() - submitted.retryCount() - 1);
+                sleeper.accept(Math.min(5000L, 100L << Math.min(6, retriesUsed)));
+            }
+        }
+    }
+
+    @FunctionalInterface
+    private interface JobAction { void run() throws Exception; }
+
+    private static Exception invoke(JobAction action) {
         try {
-            handler.handle(job);
+            action.run();
             return null;
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
@@ -170,16 +206,21 @@ public class IngestExecutionCoordinator {
     }
 
     public void handleDeadLetter(IngestJob job, String reason) {
+        handleDeadLetter(job, reason, null);
+    }
+
+    void handleDeadLetter(IngestJob job, String reason, IngestJobHandler handler) {
         var status = job.status();
-        lock.runWithLock(status.docId(), () -> {
-            var current = latest(status.docId());
-            if (!isCurrent(current, status)) return;
-            var doc = repository.document(status.docId()).orElse(null);
-            if (doc != null && workCommitted(doc, current)) {
-                cache.setJob(done(current));
-                return;
-            }
-            fail(job, current, doc, reason == null ? DEAD_LETTER : sanitize(reason));
+        lock.runWithLock(executionKey(job), () -> {
+            var committed = lock.runWithLock(status.docId(), () -> {
+                var current = latest(status.docId());
+                if (!isCurrent(current, status)) return null;
+                var doc = repository.document(status.docId()).orElse(null);
+                if (handler != null && doc != null && workCommitted(doc, current)) return current;
+                fail(job, current, doc, reason == null ? DEAD_LETTER : sanitize(reason));
+                return null;
+            });
+            if (committed != null) finishCommitted(job, handler, committed, true);
         });
     }
 

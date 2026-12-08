@@ -38,7 +38,7 @@ public class MockIngestQueue implements IngestQueue {
                 coordinator.execute(job, worker);
             } catch (RuntimeException e) {
                 LOG.warn("Mock ingest worker could not finalize a job");
-                coordinator.handleDeadLetter(job, null);
+                coordinator.handleDeadLetter(job, null, worker);
             }
         }));
     }

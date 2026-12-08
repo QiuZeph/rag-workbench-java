@@ -100,6 +100,10 @@ public class MockRepository implements Repository {
         return Map.copyOf(pages.getOrDefault(docId, Map.of()));
     }
 
+    public synchronized List<ChunkEdit> chunkEdits(String docId) {
+        return edits.getOrDefault(docId, List.of()).stream().map(edit -> copy(edit, ChunkEdit.class)).toList();
+    }
+
     @Override
     public synchronized List<GlossaryTerm> terms() {
         return values(terms, GlossaryTerm.class);

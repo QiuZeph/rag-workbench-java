@@ -4,10 +4,13 @@ import com.ragworkbench.contract.*;
 import com.ragworkbench.storage.cache.MockCacheService;
 import com.ragworkbench.storage.cache.MockDistributedLock;
 import com.ragworkbench.storage.repo.MockRepository;
+import com.ragworkbench.shared.DocumentStateMachine;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.junit.jupiter.api.Test;
 import java.time.Clock;
 import java.util.ArrayList;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static com.ragworkbench.Phase1Fixtures.*;
@@ -79,6 +82,65 @@ class IngestExecutionCoordinatorTest {
         assertThat(repo.document(doc.id()).orElseThrow().status()).isEqualTo(DocumentStatus.PARSE_FAILED);
         assertThat(repo.document(doc.id()).orElseThrow().errorMsg()).isEqualTo("broker retry exhausted");
         assertThat(coordinator.latest(doc.id()).stage()).isEqualTo(JobStage.FAILED);
+    }
+
+    @Test
+    void postCommitRunsOutsideTheDocumentLockAndRetriesWithoutReapplyingWork() {
+        var repo = new MockRepository(JSON);
+        var doc = document(DocumentStatus.INDEXING);
+        repo.insertDocument(doc);
+        var cache = new MockCacheService(new SimpleMeterRegistry(), Clock.systemUTC());
+        var lock = new MockDistributedLock();
+        var pauses = new ArrayList<Long>();
+        var coordinator = new IngestExecutionCoordinator(repo, cache, lock, 2, Clock.systemUTC(), pauses::add);
+        var job = RocketMqIngestQueueTest.indexJob(doc.id());
+        coordinator.reserve(job);
+        var writes = new AtomicInteger();
+        var hooks = new AtomicInteger();
+        coordinator.execute(job, new IngestJobHandler() {
+            @Override public void handle(IngestJob job) {
+                writes.incrementAndGet();
+                repo.saveDocument(DocumentStateMachine.transition(doc, DocumentStatus.INDEXED));
+            }
+
+            @Override public void afterCommit(IngestJob job) throws Exception {
+                var observed = new CompletableFuture<JobState>();
+                Thread.startVirtualThread(() -> lock.runWithLock(doc.id(),
+                        () -> observed.complete(coordinator.latest(doc.id()).state())));
+                assertThat(observed.get(2, TimeUnit.SECONDS)).isEqualTo(JobState.RUNNING);
+                if (hooks.incrementAndGet() == 1) throw new IllegalStateException("transient archive error");
+            }
+        });
+        assertThat(writes).hasValue(1);
+        assertThat(hooks).hasValue(2);
+        assertThat(pauses).containsExactly(100L);
+        assertThat(coordinator.latest(doc.id()).state()).isEqualTo(JobState.DONE);
+    }
+
+    @Test
+    void replayRetriesTheHookAndReportsExhaustionWhilePreservingCommittedIndex() {
+        var repo = new MockRepository(JSON);
+        var doc = document(DocumentStatus.INDEXED);
+        repo.insertDocument(doc);
+        var cache = new MockCacheService(new SimpleMeterRegistry(), Clock.systemUTC());
+        var job = RocketMqIngestQueueTest.indexJob(doc.id());
+        cache.setJob(new ParseJobStatus(job.status().jobId(), doc.id(), JobType.INDEX, JobState.RUNNING,
+                JobStage.MILVUS_WRITE, 85, "indexing", 0, 10L, null));
+        var coordinator = new IngestExecutionCoordinator(repo, cache, new MockDistributedLock(), 1, Clock.systemUTC(), ignored -> {});
+        var hooks = new AtomicInteger();
+        coordinator.execute(job, new IngestJobHandler() {
+            @Override public void handle(IngestJob ignored) {
+                org.junit.jupiter.api.Assertions.fail("Committed work ran again");
+            }
+
+            @Override public void afterCommit(IngestJob ignored) {
+                hooks.incrementAndGet();
+                throw new IllegalStateException("persistent archive error");
+            }
+        });
+        assertThat(hooks).hasValue(2);
+        assertThat(coordinator.latest(doc.id()).state()).isEqualTo(JobState.FAILED);
+        assertThat(repo.document(doc.id()).orElseThrow().status()).isEqualTo(DocumentStatus.INDEXED);
     }
 
     static IngestJob parseJob(String docId) {
