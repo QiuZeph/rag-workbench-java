@@ -6,6 +6,7 @@ import com.ragworkbench.contract.DocumentItem;
 import com.ragworkbench.contract.EvalReportDetail;
 import com.ragworkbench.contract.GlossaryTerm;
 import com.ragworkbench.contract.SessionState;
+import com.ragworkbench.storage.repo.SessionRecord.SourceDependency;
 import org.apache.ibatis.type.BaseTypeHandler;
 import org.apache.ibatis.type.JdbcType;
 import org.junit.jupiter.api.Test;
@@ -24,9 +25,23 @@ class JacksonPayloadTypeHandlerTest {
     @Test
     void persistsArchivedDocumentAndExtendedSessionPayload() throws Exception {
         var doc = fixture(DocumentItem.class);
-        var session = new SessionRecord("history", 12, 21, fixture(SessionState.class), "ops:admin", 2);
+        var session = new SessionRecord("history", 12, 21, fixture(SessionState.class), "ops:admin", 2,
+                List.of(new SourceDependency("doc-a", 3)));
         assertThat(roundTrip(new JacksonPayloadTypeHandler.Document(), doc).path("status").asText()).isEqualTo("archived");
-        assertThat(roundTrip(new JacksonPayloadTypeHandler.Session(), session).path("scopeTurnCount").asInt()).isEqualTo(2);
+        var payload = roundTrip(new JacksonPayloadTypeHandler.Session(), session);
+        assertThat(payload.path("scopeTurnCount").asInt()).isEqualTo(2);
+        assertThat(payload.at("/sourceDependencies/0/docId").asText()).isEqualTo("doc-a");
+        assertThat(payload.at("/sourceDependencies/0/version").asInt()).isEqualTo(3);
+    }
+
+    @Test
+    void distinguishesUnknownLegacyDependenciesFromKnownEmptyDependencies() throws Exception {
+        var state = fixture(SessionState.class);
+        var handler = new JacksonPayloadTypeHandler.Session();
+        var legacy = new SessionRecord("legacy", 12, 21, state, "ops:admin", 2);
+        var cleared = new SessionRecord("cleared", 12, 21, state, "ops:admin", 0, List.of());
+        assertThat(roundTrip(handler, legacy).has("sourceDependencies")).isFalse();
+        assertThat(roundTrip(handler, cleared).path("sourceDependencies").toString()).isEqualTo("[]");
     }
 
     @Test

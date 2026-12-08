@@ -13,6 +13,7 @@ import com.ragworkbench.shared.AccessPolicy;
 import com.ragworkbench.storage.cache.DistributedLock;
 import com.ragworkbench.storage.repo.Repository;
 import com.ragworkbench.storage.repo.SessionRecord;
+import com.ragworkbench.storage.repo.SessionRecord.SourceDependency;
 import org.openapitools.jackson.nullable.JsonNullable;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
@@ -66,7 +67,7 @@ public class ChatService {
         String id = UUID.randomUUID().toString();
         long now = System.currentTimeMillis();
         repository.saveSession(new SessionRecord(title == null ? "新对话" : title, now, now,
-                SessionStateResolver.newState(id, docIds), accessScope, null));
+                SessionStateResolver.newState(id, docIds), accessScope, null, List.of()));
         return new CreatedSession(id, now);
     }
 
@@ -86,14 +87,16 @@ public class ChatService {
                 ? new SessionState(state.sessionId(), List.copyOf(SessionStateResolver.tail(state.turns(), count)),
                         state.resolvedQuery(), state.entities(), state.filters(), state.lastCitations(), state.hydeCache())
                 : state;
-        var historical = historicalCitations(scoped);
-        if (!historical.isEmpty() && !citationsAuthorized(historical, currentDocuments(new CancellationToken()),
-                scopeFilters(accessScope), scoped.filters().docIds())) {
+        var historical = historicalDependencies(session, scoped);
+        if (!knownHistory(session, scoped) || (!historical.isEmpty() && !dependenciesAuthorized(historical,
+                currentDocuments(new CancellationToken()), scopeFilters(accessScope), scoped.filters().docIds()))) {
             var cleared = SessionStateResolver.newState(scoped.sessionId(), scoped.filters().docIds());
-            return new SessionRecord(session.title(), session.createdAt(), session.updatedAt(), cleared, session.accessScope(), 0);
+            return new SessionRecord(session.title(), session.createdAt(), session.updatedAt(), cleared,
+                    session.accessScope(), 0, List.of());
         }
         return scoped == state ? session
-                : new SessionRecord(session.title(), session.createdAt(), session.updatedAt(), scoped, session.accessScope(), count);
+                : new SessionRecord(session.title(), session.createdAt(), session.updatedAt(), scoped,
+                        session.accessScope(), count, session.sourceDependencies());
     }
 
     public List<SessionSummary> listSessions() {
@@ -176,11 +179,12 @@ public class ChatService {
 
     public static SemanticResult semanticVerify(List<CitedSentence> sentences, List<RetrieveHit> hits,
                                                  ModelGateway gateway, CancellationToken cancel) {
-        return semanticVerify(sentences, hits, gateway, cancel, false);
+        return semanticVerify(sentences, hits, gateway, cancel, false, () -> {});
     }
 
     private static SemanticResult semanticVerify(List<CitedSentence> sentences, List<RetrieveHit> hits,
-                                                  ModelGateway gateway, CancellationToken cancel, boolean online) {
+                                                  ModelGateway gateway, CancellationToken cancel, boolean online,
+                                                  Runnable verifySources) {
         var checked = new ArrayList<CitedSentence>();
         GateResult gate = GateResult.PASS;
         for (var sentence : sentences) {
@@ -192,14 +196,14 @@ public class ChatService {
                 continue;
             }
             try {
-                var result = assess(sentence.text(), sources, gateway, cancel, online);
+                var result = assess(sentence.text(), sources, gateway, cancel, online, verifySources);
                 if (result.path("entailed").isBoolean() && result.path("entailed").booleanValue()) {
                     checked.add(sentence);
                     continue;
                 }
                 var refinement = result.path("refined");
                 String refined = refinement.isTextual() ? INLINE_MARKER.matcher(refinement.textValue().strip()).replaceAll("") : "";
-                if (!refined.isBlank() && assess(refined, sources, gateway, cancel, online).path("entailed").equals(
+                if (!refined.isBlank() && assess(refined, sources, gateway, cancel, online, verifySources).path("entailed").equals(
                         com.fasterxml.jackson.databind.node.BooleanNode.TRUE)) {
                     checked.add(new CitedSentence(refined, sentence.indices(), sentence.ending()));
                 } else {
@@ -210,6 +214,7 @@ public class ChatService {
                 gate = GateResult.FAIL;
             } catch (RuntimeException error) {
                 ModelGateway.rethrowControlFailure(error, cancel);
+                if (error instanceof RagException rag && "RETRIEVAL_CORPUS_CHANGED".equals(rag.detail().code())) throw rag;
                 gate = GateResult.FAIL;
             }
         }
@@ -218,13 +223,14 @@ public class ChatService {
 
     private static com.fasterxml.jackson.databind.JsonNode assess(String claim, List<String> sources,
                                                                   ModelGateway gateway, CancellationToken cancel,
-                                                                  boolean online) throws IOException {
+                                                                  boolean online, Runnable verifySources) throws IOException {
         String mock = ProviderHttp.json(Map.of("entailed", sources.stream().anyMatch(source -> source.contains(claim)), "refined", ""));
-        String raw = gateway.complete(new GatewayRequest(Tier.BALANCED, List.of(
+        var request = new GatewayRequest(Tier.BALANCED, List.of(
                 new Message("system", "根据证据判断结论是否完全成立。只返回 JSON {entailed:boolean, refined:string}。不成立时可给出一句证据可直接支持的修订。"),
                 new Message("user", ProviderHttp.json(Map.of("claim", claim, "sources", sources)))),
-                true, 220, mock, null, online, null), cancel);
-        return ProviderHttp.read(raw);
+                true, 220, mock, null, online, null);
+        verifySources.run();
+        return ProviderHttp.read(gateway.complete(request, cancel));
     }
 
     public void stream(ChatRequest request, Consumer<ChatEvent> sink, CancellationToken cancel) {
@@ -260,13 +266,15 @@ public class ChatService {
         var previous = new SessionState(prior.sessionId(), List.copyOf(SessionStateResolver.tail(prior.turns(), scopeTurns)),
                 sameScope ? prior.resolvedQuery() : "", sameScope ? prior.entities() : Map.of(), prior.filters(),
                 sameScope ? prior.lastCitations() : List.of(), sameScope ? prior.hydeCache() : null);
-        var historical = historicalCitations(previous);
-        boolean historyValid = historical.isEmpty()
-                || citationsAuthorized(historical, currentDocuments(cancel), filters, explicitDocIds);
+        var historical = sameScope ? historicalDependencies(session, previous) : List.<SourceDependency>of();
+        boolean historyValid = !sameScope || (knownHistory(session, previous) && (historical.isEmpty()
+                || dependenciesAuthorized(historical, currentDocuments(cancel), filters, explicitDocIds)));
         if (!historyValid) {
             previous = SessionStateResolver.newState(prior.sessionId(), explicitDocIds);
+            repository.saveSession(new SessionRecord(session.title(), session.createdAt(), session.updatedAt(),
+                    previous, accessScope, 0, List.of()));
         }
-        List<CitationItem> retainedCitations = historyValid ? historical : List.of();
+        var retainedDependencies = historyValid ? historical : List.<SourceDependency>of();
         var state = SessionStateResolver.resolveState(previous, request, gateway, cancel, null, true, sessionFilters);
         long phaseStart = System.nanoTime();
         boolean fast = Boolean.TRUE.equals(request.fastMode());
@@ -279,10 +287,10 @@ public class ChatService {
         var level = chitchat ? EvidenceLevel.NORMAL : verifier.evidenceLevel(debug.finalTop(), properties.evidence());
         var sources = selectSources(debug.finalTop(), level);
         var displayHits = level == EvidenceLevel.REFUSED ? debug.finalTop().stream().limit(3).toList() : debug.finalTop();
-        verifySourcesAuthorized(displayHits, filters, explicitDocIds, cancel, retainedCitations);
+        verifySourcesAuthorized(displayHits, filters, explicitDocIds, cancel, retainedDependencies);
         emit.accept(new ChatEvent.Meta(debug.route(), state.resolvedQuery(), debug.termHits(), debug.hydeDoc(),
                 debug.hydeRollback(), debug.cacheHit(), debug.appliedFilters()));
-        verifySourcesAuthorized(displayHits, filters, explicitDocIds, cancel, retainedCitations);
+        verifySourcesAuthorized(displayHits, filters, explicitDocIds, cancel, retainedDependencies);
         emit.accept(new ChatEvent.Retrieval(level, debug.relaxPass(), debug.bm25Top().size(), debug.vectorTop().size(),
                 displayHits,
                 debug.hydeTop() == null ? null : debug.hydeTop().size(), debug.cacheHit()));
@@ -291,7 +299,7 @@ public class ChatService {
         boolean g4 = level != EvidenceLevel.REFUSED && !chitchat && !fast && debug.route().complexity() == ModelComplexity.PREMIUM
                 && (request.enableSemanticVerify() == null ? properties.semanticVerify() : request.enableSemanticVerify());
         boolean generate = level != EvidenceLevel.REFUSED && !chitchat;
-        Runnable verifySources = () -> verifySourcesAuthorized(sources, filters, explicitDocIds, cancel, retainedCitations);
+        Runnable verifySources = () -> verifySourcesAuthorized(sources, filters, explicitDocIds, cancel, retainedDependencies);
         var buffer = new AnswerStream(sources.size(), g4, emit, verifySources);
         if (generate) {
             verifySources.run();
@@ -304,8 +312,8 @@ public class ChatService {
         phaseStart = System.nanoTime();
         var parsed = buffer.parsed();
         var sentences = parsed.sentences();
-        if (g4) verifySources.run();
-        var semantic = g4 ? semanticVerify(sentences, sources, gateway, cancel, true) : new SemanticResult(sentences, GateResult.SKIPPED);
+        var semantic = g4 ? semanticVerify(sentences, sources, gateway, cancel, true, verifySources)
+                : new SemanticResult(sentences, GateResult.SKIPPED);
         var verified = AnswerVerifier.verifyAnswer(semantic.sentences(), sources, level, semantic.gate(), imageUrls(sources, cancel),
                 parsed.invalidCitation() > 0 || parsed.unsupported());
         verifySources.run();
@@ -339,20 +347,31 @@ public class ChatService {
         var next = new SessionState(state.sessionId(), List.copyOf(SessionStateResolver.tail(turns, 12)), state.resolvedQuery(),
                 Map.copyOf(entities), state.filters(), verified.items(), hydeCache);
         verifySources.run();
-        repository.saveSession(new SessionRecord(session.title(), session.createdAt(), now, next, accessScope, next.turns().size()));
+        var dependencies = new LinkedHashSet<>(retainedDependencies);
+        sources.forEach(hit -> dependencies.add(new SourceDependency(hit.docId(), hit.docVersion())));
+        repository.saveSession(new SessionRecord(session.title(), session.createdAt(), now, next, accessScope,
+                next.turns().size(), List.copyOf(dependencies)));
     }
 
-    private static List<CitationItem> historicalCitations(SessionState previous) {
+    private static boolean knownHistory(SessionRecord session, SessionState state) {
+        return session.sourceDependencies() != null || (state.turns().isEmpty() && state.lastCitations().isEmpty()
+                && state.entities().isEmpty() && state.hydeCache() == null && state.resolvedQuery().isEmpty());
+    }
+
+    private static List<SourceDependency> historicalDependencies(SessionRecord session, SessionState previous) {
+        var dependencies = new LinkedHashSet<SourceDependency>();
+        if (session.sourceDependencies() != null) dependencies.addAll(session.sourceDependencies());
         var citations = new ArrayList<>(previous.lastCitations());
         for (var turn : previous.turns()) {
             if (turn.citations() != null) citations.addAll(turn.citations());
         }
-        return citations;
+        citations.forEach(citation -> dependencies.add(new SourceDependency(citation.docId(), citation.docVersion())));
+        return List.copyOf(dependencies);
     }
 
-    private static boolean citationsAuthorized(List<CitationItem> citations, Map<String, DocumentItem> current,
-                                               RetrievalFilters filters, List<String> explicitDocIds) {
-        return citations.stream().allMatch(citation -> authorized(current.get(citation.docId()), citation.docVersion(),
+    private static boolean dependenciesAuthorized(List<SourceDependency> dependencies, Map<String, DocumentItem> current,
+                                                  RetrievalFilters filters, List<String> explicitDocIds) {
+        return dependencies.stream().allMatch(dependency -> authorized(current.get(dependency.docId()), dependency.version(),
                 filters, explicitDocIds));
     }
 
@@ -362,12 +381,12 @@ public class ChatService {
     }
 
     private void verifySourcesAuthorized(List<RetrieveHit> sources, RetrievalFilters filters, List<String> explicitDocIds,
-                                         CancellationToken cancel, List<CitationItem> history) {
+                                         CancellationToken cancel, List<SourceDependency> history) {
         cancel.throwIfCancelled();
         if (sources.isEmpty() && history.isEmpty()) return;
         var current = currentDocuments(cancel);
         if (!sources.stream().allMatch(hit -> authorized(current.get(hit.docId()), hit.docVersion(), filters, explicitDocIds))
-                || !citationsAuthorized(history, current, filters, explicitDocIds)) {
+                || !dependenciesAuthorized(history, current, filters, explicitDocIds)) {
             throw new RagException("RETRIEVAL_CORPUS_CHANGED", "检索期间文档权限或语料已更新，请重试。",
                     HttpStatus.CONFLICT, true, Map.of());
         }
@@ -383,7 +402,7 @@ public class ChatService {
     private static boolean authorized(DocumentItem doc, Integer version, RetrievalFilters filters, List<String> explicitDocIds) {
         return doc != null && (doc.status() == DocumentStatus.INDEXED || doc.status() == DocumentStatus.ARCHIVED
                 && explicitDocIds != null && explicitDocIds.contains(doc.id()))
-                && (version == null || version == doc.version())
+                && (version != null && version == doc.version())
                 && AccessPolicy.permits(AccessPolicy.indexedAccess(doc), filters);
     }
 

@@ -17,8 +17,11 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static com.ragworkbench.Phase3Fixtures.*;
 import static com.ragworkbench.provider.LlmCompletionRequest.Tier.*;
@@ -80,8 +83,11 @@ class ModelGatewayAndRerankTest {
 
     @Test
     void handlesAnActualDeadlineAndDoesNotFallbackAfterFirstDelta() {
+        var parent = new CancellationToken();
+        var firstAttempt = new AtomicReference<CancellationToken>();
         var gateway = new ModelGateway(properties(RagMode.LIVE), ignored -> {}, meters, (call, sink, cancel) -> {
             if (call.tier() == FAST) {
+                firstAttempt.set(cancel);
                 try {
                     Thread.sleep(10_000);
                 } catch (InterruptedException e) {
@@ -91,18 +97,80 @@ class ModelGatewayAndRerankTest {
             }
             return new ModelBackend.Result("balanced", 1, 1);
         });
-        assertThat(gateway.complete(request(FAST, null, false, 120), new CancellationToken())).isEqualTo("balanced");
+        assertThat(gateway.complete(request(FAST, null, false, 120), parent)).isEqualTo("balanced");
+        assertThat(firstAttempt.get().isCancelled()).isTrue();
+        assertThat(parent.isCancelled()).isFalse();
         var sent = new ArrayList<String>();
         var singleAttempt = new AtomicInteger();
         var streaming = new ModelGateway(properties(RagMode.LIVE), ignored -> {}, meters, (call, sink, cancel) -> {
             singleAttempt.incrementAndGet();
             sink.accept("first");
+            sink.accept("second");
             throw failure(503);
         });
         assertThatThrownBy(() -> streaming.stream(request(FAST, null, false, null), sent::add, new CancellationToken()))
-                .isInstanceOf(RagException.class);
+                .isInstanceOfSatisfying(RagException.class, error -> {
+                    assertThat(error.status()).isEqualTo(HttpStatus.SERVICE_UNAVAILABLE);
+                    assertThat(sent).containsExactly("first", "second");
+                });
         assertThat(singleAttempt).hasValue(1);
-        assertThat(sent).containsExactly("first");
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void consumerFailurePropagatesOnCallerAndUnblocksProducerWithoutFallback(boolean corpusChanged) throws Exception {
+        var attempts = new AtomicInteger();
+        var queued = new CountDownLatch(1);
+        var exited = new CountDownLatch(1);
+        var producerFailure = new AtomicReference<RuntimeException>();
+        var consumerThread = new AtomicReference<Thread>();
+        var gateway = new ModelGateway(properties(RagMode.LIVE), ignored -> {}, meters, (call, sink, cancel) -> {
+            attempts.incrementAndGet();
+            try {
+                for (int i = 0; i < 10_000; i++) {
+                    sink.accept("delta " + i);
+                    if (i == 15) queued.countDown();
+                }
+                return new ModelBackend.Result("done", 1, 1);
+            } catch (RuntimeException error) {
+                producerFailure.set(error);
+                throw error;
+            } finally {
+                exited.countDown();
+            }
+        });
+        var parent = new CancellationToken();
+        var expected = corpusChanged
+                ? new RagException("RETRIEVAL_CORPUS_CHANGED", "stub", HttpStatus.CONFLICT, true, Map.of())
+                : new IllegalStateException("consumer failed");
+        assertThatThrownBy(() -> gateway.stream(request(PREMIUM, null, false, 2500), delta -> {
+            consumerThread.set(Thread.currentThread());
+            try {
+                assertThat(queued.await(1, TimeUnit.SECONDS)).isTrue();
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new CancellationException();
+            }
+            throw expected;
+        }, parent)).isSameAs(expected);
+        assertThat(consumerThread.get()).isSameAs(Thread.currentThread());
+        assertThat(exited.await(1, TimeUnit.SECONDS)).isTrue();
+        assertThat(producerFailure.get()).isInstanceOf(CancellationException.class);
+        assertThat(attempts).hasValue(1);
+        assertThat(parent.isCancelled()).isFalse();
+    }
+
+    @Test
+    void corpusChangedFromBackendIsNonRetryable() {
+        var attempts = new AtomicInteger();
+        var expected = new RagException("RETRIEVAL_CORPUS_CHANGED", "stub", HttpStatus.CONFLICT, true, Map.of());
+        var gateway = new ModelGateway(properties(RagMode.LIVE), ignored -> {}, meters, (call, sink, cancel) -> {
+            attempts.incrementAndGet();
+            throw expected;
+        });
+        assertThatThrownBy(() -> gateway.stream(request(PREMIUM, null, false, null), ignored -> {}, new CancellationToken()))
+                .isSameAs(expected);
+        assertThat(attempts).hasValue(1);
     }
 
     @Test

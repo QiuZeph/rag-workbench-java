@@ -12,13 +12,16 @@ import org.springframework.web.reactive.function.client.WebClientResponseExcepti
 
 import java.io.IOException;
 import java.net.URI;
+import java.util.ArrayDeque;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.CancellationException;
-import java.util.concurrent.TimeoutException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.locks.Condition;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Consumer;
 
 public final class ModelGateway implements LlmTextClient {
@@ -78,16 +81,15 @@ public final class ModelGateway implements LlmTextClient {
                 meters.counter("rag_model_fallback_total", "from_tier", label(priorTier),
                         "from_model", priorModel, "to_model", model).increment();
             }
-            var attempt = new StreamAttempt(sink, cancel);
+            var delivery = sink == null ? null : new StreamDelivery(sink);
             long begin = System.nanoTime();
             try {
                 ModelBackend.Result result;
                 if (mock) {
-                    result = mock(request, attempt, cancel);
+                    result = mock(request, delivery, cancel);
                 } else {
                     var invocation = invocation(request, tier, model);
-                    result = cancel.within(invocation.timeoutMs(),
-                            () -> backend.invoke(invocation, sink == null ? null : attempt::emit, cancel));
+                    result = delivery == null ? completeLive(invocation, cancel) : streamLive(invocation, delivery, cancel);
                 }
                 cancel.throwIfCancelled();
                 if (result == null || result.text() == null) {
@@ -99,16 +101,18 @@ public final class ModelGateway implements LlmTextClient {
                 return result.text();
             } catch (TimeoutException e) {
                 failure = ProviderHttp.error("LLM_TIMEOUT", "语言模型请求超时。", HttpStatus.GATEWAY_TIMEOUT, true);
+            } catch (SinkFailure e) {
+                count(tierTag, model, "error");
+                throw e.error;
             } catch (RuntimeException e) {
                 cancel.throwIfCancelled();
                 if (e instanceof CancellationException) throw e;
                 failure = sanitize(e);
             } finally {
-                attempt.close();
                 meters.timer("rag_model_latency_seconds", "tier", tierTag, "model", model)
                         .record(System.nanoTime() - begin, TimeUnit.NANOSECONDS);
             }
-            if (attempt.emitted() || !retryable(failure)) {
+            if ((delivery != null && delivery.emitted) || !retryable(failure)) {
                 count(tierTag, model, "error");
                 throw failure;
             }
@@ -117,6 +121,62 @@ public final class ModelGateway implements LlmTextClient {
         }
         count(label(priorTier), priorModel, "error");
         throw failure;
+    }
+
+    private ModelBackend.Result completeLive(ModelBackend.Invocation invocation, CancellationToken cancel)
+            throws TimeoutException {
+        var attemptCancel = new CancellationToken();
+        try (var registration = cancel.onCancel(attemptCancel::cancel)) {
+            return cancel.within(invocation.timeoutMs(), () -> backend.invoke(invocation, null, attemptCancel));
+        } finally {
+            attemptCancel.cancel();
+        }
+    }
+
+    private ModelBackend.Result streamLive(ModelBackend.Invocation invocation, StreamDelivery delivery, CancellationToken cancel)
+            throws TimeoutException {
+        long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(invocation.timeoutMs());
+        var attemptCancel = new CancellationToken();
+        var channel = new StreamChannel(attemptCancel);
+        var producer = Thread.ofVirtual().unstarted(() -> produce(invocation, channel, attemptCancel));
+        Runnable stop = () -> {
+            channel.close();
+            attemptCancel.cancel();
+            producer.interrupt();
+        };
+        try (var registration = cancel.onCancel(stop)) {
+            cancel.throwIfCancelled();
+            producer.start();
+            for (;;) {
+                switch (channel.poll(deadline)) {
+                    case Delta(var text) -> {
+                        cancel.throwIfCancelled();
+                        if (deadline - System.nanoTime() <= 0) throw new TimeoutException();
+                        delivery.accept(text);
+                    }
+                    case Complete(var result) -> {
+                        return result;
+                    }
+                    case Failure(var error) -> {
+                        if (error instanceof Error fatal) throw fatal;
+                        throw (RuntimeException) error;
+                    }
+                }
+            }
+        } finally {
+            stop.run();
+        }
+    }
+
+    private void produce(ModelBackend.Invocation invocation, StreamChannel channel, CancellationToken cancel) {
+        StreamItem terminal;
+        try {
+            cancel.throwIfCancelled();
+            terminal = new Complete(backend.invoke(invocation, channel::emit, cancel));
+        } catch (RuntimeException | Error error) {
+            terminal = new Failure(error);
+        }
+        channel.finish(terminal);
     }
 
     ModelBackend.Invocation invocation(GatewayRequest request, Tier tier, String model) {
@@ -164,7 +224,7 @@ public final class ModelGateway implements LlmTextClient {
 
     private static boolean retryable(RuntimeException failure) {
         return failure instanceof RagException rag && !List.of("EVAL_BUDGET_EXCEEDED", "RATE_LIMIT_EXCEEDED",
-                "LLM_KEY_MISSING").contains(rag.detail().code())
+                "LLM_KEY_MISSING", "RETRIEVAL_CORPUS_CHANGED").contains(rag.detail().code())
                 && (rag.detail().retryable() || rag.status().value() == 429
                 || rag.status().is5xxServerError() && !"LLM_REQUEST_FAILED".equals(rag.detail().code()));
     }
@@ -178,14 +238,14 @@ public final class ModelGateway implements LlmTextClient {
         };
     }
 
-    private static ModelBackend.Result mock(GatewayRequest request, StreamAttempt stream, CancellationToken cancel) {
+    private static ModelBackend.Result mock(GatewayRequest request, StreamDelivery delivery, CancellationToken cancel) {
         String response = request.mockResponse();
         if (response == null) return new ModelBackend.Result(null, 0, 0);
-        if (stream.sink != null) {
+        if (delivery != null) {
             for (int start = 0; start < response.length(); ) {
                 cancel.throwIfCancelled();
                 int end = response.offsetByCodePoints(start, Math.min(24, response.codePointCount(start, response.length())));
-                stream.emit(response.substring(start, end));
+                delivery.accept(response.substring(start, end));
                 start = end;
             }
         }
@@ -202,28 +262,118 @@ public final class ModelGateway implements LlmTextClient {
         meters.counter("rag_model_tokens_total", "tier", tier, "model", model, "kind", kind).increment(Math.max(0, count));
     }
 
-    private static final class StreamAttempt {
+    private static final class StreamDelivery {
         private final Consumer<String> sink;
-        private final CancellationToken cancel;
-        private boolean closed;
         private boolean emitted;
 
-        private StreamAttempt(Consumer<String> sink, CancellationToken cancel) {
+        private StreamDelivery(Consumer<String> sink) {
             this.sink = sink;
+        }
+
+        private void accept(String delta) {
+            emitted = true;
+            try {
+                sink.accept(delta);
+            } catch (RuntimeException error) {
+                throw new SinkFailure(error);
+            }
+        }
+    }
+
+    private static final class SinkFailure extends RuntimeException {
+        private final RuntimeException error;
+
+        private SinkFailure(RuntimeException error) {
+            super(error);
+            this.error = error;
+        }
+    }
+
+    private sealed interface StreamItem permits Delta, Complete, Failure {}
+    private record Delta(String text) implements StreamItem {}
+    private record Complete(ModelBackend.Result result) implements StreamItem {}
+    private record Failure(Throwable error) implements StreamItem {}
+
+    private static final class StreamChannel {
+        private static final int CAPACITY = 64;
+        private final ReentrantLock lock = new ReentrantLock();
+        private final Condition notFull = lock.newCondition();
+        private final Condition notEmpty = lock.newCondition();
+        private final ArrayDeque<String> deltas = new ArrayDeque<>(CAPACITY);
+        private final CancellationToken cancel;
+        private StreamItem terminal;
+        private boolean closed;
+
+        private StreamChannel(CancellationToken cancel) {
             this.cancel = cancel;
         }
 
         private void emit(String delta) {
             if (delta == null || delta.isEmpty()) return;
-            synchronized (this) {
-                if (closed) throw new CancellationException("Model attempt ended");
+            lock.lock();
+            try {
+                while (!closed && terminal == null && deltas.size() == CAPACITY) {
+                    cancel.throwIfCancelled();
+                    notFull.await();
+                }
+                if (closed || terminal != null) throw new CancellationException("Model attempt ended");
                 cancel.throwIfCancelled();
-                emitted = true;
-                sink.accept(delta);
+                deltas.addLast(delta);
+                notEmpty.signal();
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new CancellationException("Model producer interrupted");
+            } finally {
+                lock.unlock();
             }
         }
 
-        private synchronized void close() { closed = true; }
-        private synchronized boolean emitted() { return emitted; }
+        private void finish(StreamItem item) {
+            lock.lock();
+            try {
+                if (closed) return;
+                // Publish completion even when the delta queue is full or the producer was interrupted.
+                terminal = item;
+                notEmpty.signal();
+            } finally {
+                lock.unlock();
+            }
+        }
+
+        private StreamItem poll(long deadline) throws TimeoutException {
+            lock.lock();
+            try {
+                for (;;) {
+                    if (closed) throw new CancellationException("Model attempt ended");
+                    cancel.throwIfCancelled();
+                    long remaining = deadline - System.nanoTime();
+                    if (remaining <= 0) throw new TimeoutException();
+                    if (!deltas.isEmpty()) {
+                        notFull.signal();
+                        return new Delta(deltas.removeFirst());
+                    }
+                    if (terminal != null) return terminal;
+                    notEmpty.awaitNanos(remaining);
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new CancellationException("Model consumer interrupted");
+            } finally {
+                lock.unlock();
+            }
+        }
+
+        private void close() {
+            lock.lock();
+            try {
+                closed = true;
+                deltas.clear();
+                terminal = null;
+                notFull.signalAll();
+                notEmpty.signalAll();
+            } finally {
+                lock.unlock();
+            }
+        }
     }
 }
