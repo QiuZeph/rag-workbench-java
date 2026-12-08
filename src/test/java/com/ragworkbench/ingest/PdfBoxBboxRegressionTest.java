@@ -117,7 +117,9 @@ class PdfBoxBboxRegressionTest {
                 stream("""
                         BT /F1 12 Tf
                         1 0 0 1 60 120 Tm (AB) Tj
-                        1 0 0 1 210 120 Tm (AAA) Tj
+                        1 0 0 1 68.004 115 Tm (A) Tj
+                        1 0 0 1 210 126 Tm (AAA) Tj
+                        1 0 0 1 210 120 Tm (B) Tj
                         1 0 0 1 60 230 Tm (AA) Tj
                         ET
                         """),
@@ -141,11 +143,11 @@ class PdfBoxBboxRegressionTest {
                         """)));
 
         assertThat(parser.parse(bytes, null).blocks()).singleElement().satisfies(block -> {
-            assertThat(block.text()).isEqualTo("A\u0301");
+            assertThat(block.text()).isEqualTo("A\u0301A");
             assertThat(block.positions()).singleElement().satisfies(position -> {
                 assertThat(PositionUtils.valid(position)).isTrue();
                 near(position.rect().get(0), 10, .01);
-                near(position.rect().get(1), 18.004, .01);
+                near(position.rect().get(1), 26.008, .01);
             });
         });
     }

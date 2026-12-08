@@ -179,6 +179,15 @@ public class PdfBoxParser {
         @Override
         protected void endPage(PDPage page) {
             int number = getCurrentPageNo();
+            var size = viewport.size();
+            glyphs.removeIf(glyph -> {
+                if (glyph.box != null) return false;
+                if (glyph.end > glyph.start) return true;
+                double along = (glyph.orientation & 1) == 0 ? glyph.start : -glyph.start;
+                boolean vertical = glyph.orientation >= 2;
+                return along < 0 || along > size.get(vertical ? 1 : 0)
+                        || glyph.baseline < 0 || glyph.baseline > size.get(vertical ? 0 : 1);
+            });
             List<List<Glyph>> lines = new ArrayList<>();
             glyphs.sort(Comparator.comparingInt(Glyph::orientation).thenComparingDouble(Glyph::baseline)
                     .thenComparingDouble(Glyph::start));
@@ -193,7 +202,7 @@ public class PdfBoxParser {
                 }
                 line.add(glyph);
             }
-            var ordered = lines.stream().map(run -> line(run, number, viewport.size())).filter(Objects::nonNull)
+            var ordered = lines.stream().map(run -> line(run, number, size)).filter(Objects::nonNull)
                     .sorted(Comparator.comparingDouble(GlyphStripper::top).thenComparingDouble(GlyphStripper::left)).toList();
             for (int i = 0; i < ordered.size(); i++) {
                 var block = ordered.get(i);
@@ -259,8 +268,6 @@ public class PdfBoxParser {
             Glyph previous = null;
             Box segment = null;
             for (var glyph : line) {
-                // Clipped characters have no box, as do zero-advance combining marks.
-                if (glyph.box == null && glyph.end > glyph.start) continue;
                 if (glyph.text.isBlank() && glyph.text.codePoints().noneMatch(PdfBoxParser::badGlyph)) {
                     if (!text.isEmpty() && !Character.isWhitespace(text.charAt(text.length() - 1))) text.append(' ');
                     continue;

@@ -278,7 +278,7 @@ public class DocumentWorkbenchService {
     }
 
     public AccessResult patchDocAccess(String id, DocumentAccess changes) {
-        return lock.runWithLock(id, () -> {
+        return lock.runWithLock("ingest-archive:" + requireDocument(id).name(), () -> lock.runWithLock(id, () -> {
             var doc = requireDocument(id);
             requireIdle(doc);
             var updated = new DocumentAccess(changes.department() == null ? doc.department() : changes.department(),
@@ -309,7 +309,7 @@ public class DocumentWorkbenchService {
                 }
                 throw e;
             }
-        });
+        }));
     }
 
     public void deleteDoc(String id) throws IOException {

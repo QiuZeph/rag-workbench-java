@@ -1,8 +1,11 @@
 package com.ragworkbench.ingest;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.ragworkbench.contract.*;
 import com.ragworkbench.error.RagException;
 import com.ragworkbench.shared.DocumentAccess;
+import com.ragworkbench.storage.cache.MockDistributedLock;
+import com.ragworkbench.storage.docstore.DocStoreConnection;
 import com.ragworkbench.storage.docstore.MockDocStore;
 import com.ragworkbench.storage.docstore.IndexedChunk;
 import com.ragworkbench.storage.docstore.SearchOptions;
@@ -21,10 +24,19 @@ import java.io.ByteArrayInputStream;
 import java.io.InputStream;
 import java.util.HashMap;
 import java.util.List;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Supplier;
 
 import static org.assertj.core.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.atLeastOnce;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.NONE, properties = "rag.mode=mock")
@@ -35,8 +47,11 @@ class Phase2EndToEndWorkbenchTest {
     @Autowired IngestPipelineService pipeline;
     @Autowired MockRepository repo;
     @MockitoSpyBean MockDocStore store;
+    @MockitoSpyBean MockDistributedLock lock;
     @Autowired ObjectStore objects;
     @Autowired IngestQueue queue;
+    @Autowired UploadMimeValidator validator;
+    @Autowired ObjectMapper json;
 
     @Test void uploadsReviewsReparsesIndexesArchivesSynchronizesAccessAndDeletes() throws Exception {
         byte[] original = pdf("maintenance search", "second page");
@@ -146,6 +161,55 @@ class Phase2EndToEndWorkbenchTest {
 
         await(v1, pipeline.index(v1, null));
 
+        assertThat(doc(v1).status()).isEqualTo(DocumentStatus.ARCHIVED);
+        assertThat(doc(v2).status()).isEqualTo(DocumentStatus.INDEXED);
+    }
+
+    @Test void rearchivesOlderVersionWhenReindexOverlapsNewerVersionAccessPatch() throws Exception {
+        String name = "archive-during-access-patch.pdf";
+        String v1 = upload(name, pdf("older archive draft")).document().id();
+        parseAndIndex(v1);
+        String v2 = upload(name, pdf("newer access draft")).document().id();
+        parseAndIndex(v2);
+        assertThat(doc(v1).status()).isEqualTo(DocumentStatus.ARCHIVED);
+
+        var accessPaused = new CountDownLatch(1);
+        var finishAccess = new CountDownLatch(1);
+        var accessUsesNameLock = new AtomicBoolean();
+        var archiveAttempt = new CompletableFuture<Boolean>();
+        doAnswer(call -> {
+            if (accessPaused.getCount() > 0) {
+                accessUsesNameLock.set(true);
+            } else {
+                archiveAttempt.complete(accessUsesNameLock.get());
+            }
+            return call.callRealMethod();
+        }).when(lock).runWithLock(eq("ingest-archive:" + name), org.mockito.ArgumentMatchers.<Supplier<?>>any());
+        // Pause before entering the synchronized store so v1 can write its index concurrently.
+        var accessStore = mock(DocStoreConnection.class);
+        doAnswer(call -> {
+            accessPaused.countDown();
+            assertThat(finishAccess.await(15, TimeUnit.SECONDS)).isTrue();
+            return store.updateAccess(v2, call.getArgument(1), call.getArgument(2));
+        }).when(accessStore).updateAccess(eq(v2), any(), any());
+        var accessWorkbench = new DocumentWorkbenchService(repo, objects, accessStore, lock, validator, json, queue);
+        var patch = new FutureTask<>(() -> accessWorkbench.patchDocAccess(v2, new DocumentAccess("ops", List.of("engineer"))));
+        Thread.startVirtualThread(patch);
+        String reindexJob;
+        try {
+            assertThat(accessPaused.await(10, TimeUnit.SECONDS)).isTrue();
+            assertThat(doc(v2).status()).isEqualTo(DocumentStatus.INDEXING);
+            reindexJob = pipeline.index(v1, null);
+            // Without the name lock, let the archive callback finish while v2 is still INDEXING.
+            if (!archiveAttempt.get(10, TimeUnit.SECONDS)) {
+                await(v1, reindexJob);
+            }
+        } finally {
+            finishAccess.countDown();
+        }
+
+        assertThat(patch.get(10, TimeUnit.SECONDS).document().status()).isEqualTo(DocumentStatus.INDEXED);
+        await(v1, reindexJob);
         assertThat(doc(v1).status()).isEqualTo(DocumentStatus.ARCHIVED);
         assertThat(doc(v2).status()).isEqualTo(DocumentStatus.INDEXED);
     }

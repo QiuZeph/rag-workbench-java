@@ -26,9 +26,14 @@ public final class TableMerger {
     }
 
     private static Set<Integer> codePoints(String text) {
+        return normalizedHeader(text).codePoints().boxed().collect(Collectors.toCollection(HashSet::new));
+    }
+
+    private static String normalizedHeader(String text) {
         return Normalizer.normalize(text, Normalizer.Form.NFKC).toLowerCase(Locale.ROOT).codePoints()
                 .filter(c -> !Character.isWhitespace(c) && !Character.isSpaceChar(c) && c != 0xfeff)
-                .boxed().collect(Collectors.toCollection(HashSet::new));
+                .collect(StringBuilder::new, StringBuilder::appendCodePoint, StringBuilder::append)
+                .toString();
     }
 
     public static String markdownTable(List<List<String>> rows) {
@@ -84,7 +89,7 @@ public final class TableMerger {
                     && IntStream.range(0, columns).anyMatch(i -> {
                         String before = previousHeader.get(i);
                         String after = currentHeader.get(i);
-                        return !codePoints(before).equals(codePoints(after)) && jaccard(before, after) < .9;
+                        return !normalizedHeader(before).equals(normalizedHeader(after));
                     });
             var rows = new ArrayList<>(previous.rows());
             rows.addAll(current.rows().subList(dedup ? 1 : 0, current.rows().size()));

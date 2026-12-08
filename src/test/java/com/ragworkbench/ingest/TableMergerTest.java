@@ -62,6 +62,16 @@ class TableMergerTest {
         assertThat(merged).extracting(ParsedBlock::text).containsExactly(first.text(), second.text());
     }
 
+    @Test void keepsTablesSeparateWhenHeaderCharacterSetsMatchButOrderDiffers() {
+        var first = table(1, 800, 40, List.of(List.of("AB", "BA"), List.of("100", "200")));
+        var second = table(2, 600, 40, List.of(List.of("BA", "AB"), List.of("300", "400")));
+
+        var merged = TableMerger.mergeTables(List.of(first, second));
+
+        assertThat(merged).hasSize(2).allMatch(ParsedBlock::needsReview);
+        assertThat(merged).extracting(ParsedBlock::rows).containsExactly(first.rows(), second.rows());
+    }
+
     private static ParsedBlock table(int page, double height, double top, String header) {
         return table(page, height, top, List.of(List.of(header), List.of(String.valueOf(page))));
     }
