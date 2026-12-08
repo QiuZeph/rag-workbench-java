@@ -35,7 +35,17 @@ spring:
       video: none
     mcp:
       server:
-        enabled: false
+        enabled: true
+        name: rag-workbench
+        version: 0.1.0
+        type: SYNC
+        stdio: false
+        sse-message-endpoint: /mcp/message
+        tool-change-notification: false
+        capabilities:
+          resource: false
+          prompt: false
+          completion: false
 
 management:
   endpoints:
@@ -53,6 +63,11 @@ rocketmq:
 
 rag:
   seed-demo: false
+  eval:
+    dataset-dir: ${RAG_EVAL_DATASET_DIR:eval}
+    dataset-path: ${EVAL_DATASET_PATH:}
+    report-dir: ${RAG_EVAL_REPORT_DIR:eval}
+    run-on-startup: false
   mode: ${RAG_MODE:mock}
   doc-store-mode: ${DOC_STORE_MODE:hybrid-dual}
   dashscope:

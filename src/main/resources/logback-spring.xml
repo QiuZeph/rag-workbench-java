@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<configuration>
+    <include resource="org/springframework/boot/logging/logback/defaults.xml"/>
+    <springProperty scope="context" name="RAG_LOG_TARGET" source="rag.log.target" defaultValue="stdout"/>
+    <springProfile name="mcp-stdio">
+        <property name="RAG_EFFECTIVE_CONSOLE_TARGET" value="System.err"/>
+    </springProfile>
+    <springProfile name="!mcp-stdio">
+        <define name="RAG_EFFECTIVE_CONSOLE_TARGET" class="com.ragworkbench.mcp.ConsoleTarget"/>
+    </springProfile>
+    <appender name="CONSOLE" class="ch.qos.logback.core.ConsoleAppender">
+        <target>${RAG_EFFECTIVE_CONSOLE_TARGET:-${RAG_CONSOLE_TARGET:-System.out}}</target>
+        <encoder>
+            <pattern>${CONSOLE_LOG_PATTERN}</pattern>
+            <charset>${CONSOLE_LOG_CHARSET}</charset>
+        </encoder>
+    </appender>
+    <root level="INFO">
+        <appender-ref ref="CONSOLE"/>
+    </root>
+</configuration>

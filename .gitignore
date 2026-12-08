@@ -3,6 +3,7 @@
 application-local.yml
 /src/main/resources/application-local.yml
 target/
+eval/report-*.json
 *.log
 .idea/
 *.iml

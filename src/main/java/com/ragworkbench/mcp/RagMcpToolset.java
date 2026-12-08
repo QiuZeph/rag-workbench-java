@@ -1,0 +1,213 @@
+package com.ragworkbench.mcp;
+
+import com.fasterxml.jackson.annotation.JsonInclude;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.ragworkbench.api.ApiInput;
+import com.ragworkbench.contract.ChunkPosition;
+import com.ragworkbench.contract.DocumentItem;
+import com.ragworkbench.contract.DocumentStatus;
+import com.ragworkbench.contract.PipelineType;
+import com.ragworkbench.contract.RetrievalFilters;
+import com.ragworkbench.contract.RetrieveRequest;
+import com.ragworkbench.error.RagException;
+import com.ragworkbench.generate.AskRequest;
+import com.ragworkbench.generate.ChatService;
+import com.ragworkbench.provider.CancellationToken;
+import com.ragworkbench.retrieve.HybridRetrievalService;
+import com.ragworkbench.shared.AccessPolicy;
+import com.ragworkbench.storage.repo.Repository;
+import io.modelcontextprotocol.server.McpServerFeatures.SyncToolSpecification;
+import io.modelcontextprotocol.spec.McpSchema.CallToolResult;
+import io.modelcontextprotocol.spec.McpSchema.JsonSchema;
+import io.modelcontextprotocol.spec.McpSchema.Tool;
+import org.springframework.stereotype.Component;
+
+import java.util.Arrays;
+import java.util.Comparator;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Objects;
+import java.util.function.Function;
+import java.util.stream.Stream;
+
+@Component
+public final class RagMcpToolset {
+    public static final Map<String, Boolean> ANNOTATIONS = Map.of(
+            "readOnlyHint", true, "idempotentHint", true, "destructiveHint", false, "openWorldHint", false);
+    private static final String ACCESS_DESCRIPTION =
+            "accessRole 由调用方提供，用于前置过滤。admin 或省略角色时跳过角色过滤。此参数未绑定 SSO/IdP 身份认证。";
+    private static final Map<String, Object> TEXT = stringSchema(4000);
+    private static final Map<String, Object> BOOLEAN = Map.of("type", "boolean");
+    private static final String ALL = "all";
+    private static final List<String> STATUS_VALUES = Stream.concat(
+            Arrays.stream(DocumentStatus.values()).map(DocumentStatus::value), Stream.of(ALL)).toList();
+
+    private final ObjectMapper json;
+    private final HybridRetrievalService retrieval;
+    private final ChatService chat;
+    private final Repository repository;
+    private final List<SyncToolSpecification> tools;
+
+    public RagMcpToolset(ObjectMapper json, HybridRetrievalService retrieval, ChatService chat, Repository repository) {
+        this.json = json;
+        this.retrieval = retrieval;
+        this.chat = chat;
+        this.repository = repository;
+
+        var search = retrievalSchema();
+        search.put("query", TEXT);
+        for (String field : List.of("enableGlossary", "enableHyde", "enableRerank", "enableParentExpand")) {
+            search.put(field, BOOLEAN);
+        }
+        var list = accessSchema();
+        list.put("status", Map.of("type", "string", "enum", STATUS_VALUES, "default", "indexed"));
+        list.put("pipelineType", Map.of("type", "string",
+                "enum", Arrays.stream(PipelineType.values()).map(PipelineType::value).toList()));
+        list.put("q", Map.of("type", "string"));
+        var ask = retrievalSchema();
+        ask.put("question", TEXT);
+        ask.put("fastMode", BOOLEAN);
+        tools = List.of(
+                tool("search_knowledge_base", "检索知识库并返回证据、定位坐标与相关性分数。", search, List.of("query"), this::search),
+                tool("list_documents", "列出知识库中的文档，默认仅包含已索引的文档。", list, List.of(), this::list),
+                tool("ask_knowledge_base", "根据知识库证据回答单轮问题，并返回引用与核验结果。", ask, List.of("question"), this::ask));
+    }
+
+    List<SyncToolSpecification> tools() {
+        return tools;
+    }
+
+    boolean hasTool(String name) {
+        return tools.stream().anyMatch(tool -> tool.tool().name().equals(name));
+    }
+
+    CallToolResult call(String name, Map<String, Object> arguments) {
+        return tools.stream().filter(tool -> tool.tool().name().equals(name)).findFirst()
+                .map(tool -> tool.call().apply(null, arguments))
+                .orElseGet(this::unknownTool);
+    }
+
+    CallToolResult unknownTool() {
+        return error("NOT_FOUND", "找不到工具。", false);
+    }
+
+    CallToolResult invalidArguments() {
+        var detail = ApiInput.invalid().detail();
+        return error(detail.code(), detail.message(), detail.retryable());
+    }
+
+    private SyncToolSpecification tool(String name, String description, Map<String, Object> fields,
+                                       List<String> required, Function<ApiInput, Object> handler) {
+        var schema = new JsonSchema("object", Map.copyOf(fields), required, false, null, null);
+        return new SyncToolSpecification(new Tool(name, description + " " + ACCESS_DESCRIPTION, schema),
+                (exchange, arguments) -> {
+                    try {
+                        var input = new ApiInput(arguments == null ? null : json.valueToTree(arguments));
+                        input.rejectUnknown(fields.keySet());
+                        return new CallToolResult(json.writeValueAsString(handler.apply(input)), null);
+                    } catch (RagException failure) {
+                        var detail = failure.detail();
+                        return error(detail.code(), detail.message(), detail.retryable());
+                    } catch (Exception ignored) {
+                        return error("INTERNAL_ERROR", "服务处理失败。", true);
+                    }
+                });
+    }
+
+    private CallToolResult error(String code, String message, boolean retryable) {
+        var payload = json.createObjectNode();
+        payload.putObject("error").put("code", code).put("message", message).put("retryable", retryable);
+        return new CallToolResult(payload.toString(), true);
+    }
+
+    private Object search(ApiInput input) {
+        var request = new RetrieveRequest(input.requiredText("query"), input.ids("docIds", 0), input.integer("topK", 1, 50),
+                input.bool("enableGlossary"), input.bool("enableHyde"), input.bool("enableRerank"), input.bool("enableParentExpand"),
+                input.role(), input.department(), input.headings(), input.bool("bypassCache"));
+        var result = retrieval.retrieve(request, new CancellationToken());
+        var evidence = result.finalTop().stream().map(hit -> withPages(hit, hit.positions())).toList();
+        return Map.of("originalQuery", result.originalQuery(), "rewrittenQuery", result.rewrittenQuery(),
+                "route", result.route(), "cacheHit", Boolean.TRUE.equals(result.cacheHit()), "appliedFilters", filters(result.appliedFilters()),
+                "timingsMs", result.timingsMs(), "total", evidence.size(), "evidence", evidence);
+    }
+
+    private Object list(ApiInput input) {
+        String status = Objects.requireNonNullElse(input.enumeration("status", value -> {
+            if (!STATUS_VALUES.contains(value)) throw new IllegalArgumentException();
+            return value;
+        }), DocumentStatus.INDEXED.value());
+        var type = input.enumeration("pipelineType", PipelineType::fromValue);
+        String q = Objects.requireNonNullElse(input.strippedText("q"), "").toLowerCase(Locale.ROOT);
+        var access = AccessPolicy.effectiveFilters(new RetrievalFilters(input.role(), input.department(), null));
+        var items = repository.documents().stream()
+                .filter(doc -> ALL.equals(status) || doc.status().value().equals(status))
+                .filter(doc -> type == null || type == doc.pipelineType())
+                .filter(doc -> q.isEmpty() || doc.name().toLowerCase(Locale.ROOT).contains(q))
+                .sorted(Comparator.comparingLong(DocumentItem::createdAt).thenComparingInt(DocumentItem::version).reversed())
+                .filter(doc -> AccessPolicy.permits(AccessPolicy.indexedAccess(doc), access))
+                .map(RagMcpToolset::document)
+                .toList();
+        var applied = filters(access);
+        if (!ALL.equals(status)) applied.put("status", status);
+        if (type != null) applied.put("pipelineType", type.value());
+        if (!q.isEmpty()) applied.put("q", q);
+        return Map.of("total", items.size(), "appliedFilters", applied, "items", items);
+    }
+
+    private static Object document(DocumentItem doc) {
+        var access = AccessPolicy.indexedAccess(doc);
+        return new ListedDocument(doc.id(), doc.name(), doc.ext(), doc.status(), doc.version(), doc.pipelineType(),
+                doc.parser(), doc.pageCount(), doc.chunkCount(), access.department(), access.accessRoles(), doc.updatedAt());
+    }
+
+    private Object ask(ApiInput input) {
+        var request = new AskRequest(input.requiredText("question"), input.bool("fastMode"), input.role(),
+                input.department(), input.ids("docIds", 0), input.headings(), input.integer("topK", 1, 50),
+                input.bool("bypassCache"));
+        var answer = chat.ask(request, new CancellationToken());
+        var citations = answer.citations().stream().map(item -> withPages(item, item.positions())).toList();
+        return Map.of("question", answer.question(), "answer", answer.answer(), "evidenceLevel", answer.evidenceLevel(),
+                "route", answer.route(), "cacheHit", answer.cacheHit(), "appliedFilters", filters(answer.appliedFilters()),
+                "citations", citations, "verification", answer.verification(), "timingsMs", answer.timingsMs());
+    }
+
+    private ObjectNode filters(RetrievalFilters filters) {
+        return filters == null ? json.createObjectNode() : json.valueToTree(filters);
+    }
+
+    private ObjectNode withPages(Object item, List<ChunkPosition> positions) {
+        ObjectNode node = json.valueToTree(item);
+        node.set("pages", json.valueToTree(positions.stream().map(ChunkPosition::page).distinct().sorted().toList()));
+        return node;
+    }
+
+    private static Map<String, Object> accessSchema() {
+        var result = new LinkedHashMap<String, Object>();
+        result.put("accessRole", Map.of("type", "string", "pattern", "^[a-zA-Z0-9_-]{1,64}$"));
+        result.put("department", Map.of("type", "string", "minLength", 1, "maxLength", 64,
+                "description", "部门，去除首尾空白后为 1–64 个 UTF-8 字节。"));
+        return result;
+    }
+
+    private static Map<String, Object> retrievalSchema() {
+        var result = accessSchema();
+        result.put("docIds", Map.of("type", "array", "items", stringSchema(128), "maxItems", 1000));
+        result.put("headingPath", Map.of("type", "array", "items", TEXT, "maxItems", 20));
+        result.put("topK", Map.of("type", "integer", "minimum", 1, "maximum", 50));
+        result.put("bypassCache", BOOLEAN);
+        return result;
+    }
+
+    private static Map<String, Object> stringSchema(int maxLength) {
+        return Map.of("type", "string", "minLength", 1, "maxLength", maxLength);
+    }
+
+    private record ListedDocument(String id, String name, String ext, DocumentStatus status, int version,
+                                  PipelineType pipelineType,
+                                  @JsonInclude(JsonInclude.Include.ALWAYS) String parser,
+                                  @JsonInclude(JsonInclude.Include.ALWAYS) Integer pageCount, int chunkCount,
+                                  String department, List<String> accessRoles, long updatedAt) {}
+}

@@ -1,0 +1,12 @@
+spring:
+  main:
+    web-application-type: none
+    banner-mode: "off"
+  ai:
+    mcp:
+      server:
+        enabled: true
+        stdio: true
+        type: SYNC
+        name: rag-workbench
+        version: 0.1.0

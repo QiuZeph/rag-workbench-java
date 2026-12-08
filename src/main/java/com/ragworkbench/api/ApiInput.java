@@ -8,38 +8,57 @@ import com.ragworkbench.shared.AccessPolicy;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Set;
 import java.util.function.Function;
 
-final class ApiInput {
+public final class ApiInput {
     private final JsonNode data;
 
-    ApiInput(JsonNode data) {
+    public ApiInput(JsonNode data) {
         this.data = data == null ? JsonNodeFactory.instance.objectNode() : data;
         if (!this.data.isObject()) throw invalid();
     }
 
-    static RagException invalid() {
+    public static RagException invalid() {
         return new RagException("INVALID_REQUEST", "请求参数格式不正确。");
     }
 
     String text(String name) { return optional(name, node -> text(node, 4000, true)); }
-    String requiredText(String name) { return require(text(name)); }
+    public String requiredText(String name) { return require(text(name)); }
     String content(String name) { return optional(name, node -> text(node, 100_000, false)); }
     String id(String name) { return optional(name, node -> id(node)); }
     String requiredId(String name) { return require(id(name)); }
 
-    List<String> ids(String name, int minimum) { return list(name, minimum, 1000, ApiInput::id); }
-    List<String> headings() { return list("headingPath", 0, 20, node -> text(node, 4000, true)); }
+    public List<String> ids(String name, int minimum) { return list(name, minimum, 1000, ApiInput::id); }
+    public List<String> headings() { return list("headingPath", 0, 20, node -> text(node, 4000, true)); }
     List<String> texts(String name, int max) { return list(name, 0, max, node -> text(node, 4000, true)); }
 
-    Boolean bool(String name) {
+    public void rejectUnknown(Set<String> fields) {
+        data.fieldNames().forEachRemaining(name -> {
+            if (!fields.contains(name)) throw invalid();
+        });
+    }
+
+    public String strippedText(String name) {
+        String value = rawText(name);
+        return value == null ? null : value.strip();
+    }
+
+    String rawText(String name) {
+        return optional(name, node -> {
+            if (!node.isTextual()) throw invalid();
+            return node.textValue();
+        });
+    }
+
+    public Boolean bool(String name) {
         return optional(name, node -> {
             if (!node.isBoolean()) throw invalid();
             return node.booleanValue();
         });
     }
 
-    Integer integer(String name, int min, int max) {
+    public Integer integer(String name, int min, int max) {
         return optional(name, node -> {
             if (!node.isNumber() || !node.canConvertToExactIntegral() || !node.canConvertToInt()
                     || node.intValue() < min || node.intValue() > max) throw invalid();
@@ -55,11 +74,11 @@ final class ApiInput {
         });
     }
 
-    String role() { return optional("accessRole", ApiInput::role); }
-    String department() { return optional("department", node -> department(text(node, 64, true))); }
+    public String role() { return optional("accessRole", ApiInput::role); }
+    public String department() { return optional("department", node -> department(text(node, 64, true))); }
     List<String> roles() { return list("accessRoles", 0, 32, ApiInput::role); }
 
-    <T> T enumeration(String name, Function<String, T> parse) {
+    public <T> T enumeration(String name, Function<String, T> parse) {
         return optional(name, node -> enumValue(text(node, 64, false), parse));
     }
 

@@ -45,7 +45,8 @@ public final class MockAutoConfigurationFilter implements AutoConfigurationImpor
     private static boolean requiresLive(String candidate) {
         return LIVE_INFRASTRUCTURE.contains(candidate)
                 || candidate.startsWith("org.springframework.boot.autoconfigure.elasticsearch.")
-                || candidate.startsWith("org.springframework.ai.")
+                || (candidate.startsWith("org.springframework.ai.")
+                    && !candidate.startsWith("org.springframework.ai.mcp.server."))
                 || candidate.startsWith("com.alibaba.cloud.ai.autoconfigure.dashscope.");
     }
 }

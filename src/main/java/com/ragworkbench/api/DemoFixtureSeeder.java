@@ -212,6 +212,7 @@ public class DemoFixtureSeeder {
 @Configuration(proxyBeanMethods = false)
 class DemoFixtureConfiguration {
     @Bean
+    @org.springframework.core.annotation.Order(0)
     @ConditionalOnProperty(name = "rag.seed-demo", havingValue = "true")
     ApplicationRunner demoFixtureRunner(DemoFixtureSeeder seeder) {
         return args -> seeder.seed();
