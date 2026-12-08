@@ -1,0 +1,11 @@
+{
+  "error": {
+    "code": "BAD_INPUT",
+    "message": "invalid",
+    "retryable": false,
+    "details": {
+      "field": "query",
+      "limit": 4000
+    }
+  }
+}

@@ -1,0 +1,16 @@
+.env
+.env.local
+application-local.yml
+/src/main/resources/application-local.yml
+target/
+*.log
+.idea/
+*.iml
+.vscode/
+.DS_Store
+Thumbs.db
+*.tmp
+*.temp
+*.swp
+*.swo
+*~

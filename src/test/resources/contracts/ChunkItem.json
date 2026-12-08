@@ -1,0 +1,19 @@
+{
+  "id": "c",
+  "docId": "d",
+  "docName": "guide",
+  "ordinal": 0,
+  "kind": "table",
+  "content": "A|B",
+  "contentForEmbed": "H A|B",
+  "parentId": null,
+  "positions": [],
+  "headingPath": [
+    "H"
+  ],
+  "imageUrl": null,
+  "tokens": 4,
+  "version": 2,
+  "needsReview": false,
+  "meta": {}
+}

@@ -1,0 +1,12 @@
+{
+  "jobId": "j",
+  "docId": "d",
+  "type": "parse",
+  "state": "queued",
+  "stage": "upload_check",
+  "progress": 0,
+  "message": "queued",
+  "retryCount": 0,
+  "startedAt": null,
+  "finishedAt": null
+}

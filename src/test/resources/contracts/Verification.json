@@ -1,0 +1,10 @@
+{
+  "degradeLevel": "partial_unverified",
+  "gates": {
+    "g1Retrieval": "pass",
+    "g2Citation": "pass",
+    "g3StringMatch": "fail",
+    "g4Semantic": "skipped"
+  },
+  "notice": null
+}

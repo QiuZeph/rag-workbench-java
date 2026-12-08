@@ -1,0 +1,10 @@
+{
+  "route": 0.25,
+  "glossary": 1,
+  "hyde": 2,
+  "bm25": 3,
+  "vector": 4,
+  "rrf": 5,
+  "rerank": 6,
+  "total": 7
+}

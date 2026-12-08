@@ -1,0 +1,14 @@
+{
+  "chunkId": "c",
+  "docId": "d",
+  "docName": "guide",
+  "docVersion": 2,
+  "kind": "text",
+  "snippet": "s",
+  "parentContent": "p",
+  "positions": [],
+  "headingPath": [],
+  "scores": {
+    "final": 0.5
+  }
+}

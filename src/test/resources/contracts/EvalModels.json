@@ -1,0 +1,6 @@
+{
+  "embedding": "e",
+  "embeddingDimensions": 1024,
+  "rerank": "r",
+  "llm": "l"
+}

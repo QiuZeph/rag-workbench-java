@@ -1,0 +1,15 @@
+# Copy to ./application-local.yml and activate the local Spring profile for local overrides.
+rag:
+  mode: mock
+  doc-store-mode: hybrid-dual
+  dashscope:
+    key: ""
+  mineru:
+    key: ""
+  mysql:
+    password: ""
+  minio:
+    secret-key: ""
+
+# Provider-specific values can be supplied via environment variables.
+# Set rag.llm.key, rag.embed.key or rag.rerank.key here to override rag.dashscope.key.

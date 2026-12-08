@@ -1,0 +1,8 @@
+{
+  "pipelineType": "scan_ocr",
+  "parserMode": "vlm_ocr",
+  "enableOcrFix": false,
+  "parentTarget": 1000,
+  "childTarget": 220,
+  "overlap": 0.15
+}

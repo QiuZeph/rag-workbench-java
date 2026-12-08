@@ -1,0 +1,104 @@
+[
+  {
+    "type": "meta",
+    "route": {
+      "intent": "FACT_LOOKUP",
+      "needsHyde": true,
+      "complexity": "fast",
+      "reason": "exact"
+    },
+    "resolvedQuery": "q",
+    "termHits": [
+      {
+        "surface": "term",
+        "term": "match",
+        "definition": "text",
+        "score": 0.75
+      }
+    ],
+    "hydeDoc": null,
+    "hydeRollback": false,
+    "cacheHit": false,
+    "appliedFilters": {
+      "accessRole": "ops",
+      "department": "engineering",
+      "headingPath": [
+        "H"
+      ]
+    }
+  },
+  {
+    "type": "retrieval",
+    "evidenceLevel": "normal",
+    "relaxPass": false,
+    "bm25Count": 1,
+    "vectorCount": 2,
+    "topHits": [
+      {
+        "chunkId": "c",
+        "docId": "d",
+        "docName": "guide",
+        "docVersion": 2,
+        "kind": "text",
+        "snippet": "s",
+        "parentContent": "p",
+        "positions": [],
+        "headingPath": [],
+        "scores": {
+          "final": 0.5
+        }
+      }
+    ],
+    "hydeCount": 0,
+    "cacheHit": false
+  },
+  {
+    "type": "token",
+    "delta": "text [1]"
+  },
+  {
+    "type": "citations",
+    "items": [
+      {
+        "index": 1,
+        "chunkId": "c",
+        "docId": "d",
+        "docName": "guide",
+        "docVersion": 2,
+        "kind": "text",
+        "snippet": "s",
+        "headingPath": [],
+        "positions": [],
+        "imageUrl": null,
+        "verification": "verified",
+        "supportScore": 0.5
+      }
+    ]
+  },
+  {
+    "type": "verification",
+    "degradeLevel": "partial_unverified",
+    "gates": {
+      "g1Retrieval": "pass",
+      "g2Citation": "pass",
+      "g3StringMatch": "fail",
+      "g4Semantic": "skipped"
+    },
+    "notice": null
+  },
+  {
+    "type": "error",
+    "code": "FAILED",
+    "message": "failed"
+  },
+  {
+    "type": "done",
+    "turnId": "turn",
+    "timingsMs": {
+      "retrieve": 1.25,
+      "generate": 2,
+      "verify": 3,
+      "total": 6.25
+    }
+  }
+]

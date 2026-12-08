@@ -1,0 +1,15 @@
+{
+  "parser": "pdfbox",
+  "pipelineType": "table_kv",
+  "clauseNo": "1.1",
+  "tableRows": 3,
+  "tableSpanPages": [
+    2,
+    3
+  ],
+  "tableHeaderDeduped": false,
+  "tableHtml": "<table></table>",
+  "ocrFixed": true,
+  "ocrDiffSummary": "fixed",
+  "lowConfidence": false
+}

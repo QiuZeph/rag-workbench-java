@@ -1,0 +1,15 @@
+{
+  "sessionId": "s",
+  "turns": [],
+  "resolvedQuery": "q",
+  "entities": {
+    "product": "p"
+  },
+  "filters": {},
+  "lastCitations": [],
+  "hydeCache": {
+    "query": "q",
+    "doc": "doc",
+    "at": 1760000000000
+  }
+}

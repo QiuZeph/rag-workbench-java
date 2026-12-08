@@ -1,0 +1,15 @@
+{
+  "sessionId": "s",
+  "question": "q",
+  "docIds": [
+    "d"
+  ],
+  "fastMode": false,
+  "enableSemanticVerify": true,
+  "accessRole": "ops",
+  "department": "ops",
+  "headingPath": [
+    "h"
+  ],
+  "bypassCache": false
+}

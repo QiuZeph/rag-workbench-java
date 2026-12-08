@@ -1,0 +1,7 @@
+{
+  "group": "B5",
+  "subset": "MULTI_CLAUSE",
+  "n": 1,
+  "recallAt10": 0.5,
+  "deltaRecallAt10VsB0": 0.5
+}

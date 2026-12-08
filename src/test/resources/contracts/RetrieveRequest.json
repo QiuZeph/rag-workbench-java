@@ -1,0 +1,17 @@
+{
+  "query": "q",
+  "docIds": [
+    "d"
+  ],
+  "topK": 10,
+  "enableGlossary": false,
+  "enableHyde": true,
+  "enableRerank": true,
+  "enableParentExpand": false,
+  "accessRole": "ops",
+  "department": "ops",
+  "headingPath": [
+    "h"
+  ],
+  "bypassCache": true
+}

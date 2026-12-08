@@ -1,0 +1,32 @@
+{
+  "originalQuery": "q",
+  "rewrittenQuery": "r",
+  "expansionTerms": [],
+  "termHits": [],
+  "route": {
+    "intent": "FACT_LOOKUP",
+    "needsHyde": true,
+    "complexity": "fast",
+    "reason": "exact"
+  },
+  "hydeDoc": null,
+  "hydeRollback": false,
+  "relaxPass": false,
+  "bm25Top": [],
+  "vectorTop": [],
+  "hydeTop": [],
+  "cacheHit": false,
+  "appliedFilters": {},
+  "rrfTop": [],
+  "finalTop": [],
+  "timingsMs": {
+    "route": 0.25,
+    "glossary": 1,
+    "hyde": 2,
+    "bm25": 3,
+    "vector": 4,
+    "rrf": 5,
+    "rerank": 6,
+    "total": 7
+  }
+}

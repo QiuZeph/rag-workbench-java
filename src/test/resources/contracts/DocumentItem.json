@@ -1,0 +1,22 @@
+{
+  "id": "d",
+  "name": "guide",
+  "ext": "pdf",
+  "bytes": 4294967296,
+  "sha256": "hash",
+  "version": 2,
+  "status": "archived",
+  "pipelineType": "general_section",
+  "parser": null,
+  "chunker": null,
+  "pageCount": null,
+  "chunkCount": 2,
+  "needsReviewCount": 0,
+  "errorMsg": null,
+  "department": "ops",
+  "accessRoles": [
+    "ops"
+  ],
+  "createdAt": 1760000000000,
+  "updatedAt": 1760000000001
+}

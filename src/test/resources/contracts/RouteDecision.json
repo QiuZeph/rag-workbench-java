@@ -1,0 +1,6 @@
+{
+  "intent": "FACT_LOOKUP",
+  "needsHyde": true,
+  "complexity": "fast",
+  "reason": "exact"
+}

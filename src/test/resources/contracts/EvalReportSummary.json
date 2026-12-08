@@ -1,0 +1,11 @@
+{
+  "id": "r",
+  "datasetId": "d",
+  "createdAt": 1760000000000,
+  "corpusVersion": "hash",
+  "gitSha": "sha",
+  "groups": [
+    "B0",
+    "B5"
+  ]
+}

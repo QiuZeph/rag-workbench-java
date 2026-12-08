@@ -1,0 +1,111 @@
+server:
+  address: 127.0.0.1
+  port: ${SERVER_PORT:8080}
+
+spring:
+  application:
+    name: rag-workbench-java
+  threads:
+    virtual:
+      enabled: true
+  datasource:
+    url: jdbc:mysql://${rag.mysql.host}:${rag.mysql.port}/${rag.mysql.database}
+    username: ${rag.mysql.user}
+    password: ${rag.mysql.password}
+  data:
+    redis:
+      url: ${rag.redis}
+  ai:
+    model:
+      chat: none
+      embedding: none
+      image: none
+      audio:
+        speech: none
+        transcription: none
+      moderation: none
+      rerank: none
+      video: none
+    mcp:
+      server:
+        enabled: false
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,metrics,prometheus
+  endpoint:
+    health:
+      show-details: always
+
+rocketmq:
+  name-server: ${rag.rocketmq.name-server}
+
+rag:
+  mode: ${RAG_MODE:mock}
+  doc-store-mode: ${DOC_STORE_MODE:hybrid-dual}
+  dashscope:
+    key: ${DASHSCOPE_API_KEY:}
+    compat-url: ${DASHSCOPE_COMPAT_BASE_URL:https://dashscope.aliyuncs.com/compatible-mode/v1}
+    rerank-url: ${DASHSCOPE_RERANK_URL:https://dashscope.aliyuncs.com/compatible-api/v1/reranks}
+  llm:
+    key: ${LLM_API_KEY:}
+    url: ${LLM_BASE_URL:}
+    models:
+      fast: ${LLM_MODEL_FAST:qwen4-35b-a3b}
+      balanced: ${LLM_MODEL_BALANCED:glm-5.4}
+      premium: ${LLM_MODEL_PREMIUM:qwen4-max}
+  embed:
+    key: ${EMBED_API_KEY:}
+    url: ${EMBED_BASE_URL:}
+    model: ${EMBED_MODEL:qwen3.7-text-embedding-flash}
+    dimensions: ${EMBED_DIMENSIONS:1024}
+    batch: ${EMBED_BATCH_SIZE:16}
+  rerank:
+    key: ${RERANK_API_KEY:}
+    url: ${RERANK_URL:}
+    model: ${RERANK_MODEL:qwen3-rerank}
+    candidates: ${RERANK_TOP_CANDIDATES:20}
+  vlm:
+    key: ${rag.dashscope.key}
+    url: ${rag.dashscope.compat-url}
+    model: ${VLM_OCR_MODEL:qwen3.8-omni-flash}
+  mineru:
+    key: ${MINERU_API_TOKEN:}
+    url: ${MINERU_API_BASE_URL:https://mineru.net/api/v4}
+  mysql:
+    host: ${MYSQL_HOST:127.0.0.1}
+    port: ${MYSQL_PORT:33307}
+    user: ${MYSQL_USER:rag_user}
+    password: ${MYSQL_PASSWORD:}
+    database: ${MYSQL_DATABASE:rag_workbench}
+  es: ${ELASTICSEARCH_URL:http://127.0.0.1:19201}
+  milvus: ${MILVUS_ADDRESS:127.0.0.1:19531}
+  redis: ${REDIS_URL:redis://127.0.0.1:16390}
+  minio:
+    end-point: ${MINIO_ENDPOINT:127.0.0.1}
+    port: ${MINIO_PORT:19000}
+    use-ssl: ${MINIO_USE_SSL:false}
+    access-key: ${MINIO_ACCESS_KEY:rag_minio}
+    secret-key: ${MINIO_SECRET_KEY:}
+    bucket: ${MINIO_BUCKET:rag-workbench}
+  budget:
+    rerank: ${MAX_EVAL_RERANK_CALLS:1200}
+    llm: ${MAX_EVAL_LLM_CALLS:400}
+  route-timeout-ms: ${ROUTE_TIMEOUT_MS:1500}
+  evidence:
+    # Mode-specific calibration supplies any missing threshold.
+    rerank:
+      refuse: ${G1_RERANK_REFUSE_THRESHOLD:}
+      weak: ${G1_RERANK_WEAK_THRESHOLD:}
+    local:
+      refuse: ${G1_LOCAL_REFUSE_THRESHOLD:}
+      weak: ${G1_LOCAL_WEAK_THRESHOLD:}
+  semantic-verify: ${ENABLE_SEMANTIC_VERIFY_DEFAULT:false}
+  rocketmq:
+    name-server: ${ROCKETMQ_NAME_SERVER:127.0.0.1:19876}
+  rate-limit:
+    enabled: ${RAG_RATE_LIMIT_ENABLED:false}
+    ingest-enabled: ${RAG_RATE_LIMIT_INGEST_ENABLED:true}
+    chat-enabled: ${RAG_RATE_LIMIT_CHAT_ENABLED:true}

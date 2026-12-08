@@ -1,0 +1,16 @@
+{
+  "questionId": "q",
+  "query": "query",
+  "group": "B5",
+  "retrievedIds": [
+    "c"
+  ],
+  "goldChunkIds": [
+    "c"
+  ],
+  "recallAt10": 1,
+  "docRecallAt10": 1,
+  "deltaRecallAt10VsB0": 0.5,
+  "latencyMs": 3.25,
+  "refused": false
+}

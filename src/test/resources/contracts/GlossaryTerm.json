@@ -1,0 +1,12 @@
+{
+  "id": "t",
+  "term": "RAG",
+  "synonyms": [],
+  "definition": "definition",
+  "contextTags": [
+    "search"
+  ],
+  "domain": "technical",
+  "usageExample": "example",
+  "stopWords": []
+}
