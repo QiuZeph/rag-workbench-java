@@ -120,7 +120,30 @@ public record RagProperties(
         }
     }
 
-    public record Rocketmq(@NotBlank String nameServer) {}
+    public record Rocketmq(@NotBlank String nameServer, @DefaultValue("3") @Min(0) @Max(16) int maxRetries) {
+        @ConstructorBinding
+        public Rocketmq {}
 
-    public record RateLimit(boolean enabled, boolean ingestEnabled, boolean chatEnabled) {}
+        public Rocketmq(String nameServer) {
+            this(nameServer, 3);
+        }
+    }
+
+    public record RateWindow(@Min(1) int permits, @Min(1) int windowSeconds) {}
+
+    public record RateLimit(
+            boolean enabled, boolean ingestEnabled, boolean chatEnabled,
+            @Valid RateWindow ingestEmbedding, @Valid RateWindow ingestMineru, @Valid RateWindow chatLlm
+    ) {
+        @ConstructorBinding
+        public RateLimit {
+            if (ingestEmbedding == null) ingestEmbedding = new RateWindow(120, 60);
+            if (ingestMineru == null) ingestMineru = new RateWindow(20, 60);
+            if (chatLlm == null) chatLlm = new RateWindow(60, 60);
+        }
+
+        public RateLimit(boolean enabled, boolean ingestEnabled, boolean chatEnabled) {
+            this(enabled, ingestEnabled, chatEnabled, null, null, null);
+        }
+    }
 }

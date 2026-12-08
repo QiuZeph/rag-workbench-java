@@ -41,6 +41,8 @@ management:
 
 rocketmq:
   name-server: ${rag.rocketmq.name-server}
+  producer:
+    group: rag-ingest-producer
 
 rag:
   mode: ${RAG_MODE:mock}
@@ -105,7 +107,17 @@ rag:
   semantic-verify: ${ENABLE_SEMANTIC_VERIFY_DEFAULT:false}
   rocketmq:
     name-server: ${ROCKETMQ_NAME_SERVER:127.0.0.1:19876}
+    max-retries: ${ROCKETMQ_INGEST_MAX_RETRIES:3}
   rate-limit:
     enabled: ${RAG_RATE_LIMIT_ENABLED:false}
     ingest-enabled: ${RAG_RATE_LIMIT_INGEST_ENABLED:true}
     chat-enabled: ${RAG_RATE_LIMIT_CHAT_ENABLED:true}
+    ingest-embedding:
+      permits: ${RAG_RATE_LIMIT_EMBEDDING_PERMITS:120}
+      window-seconds: ${RAG_RATE_LIMIT_EMBEDDING_WINDOW_SECONDS:60}
+    ingest-mineru:
+      permits: ${RAG_RATE_LIMIT_MINERU_PERMITS:20}
+      window-seconds: ${RAG_RATE_LIMIT_MINERU_WINDOW_SECONDS:60}
+    chat-llm:
+      permits: ${RAG_RATE_LIMIT_CHAT_LLM_PERMITS:60}
+      window-seconds: ${RAG_RATE_LIMIT_CHAT_LLM_WINDOW_SECONDS:60}

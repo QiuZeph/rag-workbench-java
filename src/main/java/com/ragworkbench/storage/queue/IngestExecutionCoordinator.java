@@ -1,0 +1,263 @@
+package com.ragworkbench.storage.queue;
+
+import com.ragworkbench.config.RagProperties;
+import com.ragworkbench.contract.DocumentItem;
+import com.ragworkbench.contract.DocumentStatus;
+import com.ragworkbench.contract.JobStage;
+import com.ragworkbench.contract.JobState;
+import com.ragworkbench.contract.JobType;
+import com.ragworkbench.contract.ParseJobStatus;
+import com.ragworkbench.error.RagException;
+import com.ragworkbench.shared.DocumentStateMachine;
+import com.ragworkbench.storage.cache.CacheService;
+import com.ragworkbench.storage.cache.DistributedLock;
+import com.ragworkbench.storage.repo.Repository;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.stereotype.Component;
+
+import java.time.Clock;
+import java.util.function.LongConsumer;
+import java.util.regex.Pattern;
+
+@Component
+public class IngestExecutionCoordinator {
+    private static final String RETRYING = "任务执行失败，等待重试。";
+    private static final String EXHAUSTED = "任务执行失败，已达到重试上限。";
+    private static final String DEAD_LETTER = "任务进入死信队列。";
+    private static final Pattern SENSITIVE = Pattern.compile(
+            "(?i)https?://\\S+|bearer\\s+\\S+|(?:password|token|secret|api[-_ ]?key|authorization)\\s*[:=]\\s*[^\\s,;]+");
+
+    private final Repository repository;
+    private final CacheService cache;
+    private final DistributedLock lock;
+    private final int maxRetries;
+    private final Clock clock;
+    private final LongConsumer sleeper;
+
+    @Autowired
+    public IngestExecutionCoordinator(Repository repository, CacheService cache, DistributedLock lock, RagProperties properties) {
+        this(repository, cache, lock, properties.rocketmq().maxRetries(), Clock.systemUTC(), IngestExecutionCoordinator::sleep);
+    }
+
+    IngestExecutionCoordinator(Repository repository, CacheService cache, DistributedLock lock, int maxRetries,
+                               Clock clock, LongConsumer sleeper) {
+        this.repository = repository;
+        this.cache = cache;
+        this.lock = lock;
+        this.maxRetries = maxRetries;
+        this.clock = clock;
+        this.sleeper = sleeper;
+    }
+
+    void enqueue(IngestJob job, Runnable dispatch) {
+        var status = job.status();
+        if (status.state() != JobState.QUEUED) throw new IllegalArgumentException("New jobs must be queued");
+        lock.runWithLock(status.docId(), () -> {
+            var previous = latest(status.docId());
+            boolean same = sameJob(previous, status);
+            if (same && terminal(previous)) return;
+            if (!same) cache.setJob(status);
+            try {
+                dispatch.run();
+            } catch (RuntimeException e) {
+                if (!same) {
+                    try {
+                        if (previous == null) cache.deleteJob(status.docId());
+                        else cache.setJob(previous);
+                    } catch (RuntimeException rollbackFailure) {
+                        e.addSuppressed(rollbackFailure);
+                    }
+                }
+                throw e;
+            }
+        });
+    }
+
+    void reserve(IngestJob job) {
+        enqueue(job, () -> {});
+    }
+
+    public ParseJobStatus latest(String docId) {
+        return cache.getJob(docId);
+    }
+
+    public void update(ParseJobStatus status) {
+        lock.runWithLock(status.docId(), () -> {
+            var current = latest(status.docId());
+            if (sameJob(current, status) && !terminal(current)) cache.setJob(status);
+        });
+    }
+
+    public void execute(IngestJob job, IngestJobHandler handler) {
+        process(job, handler, true);
+    }
+
+    void executeForBroker(IngestJob job, IngestJobHandler handler) {
+        process(job, handler, false);
+    }
+
+    private void process(IngestJob job, IngestJobHandler handler, boolean finalizeLocally) {
+        var queued = job.status();
+        lock.runWithLock(queued.docId(), () -> {
+            var current = latest(queued.docId());
+            if (!isCurrent(current, queued)) return;
+            var doc = repository.document(queued.docId()).orElse(null);
+            if (doc == null) {
+                fail(job, current, null, "找不到文档。");
+                return;
+            }
+            if (workCommitted(doc, current)) {
+                cache.setJob(done(current));
+                return;
+            }
+            // The repository write may have succeeded before the terminal Redis write failed.
+            if (current.state() == JobState.RUNNING && doc.status() == failedState(queued.type())) {
+                recordExhausted(job, current, doc,
+                        doc.errorMsg() == null ? EXHAUSTED : sanitize(doc.errorMsg()), finalizeLocally);
+                return;
+            }
+
+            var active = activeState(queued.type());
+            if (doc.status() != active) {
+                try {
+                    repository.saveDocument(DocumentStateMachine.transition(doc, active, clock.millis(), null));
+                } catch (RagException e) {
+                    if (!"INVALID_DOCUMENT_STATE".equals(e.detail().code())) throw e;
+                    fail(job, current, doc, e.getMessage());
+                    return;
+                }
+            }
+
+            int retry = Math.max(current.retryCount(), queued.retryCount());
+            long started = current.startedAt() == null ? clock.millis() : current.startedAt();
+            while (true) {
+                var running = withStatus(current, JobState.RUNNING, current.stage(), current.progress(),
+                        current.message(), retry, started, null);
+                cache.setJob(running);
+                Exception failure = invoke(handler, new IngestJob(running, job.work()));
+                current = latest(queued.docId());
+                if (!isCurrent(current, queued)) return;
+                doc = repository.document(queued.docId()).orElse(null);
+                if (failure == null || doc != null && workCommitted(doc, current)) {
+                    cache.setJob(done(current));
+                    return;
+                }
+                int retriesUsed = retry - queued.retryCount();
+                if (retriesUsed >= maxRetries) {
+                    recordExhausted(job, current, doc, failureReason(failure), finalizeLocally);
+                    return;
+                }
+
+                cache.setJob(withStatus(current, JobState.RUNNING, current.stage(), current.progress(),
+                        RETRYING, ++retry, started, null));
+                sleeper.accept(Math.min(5000L, 100L << Math.min(6, retriesUsed)));
+                current = latest(queued.docId());
+                if (!isCurrent(current, queued)) return;
+            }
+        });
+    }
+
+    private static Exception invoke(IngestJobHandler handler, IngestJob job) {
+        try {
+            handler.handle(job);
+            return null;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException("Ingest worker interrupted");
+        } catch (Exception e) {
+            return e;
+        }
+    }
+
+    public void handleDeadLetter(IngestJob job, String reason) {
+        var status = job.status();
+        lock.runWithLock(status.docId(), () -> {
+            var current = latest(status.docId());
+            if (!isCurrent(current, status)) return;
+            var doc = repository.document(status.docId()).orElse(null);
+            if (doc != null && workCommitted(doc, current)) {
+                cache.setJob(done(current));
+                return;
+            }
+            fail(job, current, doc, reason == null ? DEAD_LETTER : sanitize(reason));
+        });
+    }
+
+    private void recordExhausted(IngestJob job, ParseJobStatus current, DocumentItem doc, String reason,
+                                 boolean finalizeLocally) {
+        fail(job, current, doc, reason);
+        // Persist the failure before handing the delivery back to RocketMQ for DLQ routing.
+        if (!finalizeLocally) throw new IllegalStateException("Ingest retries exhausted");
+    }
+
+    private void fail(IngestJob job, ParseJobStatus current, DocumentItem doc, String reason) {
+        long now = clock.millis();
+        var failed = failedState(job.status().type());
+        if (doc != null && (doc.status() == activeState(job.status().type()) || doc.status() == failed)) {
+            repository.saveDocument(DocumentStateMachine.transition(doc, failed, now, reason));
+        }
+        cache.setJob(withStatus(current, JobState.FAILED, JobStage.FAILED, current.progress(),
+                reason, current.retryCount(), current.startedAt(), now));
+    }
+
+    private ParseJobStatus done(ParseJobStatus current) {
+        return withStatus(current, JobState.DONE, JobStage.DONE, 100, "已完成", current.retryCount(),
+                current.startedAt(), clock.millis());
+    }
+
+    private static ParseJobStatus withStatus(ParseJobStatus source, JobState state, JobStage stage, int progress,
+                                              String message, int retries, Long started, Long finished) {
+        return new ParseJobStatus(source.jobId(), source.docId(), source.type(), state, stage, progress,
+                message, retries, started, finished);
+    }
+
+    private static boolean workCommitted(DocumentItem doc, ParseJobStatus status) {
+        if (status.state() != JobState.RUNNING) return false;
+        return status.type() == JobType.INDEX
+                ? doc.status() == DocumentStatus.INDEXED || doc.status() == DocumentStatus.ARCHIVED
+                : doc.status() == DocumentStatus.PARSED || doc.status() == DocumentStatus.REVIEWING;
+    }
+
+    private static DocumentStatus activeState(JobType type) {
+        return type == JobType.PARSE ? DocumentStatus.PARSING : DocumentStatus.INDEXING;
+    }
+
+    private static DocumentStatus failedState(JobType type) {
+        return type == JobType.PARSE ? DocumentStatus.PARSE_FAILED : DocumentStatus.INDEX_FAILED;
+    }
+
+    private static boolean isCurrent(ParseJobStatus current, ParseJobStatus submitted) {
+        return sameJob(current, submitted) && !terminal(current);
+    }
+
+    private static boolean sameJob(ParseJobStatus current, ParseJobStatus submitted) {
+        return current != null && current.jobId().equals(submitted.jobId()) && current.type() == submitted.type();
+    }
+
+    private static boolean terminal(ParseJobStatus status) {
+        return status.state() == JobState.DONE || status.state() == JobState.FAILED;
+    }
+
+    private static String failureReason(Exception failure) {
+        if (failure instanceof RagException e && e.detail().code().matches("[A-Z][A-Z0-9_]{0,63}")) {
+            return "任务执行失败（" + e.detail().code() + "）。";
+        }
+        return EXHAUSTED;
+    }
+
+    private static String sanitize(String reason) {
+        String clean = SENSITIVE.matcher(reason.replaceAll("[\\p{Cntrl}\\p{Cf}]+", " ")).replaceAll("[已隐藏]").strip();
+        if (clean.isBlank()) return DEAD_LETTER;
+        int length = Math.min(240, clean.codePointCount(0, clean.length()));
+        return clean.substring(0, clean.offsetByCodePoints(0, length));
+    }
+
+    private static void sleep(long millis) {
+        try {
+            Thread.sleep(millis);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException("Ingest retry interrupted");
+        }
+    }
+}

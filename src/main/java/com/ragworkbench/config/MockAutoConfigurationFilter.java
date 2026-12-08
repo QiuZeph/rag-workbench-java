@@ -12,6 +12,7 @@ import java.util.Set;
 public final class MockAutoConfigurationFilter implements AutoConfigurationImportFilter, EnvironmentAware {
     private static final Set<String> LIVE_INFRASTRUCTURE = Set.of(
             "org.springframework.boot.autoconfigure.jdbc.DataSourceAutoConfiguration",
+            "com.baomidou.mybatisplus.autoconfigure.MybatisPlusAutoConfiguration",
             "org.springframework.boot.autoconfigure.data.redis.RedisAutoConfiguration",
             "org.springframework.boot.autoconfigure.data.redis.RedisReactiveAutoConfiguration",
             "org.springframework.boot.autoconfigure.data.redis.RedisRepositoriesAutoConfiguration",

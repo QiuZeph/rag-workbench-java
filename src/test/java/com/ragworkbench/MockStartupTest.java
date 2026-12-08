@@ -53,7 +53,10 @@ class MockStartupTest {
         assertThat(health.path("components").has("redis")).isFalse();
         assertThat(health.path("components").has("elasticsearch")).isFalse();
         assertThat(context.getBeanNamesForType(javax.sql.DataSource.class)).isEmpty();
+        assertThat(context.getBeanNamesForType(org.apache.ibatis.session.SqlSessionFactory.class)).isEmpty();
         assertThat(context.getBeanNamesForType(org.elasticsearch.client.RestClient.class)).isEmpty();
+        assertThat(context.getBeanNamesForType(co.elastic.clients.elasticsearch.ElasticsearchClient.class)).isEmpty();
+        assertThat(context.getBeanNamesForType(io.milvus.v2.client.MilvusClientV2.class)).isEmpty();
         assertThat(context.getBeanNamesForType(org.redisson.api.RedissonClient.class)).isEmpty();
         assertThat(context.getBeanNamesForType(org.springframework.data.redis.connection.RedisConnectionFactory.class)).isEmpty();
         assertThat(context.getBeanNamesForType(org.apache.rocketmq.spring.core.RocketMQTemplate.class)).isEmpty();
