@@ -109,7 +109,7 @@ public class IngestExecutionCoordinator {
 
     private ParseJobStatus commitWork(IngestJob job, IngestJobHandler handler, boolean finalizeLocally) {
         var queued = job.status();
-        var current = latest(queued.docId());
+        var current = latestOrRecoverQueued(queued);
         if (!isCurrent(current, queued)) return null;
         var doc = repository.document(queued.docId()).orElse(null);
         if (doc == null) {
@@ -142,20 +142,21 @@ public class IngestExecutionCoordinator {
                     current.message(), retry, started, null);
             cache.setJob(running);
             Exception failure = invoke(() -> handler.handle(new IngestJob(running, job.work())));
-            current = latest(queued.docId());
+            current = latestOrRestoreRunning(running);
             if (!isCurrent(current, queued)) return null;
             doc = repository.document(queued.docId()).orElse(null);
-            if (failure == null || doc != null && workCommitted(doc, current)) return current;
+            if (doc != null && workCommitted(doc, current)) return current;
             int retriesUsed = retry - queued.retryCount();
             if (retriesUsed >= maxRetries) {
                 recordExhausted(job, current, doc, failureReason(failure), finalizeLocally);
                 return null;
             }
 
-            cache.setJob(withStatus(current, JobState.RUNNING, current.stage(), current.progress(),
-                    RETRYING, ++retry, started, null));
+            var retrying = withStatus(current, JobState.RUNNING, current.stage(), current.progress(),
+                    RETRYING, ++retry, started, null);
+            cache.setJob(retrying);
             sleeper.accept(Math.min(5000L, 100L << Math.min(6, retriesUsed)));
-            current = latest(queued.docId());
+            current = latestOrRestoreRunning(retrying);
             if (!isCurrent(current, queued)) return null;
         }
     }
@@ -168,6 +169,10 @@ public class IngestExecutionCoordinator {
             Exception failure = invoke(() -> handler.afterCommit(attempt));
             status = lock.runWithLock(submitted.docId(), () -> {
                 var current = latest(submitted.docId());
+                if (current == null && repository.document(submitted.docId())
+                        .filter(doc -> workCommitted(doc, attempt.status())).isPresent()) {
+                    current = attempt.status();
+                }
                 if (!isCurrent(current, submitted)) return null;
                 if (failure == null) {
                     cache.setJob(done(current));
@@ -213,7 +218,7 @@ public class IngestExecutionCoordinator {
         var status = job.status();
         lock.runWithLock(executionKey(job), () -> {
             var committed = lock.runWithLock(status.docId(), () -> {
-                var current = latest(status.docId());
+                var current = latestOrRecoverQueued(status);
                 if (!isCurrent(current, status)) return null;
                 var doc = repository.document(status.docId()).orElse(null);
                 if (handler != null && doc != null && workCommitted(doc, current)) return current;
@@ -233,8 +238,12 @@ public class IngestExecutionCoordinator {
 
     private void fail(IngestJob job, ParseJobStatus current, DocumentItem doc, String reason) {
         long now = clock.millis();
-        var failed = failedState(job.status().type());
-        if (doc != null && (doc.status() == activeState(job.status().type()) || doc.status() == failed)) {
+        var type = job.status().type();
+        if (doc != null && awaitingParse(doc, type)) {
+            doc = DocumentStateMachine.transition(doc, DocumentStatus.PARSING, now, null);
+        }
+        var failed = failedState(type);
+        if (doc != null && (doc.status() == activeState(type) || doc.status() == failed)) {
             repository.saveDocument(DocumentStateMachine.transition(doc, failed, now, reason));
         }
         cache.setJob(withStatus(current, JobState.FAILED, JobStage.FAILED, current.progress(),
@@ -257,6 +266,29 @@ public class IngestExecutionCoordinator {
         return status.type() == JobType.INDEX
                 ? doc.status() == DocumentStatus.INDEXED || doc.status() == DocumentStatus.ARCHIVED
                 : doc.status() == DocumentStatus.PARSED || doc.status() == DocumentStatus.REVIEWING;
+    }
+
+    // Call while holding the document lock, so recovery cannot overwrite a newer job.
+    private ParseJobStatus latestOrRecoverQueued(ParseJobStatus submitted) {
+        var current = latest(submitted.docId());
+        if (current != null || submitted.state() != JobState.QUEUED) return current;
+        var doc = repository.document(submitted.docId()).orElse(null);
+        if (doc == null || (doc.status() != activeState(submitted.type()) && !awaitingParse(doc, submitted.type()))) {
+            return null;
+        }
+        cache.setJob(submitted);
+        return submitted;
+    }
+
+    private ParseJobStatus latestOrRestoreRunning(ParseJobStatus running) {
+        var current = latest(running.docId());
+        if (current != null) return current;
+        cache.setJob(running);
+        return running;
+    }
+
+    private static boolean awaitingParse(DocumentItem doc, JobType type) {
+        return type == JobType.PARSE && doc.status() == DocumentStatus.UPLOADED;
     }
 
     private static DocumentStatus activeState(JobType type) {

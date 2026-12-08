@@ -2,6 +2,7 @@ package com.ragworkbench.storage.queue;
 
 import com.ragworkbench.contract.DocumentStatus;
 import com.ragworkbench.contract.JobState;
+import com.ragworkbench.shared.DocumentStateMachine;
 import com.ragworkbench.storage.cache.MockCacheService;
 import com.ragworkbench.storage.cache.MockDistributedLock;
 import com.ragworkbench.storage.repo.MockRepository;
@@ -23,7 +24,8 @@ class MockIngestQueueTest {
     @Test
     void runsAsynchronouslyOnVirtualThreadsAndExecutesDuplicateOnlyOnce() throws Exception {
         var repo = new MockRepository(JSON);
-        repo.insertDocument(document(DocumentStatus.PARSING));
+        var doc = document(DocumentStatus.PARSING);
+        repo.insertDocument(doc);
         var cache = new MockCacheService(new SimpleMeterRegistry());
         var coordinator = new IngestExecutionCoordinator(repo, cache, new MockDistributedLock(), 0, Clock.systemUTC(), ignored -> {});
         var queue = new MockIngestQueue(coordinator);
@@ -35,6 +37,7 @@ class MockIngestQueueTest {
             queue.start(ignored -> {
                 calls.incrementAndGet();
                 virtual.set(Thread.currentThread().isVirtual());
+                repo.saveDocument(DocumentStateMachine.transition(doc, DocumentStatus.PARSED));
                 completed.countDown();
             });
             queue.enqueue(job);
