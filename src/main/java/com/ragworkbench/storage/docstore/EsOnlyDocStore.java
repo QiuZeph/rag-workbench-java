@@ -16,6 +16,8 @@ import com.ragworkbench.error.RagException;
 import com.ragworkbench.shared.AccessPolicy;
 import com.ragworkbench.shared.DocumentAccess;
 import com.ragworkbench.shared.TextUtils;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.http.HttpStatus;
 
 import java.io.IOException;
@@ -28,6 +30,7 @@ import java.util.Objects;
 import java.util.function.DoubleUnaryOperator;
 
 public class EsOnlyDocStore implements DocStoreConnection {
+    private static final Logger log = LoggerFactory.getLogger(EsOnlyDocStore.class);
     public static final String INDEX = "rag-workbench-chunks-v2";
     protected static final int WRITE_BATCH = 128;
     private static final int VERSION_PAGE = 500;
@@ -231,6 +234,7 @@ public class EsOnlyDocStore implements DocStoreConnection {
         try {
             return call.get();
         } catch (IOException | ElasticsearchException e) {
+            log.warn("Elasticsearch request failed: {}", e.getMessage(), e);
             throw failure("ES_ERROR", "Elasticsearch 请求失败。");
         }
     }

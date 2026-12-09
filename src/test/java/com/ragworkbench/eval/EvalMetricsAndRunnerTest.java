@@ -384,21 +384,23 @@ class EvalMetricsAndRunnerTest {
             GatewayRequest request = call.getArgument(0);
             prompts.add(request);
             return switch (prompts.size()) {
-                case 1 -> "{\"faithfulness\":0.75,\"relevancy\":1,\"completeness\":0.5}";
+                case 1 -> "```json\n{\"faithfulness\":0.75,\"relevancy\":1,\"completeness\":0.5}\n```";
                 case 2 -> "{\"faithfulness\":0.9,\"relevancy\":1,\"completeness\":1.1}";
+                case 3 -> throw new RagException("LLM_REQUEST_FAILED", "上游临时失败", HttpStatus.BAD_GATEWAY, true, Map.of());
                 default -> "{\"faithfulness\":0.25,\"relevancy\":0.5,\"completeness\":1}";
             };
         });
-        var questions = List.of(question("q1", true), question("q2", true), question("q3", true), question("q4", false));
+        var questions = List.of(question("q1", true), question("q2", true), question("q3", true),
+                question("q4", true), question("q5", false));
         var runner = runner(temp, dataset(temp, questions), repo, retrieve, generator, judge, properties);
         var report = runner.run(new Options("judge", List.of(EvalGroup.B4), true));
-        assertThat(prompts).hasSize(3).allSatisfy(prompt -> {
+        assertThat(prompts).hasSize(4).allSatisfy(prompt -> {
             assertThat(prompt.tier()).isEqualTo(Tier.BALANCED);
             assertThat(prompt.json()).isTrue();
             assertThat(prompt.maxTokens()).isEqualTo(1024);
             assertThat(prompt.messages().getLast().content()).contains("\"parentContent\":\"Expanded neighboring clause\"");
         });
-        assertThat(report.judgeSamples()).extracting(sample -> sample.questionId()).containsExactly("q1", "q3");
+        assertThat(report.judgeSamples()).extracting(sample -> sample.questionId()).containsExactly("q1", "q4");
         var metrics = report.metrics().getFirst();
         assertThat(metrics.avgCitations()).isEqualTo(1);
         assertThat(metrics.judgeFaithfulness()).isEqualTo(.5);

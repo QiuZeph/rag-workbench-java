@@ -3,6 +3,7 @@ package com.ragworkbench.storage.docstore;
 import co.elastic.clients.elasticsearch.ElasticsearchClient;
 import co.elastic.clients.json.jackson.JacksonJsonpMapper;
 import co.elastic.clients.transport.rest_client.RestClientTransport;
+import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.ragworkbench.config.RagProperties;
 import io.milvus.v2.client.ConnectConfig;
@@ -23,7 +24,13 @@ class DocStoreConfiguration {
         var client = RestClient.builder(HttpHost.create(properties.es()))
                 .setRequestConfigCallback(r -> r.setConnectTimeout(2500).setSocketTimeout(10000))
                 .build();
-        return new RestClientTransport(client, new JacksonJsonpMapper(json.copy()));
+        // elasticsearch-java deserializes _source from a streaming sub-parser inside the enclosing response.
+        ObjectMapper esJson = esObjectMapper(json);
+        return new RestClientTransport(client, new JacksonJsonpMapper(esJson));
+    }
+
+    static ObjectMapper esObjectMapper(ObjectMapper json) {
+        return json.copy().configure(DeserializationFeature.FAIL_ON_TRAILING_TOKENS, false);
     }
 
     @Bean

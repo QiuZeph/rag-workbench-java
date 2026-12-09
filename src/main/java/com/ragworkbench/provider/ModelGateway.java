@@ -6,6 +6,8 @@ import com.ragworkbench.error.RagException;
 import com.ragworkbench.provider.LlmCompletionRequest.Tier;
 import com.ragworkbench.storage.cache.RateLimiterService;
 import io.micrometer.core.instrument.MeterRegistry;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.http.HttpStatus;
 import org.springframework.web.client.RestClientResponseException;
 import org.springframework.web.reactive.function.client.WebClientResponseException;
@@ -25,6 +27,7 @@ import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Consumer;
 
 public final class ModelGateway implements LlmTextClient {
+    private static final Logger LOG = LoggerFactory.getLogger(ModelGateway.class);
     private final RagProperties properties;
     private final RateLimiterService limiter;
     private final MeterRegistry meters;
@@ -100,6 +103,8 @@ public final class ModelGateway implements LlmTextClient {
                 tokens(tierTag, model, "completion", result.completionTokens());
                 return result.text();
             } catch (TimeoutException e) {
+                LOG.warn("Model invocation timed out tier={} model={} timeoutMs={}", tierTag, model,
+                        request.timeoutMs() == null ? 60_000 : request.timeoutMs());
                 failure = ProviderHttp.error("LLM_TIMEOUT", "语言模型请求超时。", HttpStatus.GATEWAY_TIMEOUT, true);
             } catch (SinkFailure e) {
                 count(tierTag, model, "error");
@@ -107,6 +112,7 @@ public final class ModelGateway implements LlmTextClient {
             } catch (RuntimeException e) {
                 cancel.throwIfCancelled();
                 if (e instanceof CancellationException) throw e;
+                LOG.warn("Model invocation failed tier={} model={}: {}", tierTag, model, describeFailure(e));
                 failure = sanitize(e);
             } finally {
                 meters.timer("rag_model_latency_seconds", "tier", tierTag, "model", model)
@@ -185,7 +191,7 @@ public final class ModelGateway implements LlmTextClient {
         return new ModelBackend.Invocation(tier, model, request.messages(), 0.0,
                 request.maxTokens() == null ? 1500 : request.maxTokens(), request.json(),
                 disable ? Map.of("enable_thinking", false) : Map.of(),
-                request.timeoutMs() == null ? 30_000 : request.timeoutMs());
+                request.timeoutMs() == null ? 60_000 : request.timeoutMs());
     }
 
     static boolean isBailian(String host) {
@@ -201,6 +207,15 @@ public final class ModelGateway implements LlmTextClient {
                 && ("EVAL_BUDGET_EXCEEDED".equals(rag.detail().code()) || "RATE_LIMIT_EXCEEDED".equals(rag.detail().code()))) {
             throw failure;
         }
+    }
+
+    private static String describeFailure(Throwable error) {
+        for (Throwable cause = error; cause != null; cause = cause.getCause()) {
+            if (cause instanceof RestClientResponseException rest) return "HTTP " + rest.getStatusCode().value();
+            if (cause instanceof WebClientResponseException web) return "HTTP " + web.getStatusCode().value();
+            if (cause instanceof RagException rag) return rag.detail().code();
+        }
+        return error.getClass().getSimpleName();
     }
 
     private static RuntimeException sanitize(RuntimeException error) {

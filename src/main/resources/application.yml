@@ -3,6 +3,9 @@ server:
   port: ${SERVER_PORT:8080}
 
 spring:
+  autoconfigure:
+    exclude:
+      - com.alibaba.cloud.ai.autoconfigure.dashscope.DashScopeAgentAutoConfiguration
   jackson:
     deserialization:
       fail-on-trailing-tokens: true
@@ -16,12 +19,14 @@ spring:
     virtual:
       enabled: true
   datasource:
-    url: jdbc:mysql://${rag.mysql.host}:${rag.mysql.port}/${rag.mysql.database}
+    url: jdbc:mysql://${rag.mysql.host}:${rag.mysql.port}/${rag.mysql.database}?connectTimeout=${MYSQL_CONNECT_TIMEOUT_MS:5000}&socketTimeout=${MYSQL_SOCKET_TIMEOUT_MS:30000}&useUnicode=true&characterEncoding=utf8
     username: ${rag.mysql.user}
     password: ${rag.mysql.password}
   data:
     redis:
       url: ${rag.redis}
+  elasticsearch:
+    uris: ${rag.es}
   ai:
     model:
       chat: none

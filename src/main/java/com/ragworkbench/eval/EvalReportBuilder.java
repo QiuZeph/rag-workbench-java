@@ -138,9 +138,13 @@ final class EvalReportBuilder {
             if (selected) {
                 groups.add(group);
                 var samples = results.stream().map(Observation::sample).filter(Objects::nonNull).toList();
-                metrics.add(summarize(group, results, samples, recall, baselineRecall));
+                var summary = summarize(group, results, samples, recall, baselineRecall);
+                metrics.add(summary);
                 judgeSamples.addAll(samples);
                 results.stream().map(Observation::diff).forEach(diffs::add);
+                LOG.info("Completed evaluation group {} (n={}, recallAt10={}, p50={}ms, judgeSamples={})",
+                        group, summary.n(), String.format("%.4f", summary.recallAt10()),
+                        Math.round(summary.p50LatencyMs()), samples.size());
             }
         }
         if (!corpusVersion.equals(hash(indexedCorpus())) || !glossaryVersion.equals(glossaryVersion())) {
@@ -196,10 +200,16 @@ final class EvalReportBuilder {
         Integer citations = null;
         EvalJudgeSample judged = null;
         if (sample) {
-            var generated = chat.evaluationAnswer(question.query(), hits, options.budget());
-            citations = generated.citations();
-            if (generated.level() != EvidenceLevel.REFUSED) {
-                judged = judge(group, question, generated, hits, options.budget());
+            try {
+                var generated = chat.evaluationAnswer(question.query(), hits, options.budget());
+                citations = generated.citations();
+                if (generated.level() != EvidenceLevel.REFUSED) {
+                    judged = judge(group, question, generated, hits, options.budget());
+                }
+            } catch (RuntimeException failure) {
+                ModelGateway.rethrowControlFailure(failure, new CancellationToken());
+                LOG.warn("Evaluation sample generation failed for question {} in {}: {}", question.id(), group,
+                        failure instanceof RagException rag ? rag.detail().code() : failure.getClass().getSimpleName());
             }
         }
         Boolean refusalCorrect = Boolean.FALSE.equals(question.answerable()) ? refused : null;
@@ -220,9 +230,18 @@ final class EvalReportBuilder {
                 .put("relevancy", hasAnswer).put("completeness", hasAnswer).toString();
         var request = new GatewayRequest(Tier.BALANCED, List.of(new Message("system", JUDGE_PROMPT),
                 new Message("user", payload.toString())), true, 1024, fallback, budget, false, null);
-        String raw = gateway.complete(request, new CancellationToken());
+        var cancel = new CancellationToken();
+        String raw;
         try {
-            var response = json.readTree(raw);
+            raw = gateway.complete(request, cancel);
+        } catch (RuntimeException failure) {
+            ModelGateway.rethrowControlFailure(failure, cancel);
+            LOG.warn("Evaluation judge request failed for question {} in {}: {}", question.id(), group,
+                    failure instanceof RagException rag ? rag.detail().code() : failure.getClass().getSimpleName());
+            return null;
+        }
+        try {
+            var response = json.readTree(stripJsonFence(raw));
             if (response == null || !response.isObject()) throw new IllegalArgumentException();
             return new EvalJudgeSample(question.id(), group, score(response.path("faithfulness")),
                     score(response.path("relevancy")), score(response.path("completeness")));
@@ -230,6 +249,17 @@ final class EvalReportBuilder {
             LOG.warn("Invalid evaluation judge response for question {} in {}", question.id(), group);
             return null;
         }
+    }
+
+    private static String stripJsonFence(String raw) {
+        if (raw == null) return "";
+        String trimmed = raw.strip();
+        if (trimmed.startsWith("```")) {
+            int newline = trimmed.indexOf('\n');
+            if (newline >= 0) trimmed = trimmed.substring(newline + 1).strip();
+            if (trimmed.endsWith("```")) trimmed = trimmed.substring(0, trimmed.length() - 3).strip();
+        }
+        return trimmed;
     }
 
     private static double score(JsonNode value) {

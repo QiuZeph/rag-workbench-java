@@ -1,14 +1,18 @@
 package com.ragworkbench.storage.docstore;
 
 import co.elastic.clients.elasticsearch.ElasticsearchClient;
+import co.elastic.clients.elasticsearch.core.SearchResponse;
 import co.elastic.clients.elasticsearch.indices.CreateIndexRequest;
+import co.elastic.clients.json.JsonpDeserializer;
 import co.elastic.clients.json.JsonpSerializable;
 import co.elastic.clients.json.jackson.JacksonJsonpMapper;
 import co.elastic.clients.transport.ElasticsearchTransport;
 import co.elastic.clients.transport.endpoints.BooleanResponse;
+import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonNode;
 import org.junit.jupiter.api.Test;
 
+import java.io.StringReader;
 import java.io.StringWriter;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
@@ -75,6 +79,52 @@ class DocStoreQueriesTest {
         });
         new EsOnlyDocStore(new ElasticsearchClient(transport), 1024).createIndex();
         verify(transport).performRequest(isA(CreateIndexRequest.class), any(), any());
+    }
+
+    @Test
+    void deserializesElasticsearchSourceChunkEvenWhenAppMapperFailsOnTrailingTokens() {
+        var strict = JSON.copy().configure(DeserializationFeature.FAIL_ON_TRAILING_TOKENS, true);
+        var mapper = new JacksonJsonpMapper(DocStoreConfiguration.esObjectMapper(strict));
+        String body = """
+                {
+                  "took": 1,
+                  "timed_out": false,
+                  "_shards": {"total": 1, "successful": 1, "skipped": 0, "failed": 0},
+                  "hits": {
+                    "total": {"value": 1, "relation": "eq"},
+                    "max_score": 1.0,
+                    "hits": [{
+                      "_index": "rag-workbench-chunks-v2",
+                      "_id": "c1",
+                      "_score": 1.0,
+                      "_source": {
+                        "chunk": {
+                          "id": "c1",
+                          "docId": "d1",
+                          "docName": "demo.pdf",
+                          "ordinal": 1,
+                          "kind": "text",
+                          "content": "hello",
+                          "contentForEmbed": "hello",
+                          "parentId": null,
+                          "positions": [{"page": 1, "rect": [1, 2, 3, 4], "pageSize": [595, 842]}],
+                          "headingPath": ["H1"],
+                          "tokens": 1,
+                          "version": 1,
+                          "needsReview": false,
+                          "meta": {"parser": "pdfjs-native", "pipelineType": "general_section"}
+                        }
+                      }
+                    }]
+                  }
+                }
+                """;
+        var parser = mapper.jsonProvider().createParser(new StringReader(body));
+        var deserializer = SearchResponse.createSearchResponseDeserializer(
+                JsonpDeserializer.<EsOnlyDocStore.SourceChunk>of(EsOnlyDocStore.SourceChunk.class));
+        var response = deserializer.deserialize(parser, mapper);
+        assertThat(response.hits().hits()).hasSize(1);
+        assertThat(response.hits().hits().getFirst().source().chunk().id()).isEqualTo("c1");
     }
 
     static JsonNode read(JsonpSerializable value) throws Exception {
