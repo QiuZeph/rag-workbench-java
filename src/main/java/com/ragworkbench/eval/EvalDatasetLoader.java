@@ -8,11 +8,19 @@ import com.ragworkbench.error.RagException;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Component;
 
+import java.io.BufferedReader;
+import java.io.FilterInputStream;
 import java.io.IOException;
+import java.io.InputStream;
+import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.FileSystemLoopException;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.NoSuchFileException;
+import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -43,7 +51,7 @@ public final class EvalDatasetLoader {
     public String datasetId(String requested) {
         String id = requested == null ? Objects.requireNonNullElse(settings.datasetId(),
                 mode == RagMode.MOCK ? "mock" : "dataset") : requested;
-        if (!DATASET_ID.matcher(id).matches()) throw new RagException("INVALID_DATASET_ID", "评测集 ID 无效。");
+        if (!DATASET_ID.matcher(id).matches()) throw invalidDatasetId();
         return id;
     }
 
@@ -51,30 +59,75 @@ public final class EvalDatasetLoader {
         String id = datasetId(requested);
         var explicit = settings.datasetPath();
         if (explicit == null && mode == RagMode.MOCK && ("mock".equals(id) || "dataset".equals(id))) return MOCK;
-        var path = explicit == null ? settings.datasetDir().resolve(id + ".jsonl") : explicit;
-        try (var reader = Files.newBufferedReader(path, StandardCharsets.UTF_8)) {
-            var questions = new ArrayList<EvalQuestion>();
-            String line;
-            while ((line = reader.readLine()) != null) {
-                if (!line.isBlank()) questions.add(question(json.readTree(line)));
+        try {
+            Path path = explicit == null ? resolveDataset(id) : explicit;
+            if (Files.size(path) > settings.maxFileBytes()) throw invalidDataset();
+            try (var bytes = new LimitedInput(Files.newInputStream(path), settings.maxFileBytes());
+                 var reader = new BufferedReader(new InputStreamReader(bytes, StandardCharsets.UTF_8.newDecoder()))) {
+                var questions = new ArrayList<EvalQuestion>();
+                var seen = new HashSet<String>();
+                String line;
+                while ((line = readLine(reader)) != null) {
+                    if (line.isBlank()) continue;
+                    if (questions.size() == settings.maxQuestions()) throw invalidDataset();
+                    var question = question(json.readTree(line));
+                    if (!seen.add(question.id())) throw invalidDataset();
+                    questions.add(question);
+                }
+                if (questions.isEmpty()) throw invalidDataset();
+                return List.copyOf(questions);
             }
-            return List.copyOf(questions);
         } catch (NoSuchFileException ignored) {
             throw new RagException("DATASET_NOT_FOUND", "找不到评测集。", HttpStatus.NOT_FOUND, false, Map.of());
         } catch (IOException | IllegalArgumentException ignored) {
-            throw new RagException("INVALID_DATASET", "评测集格式不正确。", HttpStatus.UNPROCESSABLE_ENTITY, false, Map.of());
+            throw invalidDataset();
         }
     }
 
+    private Path resolveDataset(String id) throws IOException {
+        Path base = settings.datasetDir().toAbsolutePath().normalize().toRealPath();
+        Path candidate = base.resolve(id + ".jsonl").normalize();
+        if (Files.notExists(candidate, LinkOption.NOFOLLOW_LINKS)) throw new NoSuchFileException(id);
+        Path target;
+        try {
+            target = candidate.toRealPath();
+        } catch (NoSuchFileException missing) {
+            if (!Files.isSymbolicLink(candidate)) throw missing;
+            throw invalidDatasetId();
+        } catch (FileSystemLoopException loop) {
+            throw invalidDatasetId();
+        }
+        return requireContainedFile(base, target);
+    }
+
+    static Path requireContainedFile(Path base, Path target) {
+        if (!target.startsWith(base) || !Files.isRegularFile(target)) throw invalidDatasetId();
+        return target;
+    }
+
+    private String readLine(BufferedReader reader) throws IOException {
+        var line = new StringBuilder();
+        int character;
+        while ((character = reader.read()) != -1) {
+            if (character == '\n' || character == '\r') return line.toString();
+            if (line.length() == settings.maxLineChars()) throw invalidDataset();
+            line.append((char) character);
+        }
+        return line.isEmpty() ? null : line.toString();
+    }
+
     private static EvalQuestion question(JsonNode node) {
-        if (!node.isObject()) throw new IllegalArgumentException();
+        if (node == null || !node.isObject()) throw invalidDataset();
         String id = string(node, "id");
         String query = string(node, "query");
         var gold = strings(node, "goldChunkIds");
-        if (id == null || id.isEmpty() || query == null || query.isEmpty() || gold == null) {
-            throw new IllegalArgumentException();
+        var documents = strings(node, "goldDocIds");
+        if (id == null || id.isBlank() || query == null || query.isBlank() || gold == null
+                || gold.stream().anyMatch(String::isBlank)
+                || documents != null && documents.stream().anyMatch(String::isBlank)) {
+            throw invalidDataset();
         }
-        return new EvalQuestion(id, query, gold, strings(node, "goldDocIds"), bool(node, "answerable"),
+        return new EvalQuestion(id, query, gold, documents, bool(node, "answerable"),
                 bool(node, "judgeSample"), string(node, "category"), string(node, "expectedAnswer"), strings(node, "tags"));
     }
 
@@ -102,5 +155,42 @@ public final class EvalDatasetLoader {
             values.add(item.textValue());
         });
         return values;
+    }
+
+    private static RagException invalidDataset() {
+        return new RagException("INVALID_DATASET", "评测集格式不正确。", HttpStatus.UNPROCESSABLE_ENTITY, false, Map.of());
+    }
+
+    private static RagException invalidDatasetId() {
+        return new RagException("INVALID_DATASET_ID", "评测集 ID 无效。");
+    }
+
+    private static final class LimitedInput extends FilterInputStream {
+        private long remaining;
+
+        private LimitedInput(InputStream input, long limit) {
+            super(input);
+            remaining = limit;
+        }
+
+        @Override
+        public int read() throws IOException {
+            int value = in.read();
+            if (value != -1) consume(1);
+            return value;
+        }
+
+        @Override
+        public int read(byte[] bytes, int offset, int length) throws IOException {
+            if (length == 0) return 0;
+            int count = in.read(bytes, offset, (int) Math.min(length - 1L, remaining) + 1);
+            if (count > 0) consume(count);
+            return count;
+        }
+
+        private void consume(int count) {
+            remaining -= count;
+            if (remaining < 0) throw invalidDataset();
+        }
     }
 }

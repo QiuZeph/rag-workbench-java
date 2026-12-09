@@ -30,7 +30,8 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
-import java.util.function.Function;
+import java.util.concurrent.CancellationException;
+import java.util.function.BiFunction;
 import java.util.stream.Stream;
 
 @Component
@@ -49,13 +50,16 @@ public final class RagMcpToolset {
     private final HybridRetrievalService retrieval;
     private final ChatService chat;
     private final Repository repository;
-    private final List<SyncToolSpecification> tools;
+    private final McpRequestDeadline deadlines;
+    private final List<RegisteredTool> tools;
 
-    public RagMcpToolset(ObjectMapper json, HybridRetrievalService retrieval, ChatService chat, Repository repository) {
+    RagMcpToolset(ObjectMapper json, HybridRetrievalService retrieval, ChatService chat, Repository repository,
+                  McpRequestDeadline deadlines) {
         this.json = json;
         this.retrieval = retrieval;
         this.chat = chat;
         this.repository = repository;
+        this.deadlines = deadlines;
 
         var search = retrievalSchema();
         search.put("query", TEXT);
@@ -77,16 +81,16 @@ public final class RagMcpToolset {
     }
 
     List<SyncToolSpecification> tools() {
-        return tools;
+        return tools.stream().map(RegisteredTool::specification).toList();
     }
 
     boolean hasTool(String name) {
-        return tools.stream().anyMatch(tool -> tool.tool().name().equals(name));
+        return tools.stream().anyMatch(tool -> tool.specification().tool().name().equals(name));
     }
 
-    CallToolResult call(String name, Map<String, Object> arguments) {
-        return tools.stream().filter(tool -> tool.tool().name().equals(name)).findFirst()
-                .map(tool -> tool.call().apply(null, arguments))
+    CallToolResult call(String name, Map<String, Object> arguments, CancellationToken cancel) {
+        return tools.stream().filter(tool -> tool.specification().tool().name().equals(name)).findFirst()
+                .map(tool -> invoke(tool.fields(), tool.handler(), arguments, cancel))
                 .orElseGet(this::unknownTool);
     }
 
@@ -99,22 +103,39 @@ public final class RagMcpToolset {
         return error(detail.code(), detail.message(), detail.retryable());
     }
 
-    private SyncToolSpecification tool(String name, String description, Map<String, Object> fields,
-                                       List<String> required, Function<ApiInput, Object> handler) {
+    private RegisteredTool tool(String name, String description, Map<String, Object> fields, List<String> required,
+                                BiFunction<ApiInput, CancellationToken, Object> handler) {
         var schema = new JsonSchema("object", Map.copyOf(fields), required, false, null, null);
-        return new SyncToolSpecification(new Tool(name, description + " " + ACCESS_DESCRIPTION, schema),
+        var specification = new SyncToolSpecification(new Tool(name, description + " " + ACCESS_DESCRIPTION, schema),
                 (exchange, arguments) -> {
-                    try {
-                        var input = new ApiInput(arguments == null ? null : json.valueToTree(arguments));
-                        input.rejectUnknown(fields.keySet());
-                        return new CallToolResult(json.writeValueAsString(handler.apply(input)), null);
-                    } catch (RagException failure) {
-                        var detail = failure.detail();
-                        return error(detail.code(), detail.message(), detail.retryable());
-                    } catch (Exception ignored) {
-                        return error("INTERNAL_ERROR", "服务处理失败。", true);
+                    var cancel = new CancellationToken();
+                    try (var deadline = deadlines.arm(cancel)) {
+                        return invoke(schema.properties(), handler, arguments, cancel);
                     }
                 });
+        return new RegisteredTool(specification, schema.properties(), handler);
+    }
+
+    private CallToolResult invoke(Map<String, Object> fields, BiFunction<ApiInput, CancellationToken, Object> handler,
+                                  Map<String, Object> arguments, CancellationToken cancel) {
+        try {
+            cancel.throwIfCancelled();
+            var input = new ApiInput(arguments == null ? null : json.valueToTree(arguments));
+            input.rejectUnknown(fields.keySet());
+            var result = json.writeValueAsString(handler.apply(input, cancel));
+            cancel.throwIfCancelled();
+            return new CallToolResult(result, null);
+        } catch (Exception failure) {
+            if (failure instanceof CancellationException || cancel.isCancelled()) {
+                return cancel.isTimedOut() ? error("REQUEST_TIMEOUT", "工具调用超时。", true)
+                        : error("REQUEST_CANCELLED", "工具调用已取消。", true);
+            }
+            if (failure instanceof RagException rag) {
+                var detail = rag.detail();
+                return error(detail.code(), detail.message(), detail.retryable());
+            }
+            return error("INTERNAL_ERROR", "服务处理失败。", true);
+        }
     }
 
     private CallToolResult error(String code, String message, boolean retryable) {
@@ -123,18 +144,18 @@ public final class RagMcpToolset {
         return new CallToolResult(payload.toString(), true);
     }
 
-    private Object search(ApiInput input) {
+    private Object search(ApiInput input, CancellationToken cancel) {
         var request = new RetrieveRequest(input.requiredText("query"), input.ids("docIds", 0), input.integer("topK", 1, 50),
                 input.bool("enableGlossary"), input.bool("enableHyde"), input.bool("enableRerank"), input.bool("enableParentExpand"),
                 input.role(), input.department(), input.headings(), input.bool("bypassCache"));
-        var result = retrieval.retrieve(request, new CancellationToken());
+        var result = retrieval.retrieve(request, cancel);
         var evidence = result.finalTop().stream().map(hit -> withPages(hit, hit.positions())).toList();
         return Map.of("originalQuery", result.originalQuery(), "rewrittenQuery", result.rewrittenQuery(),
                 "route", result.route(), "cacheHit", Boolean.TRUE.equals(result.cacheHit()), "appliedFilters", filters(result.appliedFilters()),
                 "timingsMs", result.timingsMs(), "total", evidence.size(), "evidence", evidence);
     }
 
-    private Object list(ApiInput input) {
+    private Object list(ApiInput input, CancellationToken cancel) {
         String status = Objects.requireNonNullElse(input.enumeration("status", value -> {
             if (!STATUS_VALUES.contains(value)) throw new IllegalArgumentException();
             return value;
@@ -142,7 +163,13 @@ public final class RagMcpToolset {
         var type = input.enumeration("pipelineType", PipelineType::fromValue);
         String q = Objects.requireNonNullElse(input.strippedText("q"), "").toLowerCase(Locale.ROOT);
         var access = AccessPolicy.effectiveFilters(new RetrievalFilters(input.role(), input.department(), null));
-        var items = repository.documents().stream()
+        List<DocumentItem> documents;
+        cancel.throwIfCancelled();
+        try (var interrupt = cancel.interruptCurrentThread()) {
+            documents = repository.documents();
+        }
+        cancel.throwIfCancelled();
+        var items = documents.stream()
                 .filter(doc -> ALL.equals(status) || doc.status().value().equals(status))
                 .filter(doc -> type == null || type == doc.pipelineType())
                 .filter(doc -> q.isEmpty() || doc.name().toLowerCase(Locale.ROOT).contains(q))
@@ -163,11 +190,11 @@ public final class RagMcpToolset {
                 doc.parser(), doc.pageCount(), doc.chunkCount(), access.department(), access.accessRoles(), doc.updatedAt());
     }
 
-    private Object ask(ApiInput input) {
+    private Object ask(ApiInput input, CancellationToken cancel) {
         var request = new AskRequest(input.requiredText("question"), input.bool("fastMode"), input.role(),
                 input.department(), input.ids("docIds", 0), input.headings(), input.integer("topK", 1, 50),
                 input.bool("bypassCache"));
-        var answer = chat.ask(request, new CancellationToken());
+        var answer = chat.ask(request, cancel);
         var citations = answer.citations().stream().map(item -> withPages(item, item.positions())).toList();
         return Map.of("question", answer.question(), "answer", answer.answer(), "evidenceLevel", answer.evidenceLevel(),
                 "route", answer.route(), "cacheHit", answer.cacheHit(), "appliedFilters", filters(answer.appliedFilters()),
@@ -204,6 +231,9 @@ public final class RagMcpToolset {
     private static Map<String, Object> stringSchema(int maxLength) {
         return Map.of("type", "string", "minLength", 1, "maxLength", maxLength);
     }
+
+    private record RegisteredTool(SyncToolSpecification specification, Map<String, Object> fields,
+                                  BiFunction<ApiInput, CancellationToken, Object> handler) {}
 
     private record ListedDocument(String id, String name, String ext, DocumentStatus status, int version,
                                   PipelineType pipelineType,

@@ -8,18 +8,22 @@ import java.util.concurrent.CountDownLatch;
 
 public final class McpStdioStreams {
     private static PrintStream protocolOut;
+    private static volatile EndOfInput input;
 
     private McpStdioStreams() {}
 
-    public static PrintStream protocolOut() {
-        return protocolOut == null ? System.out : protocolOut;
+    static PrintStream protocolOut() {
+        return protocolOut;
     }
 
-    public static EndOfInput redirect() {
+    static synchronized void redirectOnce() {
+        if (input != null) return;
         protocolOut = System.out;
         System.setOut(System.err);
-        var input = new EndOfInput(System.in);
-        System.setIn(input);
+        input = new EndOfInput(System.in);
+    }
+
+    public static EndOfInput activeInput() {
         return input;
     }
 

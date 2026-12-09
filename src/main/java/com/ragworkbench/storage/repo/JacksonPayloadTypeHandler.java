@@ -7,6 +7,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.ragworkbench.contract.ChunkItem;
 import com.ragworkbench.contract.DocumentItem;
 import com.ragworkbench.contract.EvalReportDetail;
+import com.ragworkbench.contract.EvalReportSummary;
 import com.ragworkbench.contract.GlossaryTerm;
 import org.apache.ibatis.type.BaseTypeHandler;
 import org.apache.ibatis.type.JdbcType;
@@ -83,6 +84,10 @@ public abstract class JacksonPayloadTypeHandler<T> extends BaseTypeHandler<T> {
 
     public static final class Report extends JacksonPayloadTypeHandler<EvalReportDetail> {
         public Report() { super(EvalReportDetail.class); }
+    }
+
+    static final class ReportSummary extends JacksonPayloadTypeHandler<EvalReportSummary> {
+        ReportSummary() { super(EvalReportSummary.class); }
     }
 
     public static final class Pages extends JacksonPayloadTypeHandler<List<Integer>> {

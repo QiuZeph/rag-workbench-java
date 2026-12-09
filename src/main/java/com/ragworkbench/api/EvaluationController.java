@@ -9,7 +9,6 @@ import com.ragworkbench.storage.repo.Repository;
 import org.springframework.http.HttpStatus;
 import org.springframework.web.bind.annotation.*;
 
-import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
 
@@ -26,9 +25,7 @@ public class EvaluationController {
 
     @GetMapping("/reports")
     Map<String, List<EvalReportSummary>> reports() {
-        return Map.of("reports", repository.reports().stream().sorted(Comparator.comparingLong(EvalReportDetail::createdAt).reversed())
-                .map(report -> new EvalReportSummary(report.id(), report.datasetId(), report.createdAt(),
-                        report.corpusVersion(), report.gitSha(), report.groups())).toList());
+        return Map.of("reports", repository.reportSummaries());
     }
 
     @GetMapping("/reports/{id}")

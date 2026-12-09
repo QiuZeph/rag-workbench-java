@@ -9,6 +9,7 @@ import com.ragworkbench.contract.DocumentStatus;
 import com.ragworkbench.contract.EvalGroup;
 import com.ragworkbench.contract.EvalGroupMetrics;
 import com.ragworkbench.contract.EvalQuestionDiff;
+import com.ragworkbench.contract.EvalReportDetail;
 import com.ragworkbench.contract.EvalSubset;
 import com.ragworkbench.contract.EvidenceLevel;
 import com.ragworkbench.contract.GlossaryTerm;
@@ -35,6 +36,7 @@ import com.ragworkbench.storage.repo.MockRepository;
 import com.ragworkbench.storage.repo.Repository;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.TestReporter;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -50,6 +52,7 @@ import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -268,6 +271,103 @@ class EvalMetricsAndRunnerTest {
         assertError(() -> runner.run(new Options("mock", null, false)), "EVAL_BUDGET_EXCEEDED", HttpStatus.TOO_MANY_REQUESTS);
         assertThat(repo.reports()).isEmpty();
         assertThat(temp).isEmptyDirectory();
+    }
+
+    @Test
+    void budgetAbortPublishesOnlyCompleteGroups(@TempDir Path temp) throws Exception {
+        var repo = new MockRepository(json);
+        var retrieve = mock(HybridRetrievalService.class);
+        var limited = spy(properties);
+        doReturn(new RagProperties.Budget(1, 100)).when(limited).budget();
+        var first = new EvalQuestion("first", "first question", List.of("hit"), null, true, false, null, null, null);
+        var second = new EvalQuestion("second", "second question", List.of("hit"), null, true, false, null, null, null);
+        when(retrieve.retrieve(any(), any(RetrievalOptions.class), any())).thenAnswer(call -> {
+            RetrieveRequest request = call.getArgument(0);
+            RetrievalOptions options = call.getArgument(1);
+            if (Boolean.TRUE.equals(request.enableRerank())) options.budget().useRerank();
+            return result(request.query(), List.of(hit("hit")), Boolean.TRUE.equals(request.enableRerank()));
+        });
+        var runner = runner(temp, dataset(temp, List.of(first, second)), repo, retrieve, chat, gateway, limited);
+        var completed = runner.runWithQuestions(new Options("fixture", null, false), null);
+        var report = completed.report();
+        assertThat(report.groups()).containsExactly(EvalGroup.B0, EvalGroup.B1);
+        assertThat(report.metrics()).extracting(EvalGroupMetrics::n).containsExactly(2, 2);
+        assertThat(report.questions()).extracting(EvalQuestionDiff::group)
+                .containsExactly(EvalGroup.B0, EvalGroup.B0, EvalGroup.B1, EvalGroup.B1);
+        assertThat(report.subsets()).noneMatch(row -> row.subset() == EvalSubset.GLOSSARY);
+        var written = json.readTree(completed.path().toFile());
+        var summary = new EvalCliRunner(runner, json).summary(completed);
+        for (var node : List.of(written, summary)) {
+            assertThat(node.path("partial").asBoolean()).isTrue();
+            assertThat(node.path("abortCode").asText()).isEqualTo("EVAL_BUDGET_EXCEEDED");
+            assertThat(node.path("abortedGroup").asText()).isEqualTo("B2");
+            assertThat(node.path("abortedQuestionId").asText()).isEqualTo("second");
+        }
+        assertThat(json.treeToValue(written, EvalReportDetail.class)).isEqualTo(report);
+        assertThat(repo.report(report.id())).contains(report);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"", "   ", "{\"id\":\" \",\"query\":\"valid\",\"goldChunkIds\":[]}",
+            "{\"id\":\"q\",\"query\":\" \",\"goldChunkIds\":[]}",
+            "{\"id\":\"q\",\"query\":\"valid\",\"goldChunkIds\":null}",
+            "{\"id\":\"q\",\"query\":\"valid\",\"goldChunkIds\":[\" \"]}",
+            "{\"id\":\"q\",\"query\":\"valid\",\"goldChunkIds\":[],\"goldDocIds\":[\"\"]}",
+            "{\"id\":\"q\",\"query\":\"valid\",\"goldChunkIds\":[]}\n{\"id\":\"q\",\"query\":\"other\",\"goldChunkIds\":[]}"})
+    void rejectsMalformedDatasets(String contents, @TempDir Path temp) throws Exception {
+        Files.writeString(temp.resolve("fixture.jsonl"), contents);
+        assertError(() -> loader(temp).load("fixture"), "INVALID_DATASET", HttpStatus.UNPROCESSABLE_ENTITY);
+    }
+
+    @Test
+    void boundsDatasetBytes(@TempDir Path temp) throws Exception {
+        try (var file = Files.newByteChannel(temp.resolve("fixture.jsonl"), StandardOpenOption.CREATE_NEW,
+                StandardOpenOption.WRITE)) {
+            file.position(10 * 1024 * 1024).write(java.nio.ByteBuffer.wrap(new byte[]{'\n'}));
+        }
+        assertError(() -> loader(temp).load("fixture"), "INVALID_DATASET", HttpStatus.UNPROCESSABLE_ENTITY);
+    }
+
+    @Test
+    void boundsDatasetLineLength(@TempDir Path temp) throws Exception {
+        Files.writeString(temp.resolve("fixture.jsonl"), " ".repeat(65_537) + "\n" + validQuestion(1));
+        assertError(() -> loader(temp).load("fixture"), "INVALID_DATASET", HttpStatus.UNPROCESSABLE_ENTITY);
+    }
+
+    @Test
+    void boundsDatasetQuestionCount(@TempDir Path temp) throws Exception {
+        try (var file = Files.newBufferedWriter(temp.resolve("fixture.jsonl"))) {
+            for (int i = 0; i < 10_001; i++) {
+                file.write(validQuestion(i));
+                file.newLine();
+            }
+        }
+        assertError(() -> loader(temp).load("fixture"), "INVALID_DATASET", HttpStatus.UNPROCESSABLE_ENTITY);
+    }
+
+    @Test
+    void rejectsDatasetSymlinkEscapingConfiguredDirectory(@TempDir Path temp, TestReporter reporter) throws Exception {
+        Path base = Files.createDirectory(temp.resolve("datasets"));
+        Path target = Files.writeString(temp.resolve("outside.jsonl"), validQuestion(1));
+        try {
+            Files.createSymbolicLink(base.resolve("fixture.jsonl"), target);
+        } catch (IOException | UnsupportedOperationException | SecurityException failure) {
+            reporter.publishEntry("Symbolic link unavailable, testing the resolved path check", failure.toString());
+            Path baseReal = base.toRealPath();
+            Path targetReal = target.toRealPath();
+            assertError(() -> EvalDatasetLoader.requireContainedFile(baseReal, targetReal),
+                    "INVALID_DATASET_ID", HttpStatus.BAD_REQUEST);
+            return;
+        }
+        assertError(() -> loader(base).load("fixture"), "INVALID_DATASET_ID", HttpStatus.BAD_REQUEST);
+    }
+
+    private EvalDatasetLoader loader(Path dir) {
+        return new EvalDatasetLoader(new EvalProperties(dir, null, dir, false, null, null, false, null), properties, json);
+    }
+
+    private static String validQuestion(int id) {
+        return "{\"id\":\"q%d\",\"query\":\"fixture\",\"goldChunkIds\":[]}".formatted(id);
     }
 
     @Test

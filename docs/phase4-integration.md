@@ -17,7 +17,9 @@ Start the Java backend with the optional demo corpus to try the tools against tw
 java -jar target/rag-workbench-java-0.1.0-SNAPSHOT.jar --rag.seed-demo=true
 ```
 
-Use `http://127.0.0.1:8080/mcp` as the client URL. The server accepts MCP `2025-03-26` and `2024-11-05`. Send the returned `Mcp-Session-Id` header on subsequent calls. `DELETE /mcp` ends that session, and `GET /mcp` returns `405`. An explicit `Accept: text/event-stream` requests an SSE response when `application/json` is absent from `Accept`.
+Use `http://127.0.0.1:8080/mcp` as the client URL. The server accepts MCP `2025-03-26` and `2024-11-05`. Send the returned `Mcp-Session-Id` header on every request after `initialize`. Send `notifications/initialized` with that header before listing or calling tools. `DELETE /mcp` ends the session and cancels its active calls. `GET /mcp` returns `405`. An explicit `Accept: text/event-stream` requests an SSE response when `application/json` is absent from `Accept`.
+
+MCP HTTP requests require a loopback `Host` of `127.0.0.1`, `localhost`, or `[::1]`, with an optional port. When a client sends `Origin`, it must be an HTTP or HTTPS origin on one of those hosts. POST requests require `Content-Type: application/json`. Streamable HTTP defaults to a 1 MiB body limit, 20 items per batch, 16 concurrent tool calls, and a 30-second deadline. Configure these under `rag.mcp.http`.
 
 ```powershell
 $uri = 'http://127.0.0.1:8080/mcp'
@@ -53,7 +55,7 @@ For a client that takes a command and argument list, use `java` as the command a
 ["-jar", "target/rag-workbench-java-0.1.0-SNAPSHOT.jar", "--spring.profiles.include=mcp-stdio", "--rag.seed-demo=true"]
 ```
 
-The server uses UTF-8 JSON-RPC lines on stdin and stdout, sends logs to stderr, and closes when the client closes stdin. The `--spring.ai.mcp.server.stdio=true` argument and `SPRING_AI_MCP_SERVER_STDIO=true` environment variable also select stdio.
+The server uses UTF-8 JSON-RPC lines on stdin and stdout, sends logs to stderr, and closes when the client closes stdin. Select stdio with `--spring.ai.mcp.server.stdio=true`, `SPRING_AI_MCP_SERVER_STDIO=true`, an external Spring config file, or a profile group that includes `mcp-stdio`.
 
 ## D1 offline evaluation
 
@@ -78,7 +80,7 @@ Invoke-RestMethod -Uri "$api/reports/$($job.evalJobId)"
 Invoke-RestMethod -Uri "$api/reports"
 ```
 
-The run endpoint returns `202`. A report that is still pending returns `404`. Completed jobs return the report and failed jobs return their recorded error. The runner serializes jobs and applies the `MAX_EVAL_LLM_CALLS` and `MAX_EVAL_RERANK_CALLS` budgets.
+The run endpoint returns `202`. A report that is still pending returns `404`. Completed jobs return the report and failed jobs return their recorded error. The runner serializes jobs and applies the `MAX_EVAL_LLM_CALLS` and `MAX_EVAL_RERANK_CALLS` budgets. If a budget runs out after a selected group completes, the report and CLI summary flag the partial result and identify the interrupted group and question.
 
 ## Existing Next.js frontend
 
@@ -88,6 +90,6 @@ Start the existing Next.js development server on `127.0.0.1:3000` with `pnpm dev
 node scripts/proxy-frontend.mjs
 ```
 
-The proxy sends `/api`, `/api/*`, `/mcp`, `/actuator`, and `/actuator/*` to Java. The Next.js server serves the UI, static assets, and HMR WebSocket through the same browser origin. Streaming chat, multipart uploads, and PDF byte-range requests pass through the proxy. Override defaults with `PROXY_HOST`, `PROXY_PORT`, `BACKEND_URL`, and `FRONTEND_URL`. The [Nginx template](../deploy/nginx-frontend-proxy.conf) provides equivalent routing.
+The proxy sends `/api`, `/api/*`, `/mcp`, `/actuator`, and `/actuator/*` to Java. The Next.js server serves the UI, static assets, and HMR WebSocket through the same browser origin. Streaming chat, multipart uploads, and PDF byte-range requests pass through the proxy. Override defaults with `PROXY_HOST`, `PROXY_PORT`, `BACKEND_URL`, and `FRONTEND_URL`. The body limit defaults to 65 MiB and can be set in bytes with `PROXY_MAX_BODY_BYTES`. The [Nginx template](../deploy/nginx-frontend-proxy.conf) provides equivalent routing.
 
 For a UI smoke check, open the document list and review workspace, select a PDF citation to check highlighting, inspect the retrieval debug panel, and send a chat prompt to check streamed tokens.

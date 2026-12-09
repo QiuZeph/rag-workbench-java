@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.ragworkbench.contract.ChunkItem;
 import com.ragworkbench.contract.DocumentItem;
 import com.ragworkbench.contract.EvalReportDetail;
+import com.ragworkbench.contract.EvalReportSummary;
 import com.ragworkbench.contract.GlossaryTerm;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.stereotype.Component;
@@ -137,6 +138,12 @@ public class MockRepository implements Repository {
     @Override
     public synchronized List<EvalReportDetail> reports() {
         return values(reports, EvalReportDetail.class);
+    }
+
+    @Override
+    public synchronized List<EvalReportSummary> reportSummaries() {
+        return reports.values().stream().sorted(Comparator.comparingLong(EvalReportDetail::createdAt).reversed())
+                .map(EvalReportSummary::from).toList();
     }
 
     @Override

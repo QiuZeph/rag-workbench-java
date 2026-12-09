@@ -41,6 +41,10 @@ final class EvalCliRunner implements ApplicationRunner {
                 .put("path", completed.path().toString()).put("questionCount", questions.size())
                 .put("answerableCount", answerable.size()).put("unanswerableCount", unanswerable.size());
         summary.set("groups", json.valueToTree(report.groups()));
+        if (Boolean.TRUE.equals(report.partial())) {
+            summary.put("partial", true).put("abortCode", report.abortCode())
+                    .put("abortedGroup", report.abortedGroup().value()).put("abortedQuestionId", report.abortedQuestionId());
+        }
         var metrics = summary.putArray("metrics");
         for (int index = 0; index < report.metrics().size(); index++) {
             EvalGroupMetrics group = report.metrics().get(index);

@@ -4,6 +4,7 @@ import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper;
 import com.ragworkbench.contract.ChunkItem;
 import com.ragworkbench.contract.DocumentItem;
 import com.ragworkbench.contract.EvalReportDetail;
+import com.ragworkbench.contract.EvalReportSummary;
 import com.ragworkbench.contract.GlossaryTerm;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -153,6 +154,22 @@ public class MysqlRepository implements Repository {
     @Override
     public List<EvalReportDetail> reports() {
         return reports.selectList(null).stream().map(row -> row.payload).toList();
+    }
+
+    @Override
+    public List<EvalReportSummary> reportSummaries() {
+        var summary = new JacksonPayloadTypeHandler.ReportSummary();
+        return jdbc.query("""
+                SELECT JSON_OBJECT(
+                    'id', id,
+                    'datasetId', JSON_EXTRACT(payload, '$.datasetId'),
+                    'createdAt', CAST(JSON_EXTRACT(payload, '$.createdAt') AS UNSIGNED),
+                    'corpusVersion', JSON_EXTRACT(payload, '$.corpusVersion'),
+                    'gitSha', JSON_EXTRACT(payload, '$.gitSha'),
+                    'groups', JSON_EXTRACT(payload, '$.groups'))
+                FROM eval_reports
+                ORDER BY CAST(JSON_EXTRACT(payload, '$.createdAt') AS UNSIGNED) DESC
+                """, (row, index) -> summary.getNullableResult(row, 1));
     }
 
     @Override

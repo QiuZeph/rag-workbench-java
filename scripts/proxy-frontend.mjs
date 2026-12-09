@@ -1,5 +1,6 @@
 import { createServer, request } from 'node:http';
 import { connect } from 'node:net';
+import { Transform } from 'node:stream';
 import { pathToFileURL } from 'node:url';
 
 const BACKEND_PATH = /^(?:\/(?:api|actuator)(?:\/|$)|\/mcp$)/;
@@ -30,26 +31,63 @@ function upstreamPath(target, requestPath) {
 export function createProxyServer({
   backendUrl = process.env.BACKEND_URL ?? 'http://127.0.0.1:8080',
   frontendUrl = process.env.FRONTEND_URL ?? 'http://127.0.0.1:3000',
+  maxBodyBytes = Number(process.env.PROXY_MAX_BODY_BYTES ?? 65 * 1024 * 1024),
 } = {}) {
+  if (!Number.isSafeInteger(maxBodyBytes) || maxBodyBytes < 0) {
+    throw new RangeError('maxBodyBytes must be a non-negative safe integer.');
+  }
   const backend = upstreamUrl(backendUrl);
   const frontend = upstreamUrl(frontendUrl);
-  const server = createServer((incoming, outgoing) => {
+  const server = createServer(handleRequest);
+  server.on('checkContinue', (incoming, outgoing) => handleRequest(incoming, outgoing, true));
+
+  function handleRequest(incoming, outgoing, expectContinue = false) {
     if (!incoming.url?.startsWith('/')) {
       outgoing.writeHead(400).end();
       return;
     }
+    const length = incoming.headers['content-length'];
+    if (length !== undefined) {
+      if (!/^\d+$/.test(length)) {
+        outgoing.writeHead(400, { connection: 'close' }).end();
+        return;
+      }
+      if (Number(length) > maxBodyBytes) {
+        outgoing.writeHead(413, { connection: 'close' }).end();
+        return;
+      }
+    }
+
     const pathname = incoming.url.split('?', 1)[0];
+    const mcp = pathname === '/mcp';
     const target = BACKEND_PATH.test(pathname) ? backend : frontend;
     const headers = endToEndHeaders(incoming.headers);
-    headers.host = target.host;
+    if (mcp) {
+      // Preserve the public authority so the MCP loopback check sees the client's Host.
+      headers.host = incoming.headers.host;
+      if (headers.host === undefined) delete headers.host;
+    } else {
+      headers.host = target.host;
+    }
     headers['x-forwarded-host'] = incoming.headers.host ?? '';
     headers['x-forwarded-proto'] = 'http';
+    if (expectContinue) {
+      outgoing.writeContinue();
+      delete headers.expect;
+    }
+
+    let oversized = false;
     let upstreamResponse;
     const upstream = request(target, {
       method: incoming.method,
       path: upstreamPath(target, incoming.url),
+      setHost: !mcp,
       headers,
     }, response => {
+      if (oversized) {
+        response.destroy();
+        return;
+      }
       upstreamResponse = response;
       outgoing.writeHead(response.statusCode, endToEndHeaders(response.headers));
       outgoing.flushHeaders();
@@ -58,7 +96,7 @@ export function createProxyServer({
     });
 
     upstream.on('error', () => {
-      if (outgoing.destroyed) return;
+      if (oversized || outgoing.destroyed) return;
       if (outgoing.headersSent) outgoing.destroy();
       else outgoing.writeHead(502, { 'content-type': 'text/plain; charset=utf-8' }).end('Bad Gateway\n');
     });
@@ -70,8 +108,31 @@ export function createProxyServer({
         upstreamResponse?.destroy();
       }
     });
-    incoming.pipe(upstream);
-  });
+    let bodyBytes = 0;
+    const bounded = new Transform({
+      transform(chunk, encoding, callback) {
+        bodyBytes += chunk.length;
+        if (bodyBytes > maxBodyBytes) {
+          oversized = true;
+          incoming.unpipe(bounded);
+          incoming.pause();
+          bounded.unpipe(upstream);
+          upstream.destroy();
+          if (outgoing.headersSent) {
+            outgoing.destroy();
+          } else {
+            outgoing.once('finish', () => incoming.destroy());
+            outgoing.writeHead(413, { connection: 'close' }).end();
+          }
+          callback();
+          bounded.destroy();
+          return;
+        }
+        callback(null, chunk);
+      },
+    });
+    incoming.pipe(bounded).pipe(upstream);
+  }
 
   server.on('upgrade', (incoming, client, head) => {
     if (!incoming.url?.startsWith('/')) {

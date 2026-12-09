@@ -18,13 +18,27 @@ public final class CancellationToken {
     }
 
     private final Map<Object, Runnable> callbacks = new LinkedHashMap<>();
-    private volatile boolean cancelled;
+    private enum StopReason { CANCELLED, TIMEOUT }
+
+    private volatile StopReason stopReason;
 
     public void cancel() {
+        stop(StopReason.CANCELLED);
+    }
+
+    public void expire() {
+        stop(StopReason.TIMEOUT);
+    }
+
+    public boolean isTimedOut() {
+        return stopReason == StopReason.TIMEOUT;
+    }
+
+    private void stop(StopReason reason) {
         ArrayList<Runnable> pending;
         synchronized (this) {
-            if (cancelled) return;
-            cancelled = true;
+            if (stopReason != null) return;
+            stopReason = reason;
             pending = new ArrayList<>(callbacks.values());
             callbacks.clear();
         }
@@ -38,7 +52,7 @@ public final class CancellationToken {
     }
 
     public boolean isCancelled() {
-        return cancelled || Thread.currentThread().isInterrupted();
+        return stopReason != null || Thread.currentThread().isInterrupted();
     }
 
     public void throwIfCancelled() {
@@ -49,7 +63,7 @@ public final class CancellationToken {
         Objects.requireNonNull(callback);
         Object key = new Object();
         synchronized (this) {
-            if (!cancelled) {
+            if (stopReason == null) {
                 callbacks.put(key, callback);
                 return () -> {
                     synchronized (this) {

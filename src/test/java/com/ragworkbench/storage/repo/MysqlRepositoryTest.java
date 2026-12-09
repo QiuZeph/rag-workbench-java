@@ -3,12 +3,16 @@ package com.ragworkbench.storage.repo;
 import com.baomidou.mybatisplus.core.MybatisConfiguration;
 import com.baomidou.mybatisplus.core.conditions.Wrapper;
 import com.ragworkbench.contract.DocumentStatus;
+import com.ragworkbench.contract.EvalGroup;
+import com.ragworkbench.contract.EvalReportSummary;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.core.RowMapper;
 import org.springframework.transaction.annotation.AnnotationTransactionAttributeSource;
 
+import java.sql.ResultSet;
 import java.util.List;
 import java.util.Map;
 
@@ -21,8 +25,33 @@ class MysqlRepositoryTest {
     private final StorageMappers.Documents documents = mock(StorageMappers.Documents.class);
     private final StorageMappers.Chunks chunks = mock(StorageMappers.Chunks.class);
     private final StorageMappers.Edits edits = mock(StorageMappers.Edits.class);
+    private final StorageMappers.Reports reports = mock(StorageMappers.Reports.class);
+    private final JdbcTemplate jdbc = mock(JdbcTemplate.class);
     private final MysqlRepository repo = new MysqlRepository(documents, chunks, edits, mock(StorageMappers.Terms.class),
-            mock(StorageMappers.Sessions.class), mock(StorageMappers.Reports.class), mock(JdbcTemplate.class));
+            mock(StorageMappers.Sessions.class), reports, jdbc);
+
+    @Test
+    void reportSummariesSelectAndDeserializeOnlyProjectedFields() throws Exception {
+        var rows = mock(ResultSet.class);
+        when(rows.getString(1)).thenReturn("""
+                {"id":"r1","datasetId":"d1","createdAt":1234567890123,"corpusVersion":"v1",
+                 "gitSha":"abc123","groups":["B0","B3"]}
+                """);
+        when(jdbc.query(anyString(), org.mockito.ArgumentMatchers.<RowMapper<EvalReportSummary>>any()))
+                .thenAnswer(call -> {
+                    String sql = call.getArgument(0);
+                    assertThat(sql).contains("JSON_OBJECT(", "$.datasetId", "$.createdAt", "$.corpusVersion",
+                            "$.gitSha", "$.groups", "FROM eval_reports",
+                            "ORDER BY CAST(JSON_EXTRACT(payload, '$.createdAt') AS UNSIGNED) DESC")
+                            .doesNotContain("$.questions", "$.metrics", "SELECT payload");
+                    RowMapper<EvalReportSummary> mapper = call.getArgument(1);
+                    return List.of(mapper.mapRow(rows, 0));
+                });
+        assertThat(repo.reportSummaries())
+                .containsExactly(new EvalReportSummary("r1", "d1", 1234567890123L, "v1", "abc123",
+                        List.of(EvalGroup.B0, EvalGroup.B3)));
+        verifyNoInteractions(reports);
+    }
 
     @Test
     @SuppressWarnings({"rawtypes", "unchecked"})

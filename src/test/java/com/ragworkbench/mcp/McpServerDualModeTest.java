@@ -28,12 +28,16 @@ import org.junit.jupiter.params.provider.ValueSource;
 import org.openapitools.jackson.nullable.JsonNullable;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.test.context.runner.WebApplicationContextRunner;
 import org.springframework.boot.test.web.server.LocalServerPort;
 import org.springframework.http.HttpStatus;
+import org.springframework.mock.web.MockHttpServletRequest;
+import org.springframework.mock.web.MockHttpServletResponse;
 import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
 
 import java.io.BufferedReader;
 import java.io.BufferedWriter;
+import java.io.ByteArrayInputStream;
 import java.io.File;
 import java.io.InputStreamReader;
 import java.io.OutputStreamWriter;
@@ -52,6 +56,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.jar.Attributes;
 import java.util.jar.JarOutputStream;
@@ -62,13 +67,17 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.Mockito.clearInvocations;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT,
-        properties = {"rag.mode=mock", "rag.seed-demo=true"})
+        properties = {"rag.mode=mock", "rag.seed-demo=true", "rag.mcp.http.max-body-bytes=4096",
+                "rag.mcp.http.max-batch-size=3", "rag.mcp.http.max-concurrent-calls=1",
+                "rag.mcp.http.request-timeout-ms=2500", "spring.ai.mcp.server.sse-endpoint=/events",
+                "spring.ai.mcp.server.sse-message-endpoint=/events/message"})
 @TestInstance(TestInstance.Lifecycle.PER_CLASS)
 class McpServerDualModeTest {
     private static final String SEARCH = "search_knowledge_base";
@@ -116,10 +125,15 @@ class McpServerDualModeTest {
                     "params", Map.of("protocolVersion", "2025-03-26")));
             assertThat(init.statusCode()).isEqualTo(200);
             var session = init.headers().firstValue("Mcp-Session-Id").orElseThrow();
-            assertThat(json.readTree(init.body()).at("/result/protocolVersion").asText()).isEqualTo("2025-03-26");
-            var tools = json.readTree(post(client, session,
-                    Map.of("jsonrpc", "2.0", "id", 2, "method", "tools/list")).body()).at("/result/tools");
-            assertTools(tools);
+            try {
+                assertThat(json.readTree(init.body()).at("/result/protocolVersion").asText()).isEqualTo("2025-03-26");
+                finishInitialization(client, session);
+                var response = post(client, session, frame(2, "tools/list", Map.of()));
+                assertThat(response.statusCode()).isEqualTo(200);
+                assertTools(json.readTree(response.body()).at("/result/tools"));
+            } finally {
+                assertThat(send(client, session, "DELETE", null, null).statusCode()).isEqualTo(204);
+            }
         }
     }
 
@@ -133,6 +147,19 @@ class McpServerDualModeTest {
                     "protocolVersion", "2024-11-05", "capabilities", Map.of("tools", Map.of()),
                     "serverInfo", Map.of("name", "rag-workbench", "version", "0.1.0"))));
             var notification = Map.of("jsonrpc", "2.0", "method", "notifications/initialized");
+            assertThat(post(client, session, frame(1, "ping", Map.of())).statusCode()).isEqualTo(200);
+            for (var toolRequest : List.of(frame(2, "tools/list", Map.of()), frame(3, "tools/call", Map.of("name", LIST)))) {
+                var premature = post(client, session, toolRequest);
+                assertThat(premature.statusCode()).isEqualTo(400);
+                assertThat(json.readTree(premature.body()).at("/error/message").asText()).isEqualTo("Session not initialized");
+                assertThat(post(client, null, toolRequest).statusCode()).isEqualTo(400);
+            }
+            var initFrame = frame(4, "initialize", Map.of());
+            assertThat(post(client, session, initFrame).statusCode()).isEqualTo(400);
+            assertThat(post(client, session, List.of(initFrame)).statusCode()).isEqualTo(400);
+            assertThat(post(client, "unknown", initFrame).statusCode()).isEqualTo(404);
+            assertThat(post(client, null, notification).statusCode()).isEqualTo(400);
+            assertThat(json.readTree(post(client, null, List.of()).body()).at("/error/code").asInt()).isEqualTo(-32600);
             assertThat(post(client, session, notification).statusCode()).isEqualTo(202);
             assertThat(post(client, session, List.of(notification)).statusCode()).isEqualTo(202);
             var batch = post(client, session, List.of(notification, frame(2, "ping", Map.of()), frame(3, "missing", Map.of())));
@@ -164,7 +191,149 @@ class McpServerDualModeTest {
             assertThat(send(client, null, "DELETE", null, null).statusCode()).isEqualTo(404);
             assertThat(send(client, session, "DELETE", null, null).statusCode()).isEqualTo(204);
             assertThat(post(client, session, frame(7, "ping", Map.of())).statusCode()).isEqualTo(404);
+            assertThat(post(client, null, frame(7, "ping", Map.of())).statusCode()).isEqualTo(400);
             assertThat(send(client, session, "DELETE", null, null).statusCode()).isEqualTo(404);
+        }
+    }
+
+    @Test
+    void protectsDefaultAndConfiguredHttpEndpointsWithoutAffectingApi() throws Exception {
+        try (var client = HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1).build()) {
+            for (String endpoint : List.of("/mcp", "/sse", "/mcp/message", "/events", "/events/message")) {
+                var origins = List.of("https://example.test", "http://localhost.example.test",
+                        "http://user@localhost", "http://[::1]/extra", "null", "", "not a URI");
+                for (String origin : origins) {
+                    var request = request(endpoint).header("Origin", origin).DELETE().build();
+                    assertThat(client.send(request, HttpResponse.BodyHandlers.discarding()).statusCode())
+                            .as("%s Origin %s", endpoint, origin).isEqualTo(403);
+                }
+                for (String contentType : List.of("text/plain", "application/x-www-form-urlencoded",
+                        "multipart/form-data", "application/json; broken")) {
+                    assertThat(client.send(request(endpoint).header("Content-Type", contentType)
+                                    .POST(HttpRequest.BodyPublishers.ofString("{}")).build(),
+                            HttpResponse.BodyHandlers.discarding()).statusCode()).isEqualTo(415);
+                }
+                assertThat(client.send(request(endpoint).POST(HttpRequest.BodyPublishers.noBody()).build(),
+                        HttpResponse.BodyHandlers.discarding()).statusCode()).isEqualTo(415);
+            }
+            for (String origin : List.of("http://127.0.0.1:12345", "https://LOCALHOST", "http://[::1]:12345")) {
+                var request = request("/mcp").header("Origin", origin).header("Content-Type", "application/json; charset=utf-8")
+                        .POST(HttpRequest.BodyPublishers.ofString("{}")).build();
+                assertThat(client.send(request, HttpResponse.BodyHandlers.discarding()).statusCode()).isEqualTo(400);
+            }
+            for (String endpoint : List.of("/api/health", "/actuator/health")) {
+                var request = request(endpoint).header("Origin", "https://example.test").GET().build();
+                assertThat(client.send(request, HttpResponse.BodyHandlers.discarding()).statusCode()).isEqualTo(200);
+            }
+        }
+    }
+
+    @Test
+    void registersTheSecurityFilterOnlyForActiveHttpTransports() {
+        var runner = new WebApplicationContextRunner().withUserConfiguration(McpConfiguration.HttpTransports.class);
+        for (String property : List.of("spring.ai.mcp.server.enabled=false", "spring.ai.mcp.server.stdio=true")) {
+            runner.withPropertyValues(property).run(context -> {
+                assertThat(context).hasNotFailed().doesNotHaveBean("mcpHttpSecurity");
+            });
+        }
+    }
+
+    @Test
+    void requiresAnUnambiguousLoopbackHost() throws Exception {
+        var filter = new McpHttpSecurityFilter();
+        var headers = List.of(List.<String>of(), List.of(""), List.of("example.test"),
+                List.of("127.0.0.1.example.test"), List.of("localhost.example.test"), List.of("192.168.1.5"),
+                List.of("localhost:"), List.of("localhost:65536"), List.of("::1"),
+                List.of("127.0.0.1", "localhost"));
+        for (var values : headers) {
+            var request = new MockHttpServletRequest("DELETE", "/mcp");
+            values.forEach(value -> request.addHeader("Host", value));
+            var response = new MockHttpServletResponse();
+            filter.doFilter(request, response, (req, res) -> { throw new AssertionError("Rejected request reached MCP"); });
+            assertThat(response.getStatus()).as("Host %s", values).isEqualTo(403);
+        }
+        for (String host : List.of("127.0.0.1", "LOCALHOST:8080", "[::1]", "[::1]:8080")) {
+            var request = new MockHttpServletRequest("DELETE", "/mcp");
+            request.addHeader("Host", host);
+            var response = new MockHttpServletResponse();
+            filter.doFilter(request, response, (req, res) -> response.setStatus(204));
+            assertThat(response.getStatus()).as("Host %s", host).isEqualTo(204);
+        }
+    }
+
+    @Test
+    void rejectsOversizedFixedLengthAndChunkedBodiesAndBatches() throws Exception {
+        try (var client = HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1).build()) {
+            var bytes = " ".repeat(4097).getBytes(StandardCharsets.UTF_8);
+            for (var body : List.of(HttpRequest.BodyPublishers.ofByteArray(bytes),
+                    HttpRequest.BodyPublishers.ofInputStream(() -> new ByteArrayInputStream(bytes)))) {
+                var request = request("/mcp").header("Content-Type", "application/json").POST(body).build();
+                assertThat(client.send(request, HttpResponse.BodyHandlers.discarding()).statusCode()).isEqualTo(413);
+            }
+            var batch = post(client, null, List.of(Map.of(), Map.of(), Map.of(), Map.of()));
+            assertThat(batch.statusCode()).isEqualTo(400);
+            assertThat(json.readTree(batch.body()).at("/error/message").asText()).isEqualTo("Batch size limit exceeded");
+        }
+    }
+
+    @Test
+    void sdkSynchronousToolsUseTheSameDeadline() throws Exception {
+        var release = new CountDownLatch(1);
+        doAnswer(call -> {
+            release.await(7, TimeUnit.SECONDS);
+            return List.of();
+        }).when(repository).documents();
+        var specification = toolset.tools().stream().filter(tool -> LIST.equals(tool.tool().name())).findFirst().orElseThrow();
+        try {
+            var result = CompletableFuture.supplyAsync(() -> specification.call().apply(null, Map.of()))
+                    .get(5, TimeUnit.SECONDS);
+            assertThat(result.isError()).isTrue();
+            var content = (McpSchema.TextContent) result.content().getFirst();
+            assertThat(json.readTree(content.text()).at("/error/code").asText()).isEqualTo("REQUEST_TIMEOUT");
+        } finally {
+            release.countDown();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"notification", "delete", "deadline"})
+    void boundsConcurrencyAndPropagatesCancellation(String reason) throws Exception {
+        try (var client = HttpClient.newHttpClient()) {
+            String session = initialize(client);
+            var entered = new CountDownLatch(1);
+            var release = new CountDownLatch(1);
+            doAnswer(call -> {
+                entered.countDown();
+                release.await(7, TimeUnit.SECONDS);
+                return List.of();
+            }).doCallRealMethod().when(repository).documents();
+            var first = client.sendAsync(request("/mcp").header("Content-Type", "application/json")
+                            .header("Mcp-Session-Id", session).POST(HttpRequest.BodyPublishers.ofString(
+                                    json.writeValueAsString(frame(11, "tools/call", Map.of("name", LIST))))).build(),
+                    HttpResponse.BodyHandlers.ofString());
+            try {
+                assertThat(entered.await(5, TimeUnit.SECONDS)).isTrue();
+                var busy = post(client, session, frame(12, "tools/call", Map.of("name", LIST)));
+                assertThat(busy.statusCode()).isEqualTo(429);
+                assertThat(busy.headers().firstValue("Retry-After")).contains("1");
+                if (reason.equals("notification")) {
+                    var cancel = Map.of("jsonrpc", "2.0", "method", "notifications/cancelled",
+                            "params", Map.of("requestId", 11));
+                    assertThat(post(client, session, cancel).statusCode()).isEqualTo(202);
+                } else if (reason.equals("delete")) {
+                    assertThat(send(client, session, "DELETE", null, null).statusCode()).isEqualTo(204);
+                }
+                var response = first.get(5, TimeUnit.SECONDS);
+                assertThat(response.statusCode()).isEqualTo(200);
+                assertThat(payload(json.readTree(response.body()).path("result"), true).at("/error/code").asText())
+                        .isEqualTo(reason.equals("deadline") ? "REQUEST_TIMEOUT" : "REQUEST_CANCELLED");
+                if (!reason.equals("delete")) {
+                    assertThat(post(client, session, frame(13, "tools/call", Map.of("name", LIST))).statusCode()).isEqualTo(200);
+                }
+            } finally {
+                release.countDown();
+                send(client, session, "DELETE", null, null);
+            }
         }
     }
 
@@ -291,13 +460,27 @@ class McpServerDualModeTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"profile", "environment", "argument"})
+    @ValueSource(strings = {"profile", "environment", "argument", "external-yaml", "profile-group"})
     void stdioProcessStaysAliveWithOpenStdinAndExitsCleanlyOnEof(String mode, @TempDir Path temp) throws Exception {
         var launcher = Path.of(System.getProperty("java.home"), "bin", "java");
         var command = new java.util.ArrayList<>(List.of(launcher.toString(), "-cp", launchClasspath(temp).toString(),
                 RagWorkbenchApplication.class.getName(), "--rag.mode=mock", "--rag.seed-demo=true"));
         if (mode.equals("profile")) command.add("--spring.profiles.active=mcp-stdio");
         if (mode.equals("argument")) command.add("--spring.ai.mcp.server.stdio=true");
+        if (mode.equals("external-yaml")) {
+            var config = Files.writeString(temp.resolve("stdio.yml"), """
+                    spring:
+                      ai:
+                        mcp:
+                          server:
+                            stdio: true
+                    """);
+            command.add("--spring.config.additional-location=" + config.toUri().toASCIIString());
+        }
+        if (mode.equals("profile-group")) {
+            command.add("--spring.profiles.group.ops=mcp-stdio");
+            command.add("--spring.profiles.active=ops");
+        }
         var builder = new ProcessBuilder(command);
         builder.environment().remove("RAG_CONSOLE_TARGET");
         builder.environment().remove("RAG_LOG_TARGET");
@@ -391,9 +574,27 @@ class McpServerDualModeTest {
     }
 
     private JsonNode callFrame(HttpClient client, String name, Object args) throws Exception {
-        var response = post(client, null, frame(1, "tools/call", Map.of("name", name, "arguments", args)));
+        String session = initialize(client);
+        try {
+            var response = post(client, session, frame(2, "tools/call", Map.of("name", name, "arguments", args)));
+            assertThat(response.statusCode()).isEqualTo(200);
+            return json.readTree(response.body()).path("result");
+        } finally {
+            assertThat(send(client, session, "DELETE", null, null).statusCode()).isEqualTo(204);
+        }
+    }
+
+    private String initialize(HttpClient client) throws Exception {
+        var response = post(client, null, frame(1, "initialize", Map.of()));
         assertThat(response.statusCode()).isEqualTo(200);
-        return json.readTree(response.body()).path("result");
+        var session = response.headers().firstValue("Mcp-Session-Id").orElseThrow();
+        finishInitialization(client, session);
+        return session;
+    }
+
+    private void finishInitialization(HttpClient client, String session) throws Exception {
+        assertThat(post(client, session, Map.of("jsonrpc", "2.0", "method", "notifications/initialized"))
+                .statusCode()).isEqualTo(202);
     }
 
     private JsonNode payload(JsonNode result, boolean error) throws Exception {
@@ -415,13 +616,16 @@ class McpServerDualModeTest {
     }
 
     private HttpResponse<String> send(HttpClient client, String session, String method, String payload, String accept) throws Exception {
-        var request = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + "/mcp"))
-                .timeout(Duration.ofSeconds(10)).header("Content-Type", "application/json");
+        var request = request("/mcp").header("Content-Type", "application/json");
         if (session != null) request.header("Mcp-Session-Id", session);
         if (accept != null) request.header("Accept", accept);
         return client.send(request.method(method, payload == null ? HttpRequest.BodyPublishers.noBody()
                         : HttpRequest.BodyPublishers.ofString(payload)).build(),
                 HttpResponse.BodyHandlers.ofString());
+    }
+
+    private HttpRequest.Builder request(String endpoint) {
+        return HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + endpoint)).timeout(Duration.ofSeconds(10));
     }
 
     private void assertTools(JsonNode tools) {

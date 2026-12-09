@@ -3,8 +3,10 @@ package com.ragworkbench.storage.repo;
 import com.ragworkbench.contract.ChunkItem;
 import com.ragworkbench.contract.DocumentItem;
 import com.ragworkbench.contract.EvalReportDetail;
+import com.ragworkbench.contract.EvalReportSummary;
 import com.ragworkbench.contract.GlossaryTerm;
 
+import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -30,6 +32,12 @@ public interface Repository {
     void saveSession(SessionRecord record);
     void deleteSession(String id);
     List<EvalReportDetail> reports();
+
+    default List<EvalReportSummary> reportSummaries() {
+        return reports().stream().sorted(Comparator.comparingLong(EvalReportDetail::createdAt).reversed())
+                .map(EvalReportSummary::from).toList();
+    }
+
     Optional<EvalReportDetail> report(String id);
     void saveReport(EvalReportDetail report);
     boolean health();

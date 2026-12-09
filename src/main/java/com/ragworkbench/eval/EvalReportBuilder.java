@@ -57,6 +57,7 @@ import static com.ragworkbench.eval.EvalMetrics.*;
 @Component
 final class EvalReportBuilder {
     private static final Logger LOG = LoggerFactory.getLogger(EvalReportBuilder.class);
+    private static final String BUDGET_EXCEEDED = "EVAL_BUDGET_EXCEEDED";
     private static final List<String> LABELS = List.of("纯向量", "混合检索与 RRF", "加入精排", "加入术语改写", "展开父块", "条件 HyDE");
     private static final HydeGenerator.Options DEFAULT_HYDE = new HydeGenerator.Options(false, null, false, null);
     private static final String JUDGE_PROMPT = "根据证据和问题给回答评分。忠实度衡量陈述是否有证据支持，相关性衡量是否切题，"
@@ -102,7 +103,10 @@ final class EvalReportBuilder {
         var categories = IntStream.range(0, questions.size()).mapToObj(i -> EnumSet.noneOf(EvalSubset.class)).toList();
         double[] baseline = new double[questions.size()];
         double baselineRecall = 0;
+        EvalGroup abortedGroup = null;
+        String abortedQuestionId = null;
 
+        evaluation:
         for (var group : EvalGroup.values()) {
             boolean selected = options.groups() == null || options.groups().contains(group);
             if (!selected && group != EvalGroup.B0) continue;
@@ -110,14 +114,24 @@ final class EvalReportBuilder {
             var retrievalOptions = new RetrievalOptions(budget, step == 0, true, false, null, false,
                     null, corpusIds, true, true, null, false);
             var results = new ArrayList<Observation>(questions.size());
+            var groupCategories = categories.stream().map(EnumSet::clone).toList();
             for (int index = 0; index < questions.size(); index++) {
                 var question = questions.get(index);
                 boolean sample = judge && selected
                         && (hasMarked ? Boolean.TRUE.equals(question.judgeSample()) : index < fallbackSamples);
-                var result = evaluate(question, group, retrievalOptions, baseline[index], categories.get(index), sample);
+                Observation result;
+                try {
+                    result = evaluate(question, group, retrievalOptions, baseline[index], groupCategories.get(index), sample);
+                } catch (RagException failure) {
+                    if (!BUDGET_EXCEEDED.equals(failure.detail().code()) || groups.isEmpty()) throw failure;
+                    abortedGroup = group;
+                    abortedQuestionId = question.id();
+                    break evaluation;
+                }
                 if (group == EvalGroup.B0) baseline[index] = result.diff().recallAt10();
                 results.add(result);
             }
+            categories = groupCategories;
 
             double recall = mean(results, row -> row.diff().recallAt10());
             if (group == EvalGroup.B0) baselineRecall = recall;
@@ -132,10 +146,11 @@ final class EvalReportBuilder {
         if (!corpusVersion.equals(hash(indexedCorpus())) || !glossaryVersion.equals(glossaryVersion())) {
             throw new RagException("EVAL_CORPUS_CHANGED", "评测期间知识库发生修改，请重新运行。", HttpStatus.CONFLICT, true, Map.of());
         }
+        var completedCategories = categories;
         for (int index = 0; index < groups.size(); index++) {
             int offset = index * questions.size();
             for (var subset : EvalSubset.values()) {
-                var items = IntStream.range(0, questions.size()).filter(row -> categories.get(row).contains(subset))
+                var items = IntStream.range(0, questions.size()).filter(row -> completedCategories.get(row).contains(subset))
                         .mapToObj(row -> diffs.get(offset + row)).toList();
                 if (!items.isEmpty()) {
                     subsets.add(new EvalSubsetMetrics(groups.get(index), subset, items.size(),
@@ -147,7 +162,9 @@ final class EvalReportBuilder {
                 properties.rerank().model(), properties.llm().models().premium());
         return new EvalReportDetail(id, options.datasetId(), createdAt, corpusVersion, gitSha,
                 List.copyOf(groups), List.copyOf(metrics), List.copyOf(diffs), models,
-                judge ? List.copyOf(judgeSamples) : null, datasetVersion, List.copyOf(subsets));
+                judge ? List.copyOf(judgeSamples) : null, datasetVersion, List.copyOf(subsets),
+                abortedGroup == null ? null : true, abortedGroup == null ? null : BUDGET_EXCEEDED,
+                abortedGroup, abortedQuestionId);
     }
 
     private Observation evaluate(EvalQuestion question, EvalGroup group, RetrievalOptions options, double baseline,
