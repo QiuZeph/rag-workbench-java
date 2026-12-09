@@ -17,6 +17,8 @@ import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.Map;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.TimeoutException;
 import java.util.function.Supplier;
 
 public final class ProviderHttp {
@@ -87,7 +89,24 @@ public final class ProviderHttp {
     }
 
     static <T> T exchange(Transport transport, HttpRequest request, BodyReader<T> reader) {
-        try (var response = transport.send(request)) {
+        var cancel = new CancellationToken();
+        try {
+            return cancel.within(request.timeout().orElse(Duration.ofSeconds(30)).toMillis(),
+                    () -> exchangeOnce(transport, request, reader, cancel));
+        } catch (TimeoutException e) {
+            cancel.expire();
+            throw error("PROVIDER_TIMEOUT", "模型服务请求超时。", HttpStatus.GATEWAY_TIMEOUT, true);
+        } catch (CancellationException e) {
+            cancel.cancel();
+            throw error("PROVIDER_INTERRUPTED", "模型请求已中断。", HttpStatus.SERVICE_UNAVAILABLE, false);
+        } finally {
+            cancel.cancel();
+        }
+    }
+
+    private static <T> T exchangeOnce(Transport transport, HttpRequest request, BodyReader<T> reader,
+                                      CancellationToken cancel) {
+        try (var response = transport.send(request); var ignored = cancel.onCancel(() -> closeQuietly(response))) {
             int code = response.status();
             if (code < 200 || code >= 300) {
                 throw error("PROVIDER_HTTP_ERROR", "模型服务请求失败。", HttpStatus.BAD_GATEWAY,
@@ -99,6 +118,14 @@ public final class ProviderHttp {
             throw error("PROVIDER_INTERRUPTED", "模型请求已中断。", HttpStatus.SERVICE_UNAVAILABLE, false);
         } catch (IOException e) {
             throw error("PROVIDER_IO_ERROR", "无法读取模型服务响应。", HttpStatus.BAD_GATEWAY, true);
+        }
+    }
+
+    private static void closeQuietly(Response response) {
+        try {
+            response.close();
+        } catch (IOException ignored) {
+            // The exchange already ended due to cancellation or timeout.
         }
     }
 

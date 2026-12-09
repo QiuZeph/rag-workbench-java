@@ -31,7 +31,6 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
-import java.util.concurrent.Semaphore;
 
 @RestController
 @RequestMapping("/mcp")
@@ -49,7 +48,6 @@ final class McpStreamableHttpController {
     private final McpServerProperties properties;
     private final McpHttpProperties limits;
     private final McpRequestDeadline deadlines;
-    private final Semaphore toolCalls;
     private final LinkedHashMap<String, Session> sessions = new LinkedHashMap<>();
 
     McpStreamableHttpController(McpWireFormat wire, RagMcpToolset toolset, McpServerProperties properties,
@@ -59,7 +57,6 @@ final class McpStreamableHttpController {
         this.properties = properties;
         this.limits = limits;
         this.deadlines = deadlines;
-        this.toolCalls = new Semaphore(limits.maxConcurrentCalls());
     }
 
     @PostMapping
@@ -162,7 +159,7 @@ final class McpStreamableHttpController {
                 case "tools/list" -> responses.add(success(id,
                         Map.of("tools", toolset.tools().stream().map(SyncToolSpecification::tool).toList())));
                 case "tools/call" -> {
-                    if (!toolCalls.tryAcquire()) {
+                    if (!toolset.tryAcquireCall()) {
                         return ResponseEntity.status(HttpStatus.TOO_MANY_REQUESTS).header(HttpHeaders.RETRY_AFTER, "1").build();
                     }
                     try {
@@ -179,7 +176,7 @@ final class McpStreamableHttpController {
                             session.finish(id);
                         }
                     } finally {
-                        toolCalls.release();
+                        toolset.releaseCall();
                     }
                 }
                 default -> responses.add(error(id, -32601, "Method not found"));

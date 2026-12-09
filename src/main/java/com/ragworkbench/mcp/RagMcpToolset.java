@@ -31,6 +31,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.CancellationException;
+import java.util.concurrent.Semaphore;
 import java.util.function.BiFunction;
 import java.util.stream.Stream;
 
@@ -51,15 +52,17 @@ public final class RagMcpToolset {
     private final ChatService chat;
     private final Repository repository;
     private final McpRequestDeadline deadlines;
+    private final Semaphore toolCalls;
     private final List<RegisteredTool> tools;
 
     RagMcpToolset(ObjectMapper json, HybridRetrievalService retrieval, ChatService chat, Repository repository,
-                  McpRequestDeadline deadlines) {
+                  McpRequestDeadline deadlines, McpHttpProperties limits) {
         this.json = json;
         this.retrieval = retrieval;
         this.chat = chat;
         this.repository = repository;
         this.deadlines = deadlines;
+        this.toolCalls = new Semaphore(limits.maxConcurrentCalls());
 
         var search = retrievalSchema();
         search.put("query", TEXT);
@@ -82,6 +85,14 @@ public final class RagMcpToolset {
 
     List<SyncToolSpecification> tools() {
         return tools.stream().map(RegisteredTool::specification).toList();
+    }
+
+    boolean tryAcquireCall() {
+        return toolCalls.tryAcquire();
+    }
+
+    void releaseCall() {
+        toolCalls.release();
     }
 
     boolean hasTool(String name) {
@@ -108,9 +119,14 @@ public final class RagMcpToolset {
         var schema = new JsonSchema("object", Map.copyOf(fields), required, false, null, null);
         var specification = new SyncToolSpecification(new Tool(name, description + " " + ACCESS_DESCRIPTION, schema),
                 (exchange, arguments) -> {
+                    if (!tryAcquireCall()) {
+                        return error("RATE_LIMIT_EXCEEDED", "工具并发数已达上限。", true);
+                    }
                     var cancel = new CancellationToken();
                     try (var deadline = deadlines.arm(cancel)) {
                         return invoke(schema.properties(), handler, arguments, cancel);
+                    } finally {
+                        releaseCall();
                     }
                 });
         return new RegisteredTool(specification, schema.properties(), handler);
