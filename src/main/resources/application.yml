@@ -162,6 +162,16 @@ rag:
     prefetch-top-k: ${RAG_AGENTIC_PREFETCH_TOP_K:6}
     research-top-k: ${RAG_AGENTIC_RESEARCH_TOP_K:5}
     snippet-full-load-threshold: ${RAG_AGENTIC_SNIPPET_FULL_LOAD_THRESHOLD:480}
+    max-evidence-pool-size: ${RAG_AGENTIC_MAX_EVIDENCE_POOL_SIZE:48}
+    draft-view-cap: ${RAG_AGENTIC_DRAFT_VIEW_CAP:16}
+    sca-view-cap: ${RAG_AGENTIC_SCA_VIEW_CAP:20}
+    answer-cite-cap: ${RAG_AGENTIC_ANSWER_CITE_CAP:12}
+    answer-table-cap: ${RAG_AGENTIC_ANSWER_TABLE_CAP:4}
+    compression-enabled: ${RAG_AGENTIC_COMPRESSION_ENABLED:true}
+    compression-min-chars: ${RAG_AGENTIC_COMPRESSION_MIN_CHARS:500}
+    compression-window-radius: ${RAG_AGENTIC_COMPRESSION_WINDOW_RADIUS:2}
+    compression-max-chars-per-entry: ${RAG_AGENTIC_COMPRESSION_MAX_CHARS:900}
+    max-no-progress-rounds: ${RAG_AGENTIC_MAX_NO_PROGRESS_ROUNDS:2}
   review:
     default-mode: ${RAG_REVIEW_DEFAULT_MODE:on_risk}
     forced-manual-departments: ${RAG_REVIEW_FORCED_MANUAL_DEPARTMENTS:finance,legal}

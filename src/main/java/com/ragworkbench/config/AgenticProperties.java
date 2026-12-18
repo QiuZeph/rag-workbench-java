@@ -22,10 +22,29 @@ public record AgenticProperties(
         @DefaultValue("1") @Min(0) @Max(3) int maxTransientRetries,
         @DefaultValue("6") @Min(1) @Max(20) int prefetchTopK,
         @DefaultValue("5") @Min(1) @Max(20) int researchTopK,
-        @DefaultValue("480") @Min(64) @Max(10000) int snippetFullLoadThreshold
+        @DefaultValue("480") @Min(64) @Max(10000) int snippetFullLoadThreshold,
+        @DefaultValue("48") @Min(4) @Max(200) int maxEvidencePoolSize,
+        @DefaultValue("16") @Min(2) @Max(100) int draftViewCap,
+        @DefaultValue("20") @Min(2) @Max(100) int scaViewCap,
+        @DefaultValue("12") @Min(2) @Max(50) int answerCiteCap,
+        @DefaultValue("4") @Min(0) @Max(20) int answerTableCap,
+        @DefaultValue("true") boolean compressionEnabled,
+        @DefaultValue("500") @Min(100) @Max(10000) int compressionMinChars,
+        @DefaultValue("2") @Min(0) @Max(5) int compressionWindowRadius,
+        @DefaultValue("900") @Min(160) @Max(10000) int compressionMaxCharsPerEntry,
+        @DefaultValue("2") @Min(1) @Max(5) int maxNoProgressRounds
 ) {
     @ConstructorBinding
     public AgenticProperties {}
+
+    public AgenticProperties(
+            boolean enabled, int maxSubQuestions, int maxRounds, int maxConcurrency,
+            int maxRetrievals, long timeoutMs, int maxTotalTokens, int reservedAnswerTokens,
+            int maxTransientRetries, int prefetchTopK, int researchTopK, int snippetFullLoadThreshold) {
+        this(enabled, maxSubQuestions, maxRounds, maxConcurrency, maxRetrievals, timeoutMs,
+                maxTotalTokens, reservedAnswerTokens, maxTransientRetries, prefetchTopK, researchTopK,
+                snippetFullLoadThreshold, 48, 16, 20, 12, 4, true, 500, 2, 900, 2);
+    }
 
     public static AgenticProperties defaults() {
         return new AgenticProperties(true, 6, 3, 3, 12, 60_000L, 32_000, 4_000, 1, 6, 5, 480);

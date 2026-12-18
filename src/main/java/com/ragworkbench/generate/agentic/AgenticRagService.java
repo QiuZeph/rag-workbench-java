@@ -112,6 +112,7 @@ public class AgenticRagService {
                     "已完成首轮有界混合预检索", null);
 
             // Iterative Research -> Draft -> SCA -> conditional Rewrite loop
+            boolean skipDraftAndScaThisRound = false;
             for (int round = 1; round <= properties.maxRounds(); round++) {
                 cancel.throwIfCancelled();
                 state.round(round);
@@ -122,28 +123,45 @@ public class AgenticRagService {
 
                 // Stage 4: Research
                 long researchStart = System.nanoTime();
-                runResearchRound(state, budget, bypassCache, online, cancel);
+                int researchAdded = runResearchRound(state, budget, bypassCache, online, cancel);
                 recordStage(progressSink, state, "research", round, elapsedMs(researchStart),
                         "已完成第 " + round + " 轮槽位调研与证据核验", null);
 
-                // Stage 5: Draft
-                long draftStart = System.nanoTime();
-                runDraft(state, budget, online, cancel);
-                recordStage(progressSink, state, "draft", round, elapsedMs(draftStart),
-                        "已生成内部结构化断言并校验授权证据", null);
+                boolean runEvaluation = !skipDraftAndScaThisRound || researchAdded > 0;
+                skipDraftAndScaThisRound = false;
+                if (runEvaluation) {
+                    int prevCovered = state.coveredSlots();
+                    String prevScaViewId = state.lastScaViewId();
 
-                // Stage 6: SCA
-                long scaStart = System.nanoTime();
-                runSca(state, budget, online, cancel);
-                boolean allCovered = allRequiredSupported(state);
-                recordStage(progressSink, state, "sca", round, elapsedMs(scaStart),
-                        allCovered ? "全部必需槽位已获充分支持" : "已评估槽位覆盖与证据冲突",
-                        allCovered ? "all_slots_supported" : null);
+                    // Stage 5: Draft
+                    long draftStart = System.nanoTime();
+                    runDraft(state, budget, online, cancel);
+                    recordStage(progressSink, state, "draft", round, elapsedMs(draftStart),
+                            "已生成内部结构化断言并校验授权证据", null);
 
-                if (allCovered) {
-                    state.terminationReason("all_slots_supported");
-                    break;
+                    // Stage 6: SCA
+                    long scaStart = System.nanoTime();
+                    String currentScaViewId = runSca(state, budget, online, cancel);
+                    boolean allCovered = allRequiredSupported(state);
+                    recordStage(progressSink, state, "sca", round, elapsedMs(scaStart),
+                            allCovered ? "全部必需槽位已获充分支持" : "已评估槽位覆盖与证据冲突",
+                            allCovered ? "all_slots_supported" : null);
+
+                    if (allCovered) {
+                        state.terminationReason("all_slots_supported");
+                        break;
+                    }
+                    if (state.coveredSlots() > prevCovered) {
+                        state.resetNoProgressRounds();
+                    } else if (round >= 2 && prevScaViewId != null && prevScaViewId.equals(currentScaViewId)) {
+                        int stale = state.incrementNoProgressRounds();
+                        if (stale >= properties.maxNoProgressRounds()) {
+                            state.terminationReason("sca_view_unchanged_no_progress");
+                            break;
+                        }
+                    }
                 }
+
                 if (round >= properties.maxRounds()) {
                     state.terminationReason("max_rounds_reached");
                     break;
@@ -157,13 +175,37 @@ public class AgenticRagService {
                     break;
                 }
 
-                // Stage 7: Conditional Rewrite
+                // Stage 7: Conditional Rewrite with substantive progress & anti-loop governance
                 long rewriteStart = System.nanoTime();
-                boolean added = runRewrite(state, budget, bypassCache, online, cancel);
+                var rewriteOutcome = runRewrite(state, budget, bypassCache, online, cancel);
+                boolean shouldContinue;
+                if (rewriteOutcome.duplicateOnly()) {
+                    state.terminationReason("duplicate_queries");
+                    shouldContinue = false;
+                } else if (rewriteOutcome.newMissingSlotLinks() > 0) {
+                    state.resetNoProgressRounds();
+                    shouldContinue = true;
+                } else {
+                    int stale = state.incrementNoProgressRounds();
+                    if (stale >= properties.maxNoProgressRounds()) {
+                        state.terminationReason(rewriteOutcome.newPoolEntries() == 0
+                                ? "no_new_evidence" : "no_substantive_progress");
+                        shouldContinue = false;
+                    } else {
+                        // Do not prematurely abort on a single unproductive round while retry headroom remains;
+                        // skip redundant Draft/SCA if the evidence pool view did not change at all.
+                        skipDraftAndScaThisRound = rewriteOutcome.newPoolEntries() == 0;
+                        shouldContinue = true;
+                    }
+                }
                 recordStage(progressSink, state, "rewrite", round, elapsedMs(rewriteStart),
-                        added ? "已针对缺口改写查询并补充新证据" : "改写未获得新增有效证据，停止迭代",
-                        added ? null : state.terminationReason());
-                if (!added) {
+                        shouldContinue
+                                ? (rewriteOutcome.newMissingSlotLinks() > 0
+                                        ? "已针对缺口改写查询并补充新证据"
+                                        : "本轮改写未命中缺失槽位，将尝试新改写角度")
+                                : "连续无实质进展或无新查词，提前停止迭代",
+                        shouldContinue ? null : state.terminationReason());
+                if (!shouldContinue) {
                     break;
                 }
             }
@@ -309,7 +351,7 @@ public class AgenticRagService {
         mergeBatchIntoPool(state, batch, perSlotQuota, cancel);
     }
 
-    private void runResearchRound(AgenticState state, AgenticBudget budget, Boolean bypassCache, boolean online, CancellationToken cancel) {
+    private int runResearchRound(AgenticState state, AgenticBudget budget, Boolean bypassCache, boolean online, CancellationToken cancel) {
         // Re-verify existing evidence pool and purge any revoked/upgraded documents.
         purgeUnauthorizedEvidence(state, cancel);
         // First map already pooled authorized hits to slots so we reuse prefetch/previous round hits.
@@ -328,11 +370,12 @@ public class AgenticRagService {
                 }
             }
         }
-        if (tasks.isEmpty()) return;
+        if (tasks.isEmpty()) return 0;
 
         var batch = executeRetrievalBatch(state, tasks, budget, bypassCache, online, cancel);
-        mergeBatchIntoPool(state, batch, properties.researchTopK(), cancel);
+        var merged = mergeBatchIntoPool(state, batch, properties.researchTopK(), cancel);
         mapPooledEvidenceToSlots(state);
+        return merged.newPoolEntries() + merged.newMissingSlotLinks();
     }
 
     private void runDraft(AgenticState state, AgenticBudget budget, boolean online, CancellationToken cancel) {
@@ -356,14 +399,20 @@ public class AgenticRagService {
                 "required", s.required(),
                 "candidateEvidenceIds", List.copyOf(s.evidenceIds())
         )).toList();
-        var evidenceViews = state.evidencePool().values().stream().map(e -> Map.of(
-                "evidenceId", e.evidenceId(),
-                "docId", e.hit().docId(),
-                "docName", e.hit().docName(),
-                "docVersion", Objects.requireNonNullElse(e.hit().docVersion(), 1),
-                "headingPath", e.hit().headingPath(),
-                "content", clip(e.content(), 700)
-        )).toList();
+        var draftSelected = EvidenceViewSelector.selectDraftView(state, properties);
+        var evidenceViews = draftSelected.stream().map(e -> {
+            var compressed = ContextWindowCompressor.compress(e, EvidenceViewSelector.focusQueriesForEntry(state, e),
+                    properties, properties.compressionMaxCharsPerEntry());
+            state.recordCompression(compressed);
+            return Map.<String, Object>of(
+                    "evidenceId", e.evidenceId(),
+                    "docId", e.hit().docId(),
+                    "docName", e.hit().docName(),
+                    "docVersion", Objects.requireNonNullElse(e.hit().docVersion(), 1),
+                    "headingPath", e.hit().headingPath(),
+                    "slotIds", List.copyOf(e.slotIds()),
+                    "content", compressed.text());
+        }).toList();
 
         String systemPrompt = """
                 你是证据核验草稿生成器。请仅根据提供的授权证据为每个槽位生成内部结构化断言。
@@ -454,6 +503,17 @@ public class AgenticRagService {
 
             state.claims().clear();
             state.claims().addAll(validatedClaims);
+            // Synchronize Evidence <-> Claim links in the full Evidence Pool.
+            state.evidencePool().values().forEach(EvidenceEntry::clearClaimIds);
+            for (var claim : validatedClaims) {
+                for (String eid : claim.evidenceIds()) {
+                    var entry = state.evidencePool().get(eid);
+                    if (entry != null) {
+                        entry.addClaimId(claim.claimId());
+                        entry.addSlotId(claim.slotId());
+                    }
+                }
+            }
             state.gaps().clear();
             state.gaps().addAll(validatedGaps);
             return true;
@@ -462,8 +522,10 @@ public class AgenticRagService {
         }
     }
 
-    private void runSca(AgenticState state, AgenticBudget budget, boolean online, CancellationToken cancel) {
+    private String runSca(AgenticState state, AgenticBudget budget, boolean online, CancellationToken cancel) {
         purgeUnauthorizedEvidence(state, cancel);
+        var scaView = EvidenceViewSelector.selectScaView(state, properties);
+        String viewId = scaView.viewId();
 
         // 1. Deterministic SCA per slot (never trust model self-reported sufficiency blindly).
         var deterministic = new LinkedHashMap<String, SlotStatus>();
@@ -485,7 +547,7 @@ public class AgenticRagService {
                 continue;
             }
 
-            // Verify actual lexical/n-gram support between claims and their cited authorized evidence.
+            // Verify actual lexical/n-gram support between claims and their cited authorized evidence (against FULL content).
             var groundedClaims = slotClaims.stream()
                     .filter(c -> c.evidenceIds().stream().anyMatch(eid -> isClaimSupportedByEvidence(c.conclusion(), state.evidencePool().get(eid))))
                     .toList();
@@ -505,17 +567,27 @@ public class AgenticRagService {
             }
         }
 
-        // 2. Optional semantic SCA check via LLM when budget permits and there are claims to verify.
+        // 2. Optional semantic SCA check via LLM using ranked + compressed SCA view (Storage != Review).
         var semantic = new LinkedHashMap<String, SlotStatus>();
         var semanticHints = new LinkedHashMap<String, String>();
         if (!state.claims().isEmpty() && !budget.isExhausted()) {
+            var scaEvidence = scaView.entries().stream().map(e -> {
+                var compressed = ContextWindowCompressor.compress(e, EvidenceViewSelector.focusQueriesForEntry(state, e),
+                        properties, properties.compressionMaxCharsPerEntry());
+                state.recordCompression(compressed);
+                return Map.<String, Object>of(
+                        "evidenceId", e.evidenceId(),
+                        "docName", e.hit().docName(),
+                        "slotIds", List.copyOf(e.slotIds()),
+                        "claimIds", List.copyOf(e.claimIds()),
+                        "content", compressed.text());
+            }).toList();
             var scaInput = Map.of(
                     "question", state.resolvedQuestion(),
                     "slots", state.slots().stream().map(s -> Map.of(
                             "slotId", s.slotId(), "factQuestion", s.factQuestion(), "deterministic", deterministic.get(s.slotId()).name())).toList(),
                     "claims", state.claims(),
-                    "evidence", state.evidencePool().values().stream().map(e -> Map.of(
-                            "evidenceId", e.evidenceId(), "docName", e.hit().docName(), "content", clip(e.content(), 500))).toList());
+                    "evidence", scaEvidence);
             String systemPrompt = """
                     你是充分性审查器（SCA）。请逐个槽位核验草稿断言是否被授权证据充分支持、是否满足原问题的所有条件约束、是否存在多来源冲突。
                     严格返回 JSON：{"slots":[{"slotId":"s1","status":"supported|missing|conflict","reason":"...","rewriteHint":"..."}]}""";
@@ -577,25 +649,47 @@ public class AgenticRagService {
         }
         state.gaps().clear();
         state.gaps().addAll(nextGaps);
+        String finalViewId = EvidenceViewSelector.selectScaView(state, properties).viewId();
+        state.lastScaViewId(finalViewId);
+        state.lastCoveredSlots(state.coveredSlots());
+        return finalViewId;
     }
 
-    private boolean runRewrite(AgenticState state, AgenticBudget budget, Boolean bypassCache, boolean online, CancellationToken cancel) {
+    private record RewriteOutcome(boolean duplicateOnly, int newPoolEntries, int newMissingSlotLinks) {}
+
+    private RewriteOutcome runRewrite(AgenticState state, AgenticBudget budget, Boolean bypassCache, boolean online, CancellationToken cancel) {
         var missingGaps = state.gaps().stream()
                 .filter(g -> g.kind() == GapKind.MISSING || g.kind() == GapKind.FAILED)
                 .toList();
         if (missingGaps.isEmpty()) {
             state.terminationReason("no_rewritable_gap");
-            return false;
+            return new RewriteOutcome(true, 0, 0);
         }
 
+        var missingFocus = new ArrayList<String>();
+        missingFocus.add(state.resolvedQuestion());
+        missingGaps.forEach(g -> {
+            if (g.rewriteHint() != null && !g.rewriteHint().isBlank()) missingFocus.add(g.rewriteHint());
+            if (g.reason() != null && !g.reason().isBlank()) missingFocus.add(g.reason());
+        });
+        var poolDigests = EvidenceViewSelector.selectDraftView(state, properties).stream().limit(8).map(e -> {
+            var compressed = ContextWindowCompressor.compress(e, missingFocus, properties, 240);
+            state.recordCompression(compressed);
+            return Map.<String, Object>of(
+                    "evidenceId", e.evidenceId(),
+                    "docName", e.hit().docName(),
+                    "excerpt", compressed.text());
+        }).toList();
+
         String systemPrompt = """
-                你是检索缺口改写器。针对仍缺证的槽位生成新的检索查询，必须保留原问题中的商品、日期、金额、否定等约束，避免重复已执行的查询。
+                你是检索缺口改写器。针对仍缺证的槽位生成新的检索查询，必须保留原问题中的商品、日期、金额、否定等约束，避免重复或高度同义复述已执行的查询。
                 严格返回 JSON：{"queries":[{"slotId":"s1","query":"..."}]}""";
         var payload = Map.of(
                 "question", state.resolvedQuestion(),
                 "gaps", missingGaps,
                 "executedQueries", List.copyOf(state.executedQueries()),
-                "poolHeads", state.evidencePool().values().stream().limit(8).map(e -> clip(e.content(), 120)).toList());
+                "attemptedQueries", List.copyOf(state.attemptedQueries()),
+                "poolDigests", poolDigests);
         String mockRewrite = buildMockRewriteJson(state, missingGaps);
 
         var rewriteTasks = new ArrayList<QueryTask>();
@@ -607,18 +701,26 @@ public class AgenticRagService {
                 JsonNode root = parseJsonLenient(raw);
                 if (root != null && root.path("queries").isArray()) {
                     var validSlots = state.slots().stream().collect(Collectors.toMap(Slot::slotId, s -> s));
-                    var seenNew = new HashSet<String>();
+                    var seenNew = new LinkedHashMap<String, QueryTask>();
                     for (JsonNode node : root.path("queries")) {
                         String sid = node.path("slotId").asText("").strip();
                         String query = node.path("query").asText("").strip();
                         String norm = normalizeQuery(query);
-                        if (!validSlots.containsKey(sid) || norm.isEmpty()
-                                || state.executedQueries().contains(norm) || !seenNew.add(norm)) {
+                        if (!validSlots.containsKey(sid) || norm.isEmpty() || isDuplicateOrNearDuplicateQuery(norm, state.executedQueries())) {
                             continue;
                         }
                         validSlots.get(sid).addQueryHint(query);
-                        rewriteTasks.add(new QueryTask(query, List.of(sid), properties.researchTopK()));
+                        var existingTask = seenNew.get(norm);
+                        if (existingTask == null) {
+                            seenNew.put(norm, new QueryTask(query, List.of(sid), properties.researchTopK()));
+                        } else {
+                            // Merge slotIds when multiple missing slots share the same rewritten query!
+                            var mergedSlots = new LinkedHashSet<>(existingTask.slotIds());
+                            mergedSlots.add(sid);
+                            seenNew.put(norm, new QueryTask(existingTask.query(), List.copyOf(mergedSlots), existingTask.topK()));
+                        }
                     }
+                    rewriteTasks.addAll(seenNew.values());
                 }
             }
         } catch (RuntimeException | IOException error) {
@@ -626,18 +728,13 @@ public class AgenticRagService {
         }
 
         if (rewriteTasks.isEmpty()) {
-            state.terminationReason("duplicate_queries");
-            return false;
+            return new RewriteOutcome(true, 0, 0);
         }
 
-        int beforePoolSize = state.evidencePool().size();
         var batch = executeRetrievalBatch(state, rewriteTasks, budget, bypassCache, online, cancel);
-        int added = mergeBatchIntoPool(state, batch, properties.researchTopK(), cancel);
-        if (added == 0 && state.evidencePool().size() <= beforePoolSize) {
-            state.terminationReason("no_new_evidence");
-            return false;
-        }
-        return true;
+        var merged = mergeBatchIntoPool(state, batch, properties.researchTopK(), cancel);
+        mapPooledEvidenceToSlots(state);
+        return new RewriteOutcome(false, merged.newPoolEntries(), merged.newMissingSlotLinks());
     }
 
     private AgenticOutcome runFinalAnswer(AgenticState state, AgenticBudget budget, Boolean enableSemanticVerify,
@@ -647,16 +744,13 @@ public class AgenticRagService {
         purgeUnauthorizedEvidence(state, cancel);
         verifyDependenciesAuthorized(state, cancel);
 
-        // Select ONLY surviving authorized evidence referenced by validated claims (or conflict claims).
+        // Select ONLY surviving authorized evidence prioritized by claim-cited -> conflict -> supporting table chunks.
         var survivingClaims = state.claims().stream()
                 .filter(c -> !c.evidenceIds().isEmpty() && c.evidenceIds().stream().allMatch(state.evidencePool()::containsKey))
                 .toList();
 
-        var orderedSourceIds = new LinkedHashSet<String>();
-        for (var claim : survivingClaims) {
-            orderedSourceIds.addAll(claim.evidenceIds());
-        }
-        if (orderedSourceIds.isEmpty()) {
+        var selectedEntries = EvidenceViewSelector.selectAnswerSources(state, survivingClaims, properties);
+        if (selectedEntries.isEmpty()) {
             // If no claim survived validation, refuse cleanly rather than fabricating from unverified pool.
             var gates = new Verification.Gates(GateResult.FAIL, GateResult.SKIPPED, GateResult.SKIPPED, GateResult.SKIPPED);
             String notice = state.failedSlots() > 0
@@ -671,22 +765,26 @@ public class AgenticRagService {
                     new ChatEvent.TimingsMs(retrieveTotalMs, 0, elapsedMs(genStart), elapsedMs(startNanos)));
         }
 
-        var finalSources = new ArrayList<RetrieveHit>();
+        var finalSources = new ArrayList<RetrieveHit>(selectedEntries.size());
+        var promptExcerpts = new ArrayList<String>(selectedEntries.size());
         var idToIndex = new LinkedHashMap<String, Integer>();
         int idx = 1;
-        for (String eid : orderedSourceIds) {
-            var entry = state.evidencePool().get(eid);
-            if (entry == null) continue;
+        for (var entry : selectedEntries) {
             var hit = entry.hit();
+            // Keep FULL unmodified chunk content & exact positions on RetrieveHit for AnswerVerifier and frontend highlighting.
             var fullHit = entry.content().equals(hit.snippet()) ? hit
                     : new RetrieveHit(hit.chunkId(), hit.docId(), hit.docName(), hit.docVersion(),
                     hit.kind(), entry.content(), hit.parentContent(), hit.positions(), hit.headingPath(), hit.scores());
             finalSources.add(fullHit);
-            idToIndex.put(eid, idx++);
+            var compressed = ContextWindowCompressor.compress(entry, EvidenceViewSelector.focusQueriesForEntry(state, entry),
+                    properties, Math.max(properties.compressionMaxCharsPerEntry(), 1200));
+            state.recordCompression(compressed);
+            promptExcerpts.add(compressed.text());
+            idToIndex.put(entry.evidenceId(), idx++);
         }
 
-        // Compose final answer consuming ONLY verified claims + their indexed visible sources.
-        String prompt = buildVerifiedAnswerPrompt(state, survivingClaims, finalSources, idToIndex, historySummary);
+        // Compose final answer consuming ONLY verified claims + their indexed visible sources (compressed prompt view, full hit provenance).
+        String prompt = buildVerifiedAnswerPrompt(state, survivingClaims, finalSources, promptExcerpts, idToIndex, historySummary);
         String mockAnswer = buildMockVerifiedAnswer(state, survivingClaims, idToIndex);
         String rawAnswer = mockAnswer;
         var messages = List.of(
@@ -775,8 +873,8 @@ public class AgenticRagService {
                                                      boolean online, CancellationToken cancel) {
         if (tasks.isEmpty()) return List.of();
         var results = new ArrayList<QueryOutcome>(tasks.size());
-        var toExecute = new ArrayList<QueryTask>();
-        var seenInBatch = new HashSet<String>();
+        // Merge duplicate normalized queries within the SAME batch so NO slotId association is ever dropped!
+        var mergedPending = new LinkedHashMap<String, QueryTask>();
 
         for (var task : tasks) {
             String norm = normalizeQuery(task.query());
@@ -786,13 +884,24 @@ public class AgenticRagService {
                 results.add(new QueryOutcome(task, syntheticDebug(task.query(), cachedHits), true, null));
                 continue;
             }
-            if (!seenInBatch.add(norm)) continue;
+            var existing = mergedPending.get(norm);
+            if (existing == null) {
+                mergedPending.put(norm, new QueryTask(task.query(), List.copyOf(new LinkedHashSet<>(task.slotIds())), task.topK()));
+            } else {
+                var unionSlots = new LinkedHashSet<>(existing.slotIds());
+                unionSlots.addAll(task.slotIds());
+                mergedPending.put(norm, new QueryTask(existing.query(), List.copyOf(unionSlots), Math.max(existing.topK(), task.topK())));
+            }
+        }
+
+        var toExecute = new ArrayList<QueryTask>(mergedPending.size());
+        for (var entry : mergedPending.entrySet()) {
             if (!budget.tryReserveRetrieval()) {
                 state.terminationReason("retrieval_budget_exhausted");
                 break;
             }
-            state.executedQueries().add(norm);
-            toExecute.add(task);
+            state.executedQueries().add(entry.getKey());
+            toExecute.add(entry.getValue());
         }
 
         if (toExecute.isEmpty()) return results;
@@ -882,10 +991,13 @@ public class AgenticRagService {
         return new QueryOutcome(task, null, false, lastError);
     }
 
-    private int mergeBatchIntoPool(AgenticState state, List<QueryOutcome> batch, int perQueryQuota, CancellationToken cancel) {
+    private record MergeResult(int newPoolEntries, int newMissingSlotLinks) {}
+
+    private MergeResult mergeBatchIntoPool(AgenticState state, List<QueryOutcome> batch, int perQueryQuota, CancellationToken cancel) {
         var currentDocs = currentDocuments(cancel);
         var slotMap = state.slots().stream().collect(Collectors.toMap(Slot::slotId, s -> s));
-        int addedCount = 0;
+        int newPoolEntries = 0;
+        int newMissingSlotLinks = 0;
 
         for (var outcome : batch) {
             if (outcome.failure() != null || outcome.result() == null) {
@@ -896,6 +1008,7 @@ public class AgenticRagService {
                         slot.note("子检索请求失败，未将该槽位误判为无证据。");
                     }
                 }
+                state.attemptedQueries().add(new AttemptedQuery(outcome.task().query(), state.round(), 0, 0));
                 continue;
             }
             var debug = outcome.result();
@@ -911,37 +1024,55 @@ public class AgenticRagService {
                 }
             }
 
+            int queryNewPool = 0;
+            int queryNewMissingLinks = 0;
             var verifiedHits = new ArrayList<RetrieveHit>();
             for (var hit : debug.finalTop().stream().limit(perQueryQuota).toList()) {
-                var verified = verifyAndNormalizeHit(hit, currentDocs, state.filters(), state.explicitDocIds(), cancel);
+                var verified = verifyAndNormalizeHit(hit, currentDocs, state.filters(), state.explicitDocIds(), state.round(), cancel);
                 if (verified == null) continue;
                 verifiedHits.add(verified.hit());
                 String eid = verified.evidenceId();
                 var existing = state.evidencePool().get(eid);
                 if (existing == null) {
-                    state.evidencePool().put(eid, verified);
-                    existing = verified;
-                    addedCount++;
+                    if (EvidenceViewSelector.admitIntoPool(state, verified, properties)) {
+                        existing = verified;
+                        newPoolEntries++;
+                        queryNewPool++;
+                    } else {
+                        continue; // Pool saturated by strictly higher-priority / protected entries
+                    }
                 }
                 existing.addSourceQuery(outcome.task().query());
                 for (String sid : outcome.task().slotIds()) {
                     existing.addSlotId(sid);
                     var slot = slotMap.get(sid);
                     if (slot != null) {
-                        if (!slot.evidenceIds().contains(eid)) addedCount++;
+                        boolean isNewLink = !slot.evidenceIds().contains(eid);
                         slot.addEvidenceId(eid);
+                        if (isNewLink && (slot.status() == SlotStatus.MISSING || slot.status() == SlotStatus.UNKNOWN
+                                || slot.status() == SlotStatus.FAILED)) {
+                            // Count substantive progress ONLY when the newly linked evidence actually matches the missing slot
+                            // (or has high retrieval relevance), preventing noise recall from resetting no-progress detection.
+                            double slotCov = RerankClient.termCoverage(slot.factQuestion(), existing.content());
+                            double finalScore = existing.hit().scores() == null ? 0.0 : existing.hit().scores().finalScore();
+                            if (slotCov >= 0.15 || finalScore >= 0.35) {
+                                newMissingSlotLinks++;
+                                queryNewMissingLinks++;
+                            }
+                        }
                         if (slot.status() == SlotStatus.FAILED) slot.status(SlotStatus.UNKNOWN);
                     }
                 }
             }
             state.queryResultCache().put(normalizeQuery(outcome.task().query()), List.copyOf(verifiedHits));
+            state.attemptedQueries().add(new AttemptedQuery(outcome.task().query(), state.round(), queryNewPool, queryNewMissingLinks));
         }
-        return addedCount;
+        return new MergeResult(newPoolEntries, newMissingSlotLinks);
     }
 
     private EvidenceEntry verifyAndNormalizeHit(RetrieveHit hit, Map<String, DocumentItem> currentDocs,
                                                 RetrievalFilters filters, List<String> explicitDocIds,
-                                                CancellationToken cancel) {
+                                                int round, CancellationToken cancel) {
         if (hit == null || hit.docId() == null || hit.chunkId() == null) return null;
         var doc = currentDocs.get(hit.docId());
         Integer resolvedVersion = hit.docVersion();
@@ -971,7 +1102,7 @@ public class AgenticRagService {
                 : new RetrieveHit(hit.chunkId(), hit.docId(), hit.docName(), resolvedVersion, hit.kind(),
                 fullContent, hit.parentContent(), hit.positions(), hit.headingPath(), hit.scores());
         String evidenceId = canonicalEvidenceId(hit.docId(), resolvedVersion, hit.chunkId());
-        return new EvidenceEntry(evidenceId, normalizedHit, fullContent);
+        return new EvidenceEntry(evidenceId, normalizedHit, fullContent, round);
     }
 
     private void mapPooledEvidenceToSlots(AgenticState state) {
@@ -1125,8 +1256,8 @@ public class AgenticRagService {
     }
 
     private String buildVerifiedAnswerPrompt(AgenticState state, List<DraftClaim> claims,
-                                             List<RetrieveHit> sources, Map<String, Integer> idToIndex,
-                                             String historySummary) {
+                                             List<RetrieveHit> sources, List<String> promptExcerpts,
+                                             Map<String, Integer> idToIndex, String historySummary) {
         var sb = new StringBuilder();
         sb.append("【用户问题】\n").append(state.resolvedQuestion()).append("\n\n");
         if (historySummary != null && !historySummary.isBlank()) {
@@ -1149,9 +1280,10 @@ public class AgenticRagService {
         sb.append("\n【已核实可见原文】\n");
         for (int i = 0; i < sources.size(); i++) {
             var hit = sources.get(i);
+            String body = i < promptExcerpts.size() ? promptExcerpts.get(i) : hit.snippet();
             sb.append("[").append(i + 1).append("] 《").append(hit.docName()).append("》v")
                     .append(Objects.requireNonNullElse(hit.docVersion(), 1)).append("\n")
-                    .append(hit.snippet()).append("\n\n");
+                    .append(body).append("\n\n");
         }
         return sb.toString();
     }
@@ -1334,7 +1466,27 @@ public class AgenticRagService {
                 state.terminationReason(),
                 state.degradedToBasic(),
                 state.degradeReason(),
-                List.copyOf(state.traces()));
+                List.copyOf(state.traces()),
+                state.compressionStats());
+    }
+
+    private static boolean isDuplicateOrNearDuplicateQuery(String normCandidate, Set<String> executedQueries) {
+        if (executedQueries.contains(normCandidate)) return true;
+        var candTokens = new HashSet<>(TextUtils.tokenize(normCandidate));
+        if (candTokens.isEmpty()) return true;
+        for (String prior : executedQueries) {
+            var priorTokens = new HashSet<>(TextUtils.tokenize(prior));
+            if (priorTokens.isEmpty()) continue;
+            int inter = 0;
+            for (String t : candTokens) {
+                if (priorTokens.contains(t)) inter++;
+            }
+            int union = candTokens.size() + priorTokens.size() - inter;
+            if (union > 0 && (double) inter / union >= 0.85) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static void rethrowNonDegradable(RuntimeException error, CancellationToken cancel) {

@@ -81,22 +81,33 @@ public final class AgenticModels {
         private final String evidenceId;
         private final RetrieveHit hit;
         private final String content;
+        private final int admittedRound;
         private final LinkedHashSet<String> sourceQueries = new LinkedHashSet<>();
         private final LinkedHashSet<String> slotIds = new LinkedHashSet<>();
+        private final LinkedHashSet<String> claimIds = new LinkedHashSet<>();
 
         public EvidenceEntry(String evidenceId, RetrieveHit hit, String content) {
+            this(evidenceId, hit, content, 0);
+        }
+
+        public EvidenceEntry(String evidenceId, RetrieveHit hit, String content, int admittedRound) {
             this.evidenceId = evidenceId;
             this.hit = hit;
             this.content = content;
+            this.admittedRound = admittedRound;
         }
 
         public String evidenceId() { return evidenceId; }
         public RetrieveHit hit() { return hit; }
         public String content() { return content; }
+        public int admittedRound() { return admittedRound; }
         public Set<String> sourceQueries() { return Set.copyOf(sourceQueries); }
         public Set<String> slotIds() { return Set.copyOf(slotIds); }
+        public Set<String> claimIds() { return Set.copyOf(claimIds); }
         public void addSourceQuery(String query) { if (query != null && !query.isBlank()) sourceQueries.add(query); }
         public void addSlotId(String slotId) { if (slotId != null && !slotId.isBlank()) slotIds.add(slotId); }
+        public void addClaimId(String claimId) { if (claimId != null && !claimId.isBlank()) claimIds.add(claimId); }
+        public void clearClaimIds() { claimIds.clear(); }
     }
 
     public record DraftClaim(String claimId, String slotId, String conclusion, List<String> evidenceIds, boolean directEvidence) {
@@ -106,6 +117,20 @@ public final class AgenticModels {
     }
 
     public record SlotGap(String slotId, String reason, GapKind kind, String rewriteHint) {}
+
+    public record AttemptedQuery(String query, int round, int newPoolEntries, int newMissingSlotLinks) {}
+
+    public record CompressionStats(
+            int entriesProcessed,
+            int entriesCompressed,
+            long originalChars,
+            long compressedChars,
+            long originalEstTokens,
+            long compressedEstTokens,
+            String tokenEstimateNote
+    ) {
+        public static final String ESTIMATE_NOTE = "启发式估算口径：ceil(Unicode码点数 / 4)，非模型精确BPE分词";
+    }
 
     public record StageTrace(
             String stage,
@@ -133,8 +158,19 @@ public final class AgenticModels {
             String terminationReason,
             boolean degradedToBasic,
             @JsonInclude(JsonInclude.Include.NON_NULL) String degradeReason,
-            List<StageTrace> stages
-    ) {}
+            List<StageTrace> stages,
+            @JsonInclude(JsonInclude.Include.NON_NULL) CompressionStats compression
+    ) {
+        public AgenticSummary(
+                String mode, int rounds, int totalSlots, int coveredSlots, int missingSlots,
+                int conflictSlots, int failedSlots, int evidenceCount, int retrievalsUsed,
+                int modelCalls, long estimatedTokens, long actualTokens, String terminationReason,
+                boolean degradedToBasic, String degradeReason, List<StageTrace> stages) {
+            this(mode, rounds, totalSlots, coveredSlots, missingSlots, conflictSlots, failedSlots,
+                    evidenceCount, retrievalsUsed, modelCalls, estimatedTokens, actualTokens,
+                    terminationReason, degradedToBasic, degradeReason, stages, null);
+        }
+    }
 
     public static final class AgenticState {
         private final String originalQuestion;
@@ -148,6 +184,7 @@ public final class AgenticModels {
         private final List<DraftClaim> claims = new ArrayList<>();
         private final List<SlotGap> gaps = new ArrayList<>();
         private final LinkedHashSet<String> executedQueries = new LinkedHashSet<>();
+        private final List<AttemptedQuery> attemptedQueries = new ArrayList<>();
         private final LinkedHashMap<String, List<RetrieveHit>> queryResultCache = new LinkedHashMap<>();
         private final List<TermHit> termHits = new ArrayList<>();
         private final List<StageTrace> traces = new ArrayList<>();
@@ -162,6 +199,15 @@ public final class AgenticModels {
         private boolean degradedToBasic;
         private String degradeReason;
         private RouteDecision route;
+        private String lastScaViewId;
+        private int lastCoveredSlots;
+        private int consecutiveNoProgressRounds;
+        private int compressedProcessedCount;
+        private int compressedAppliedCount;
+        private long compressedOriginalChars;
+        private long compressedFinalChars;
+        private long compressedOriginalTokens;
+        private long compressedFinalTokens;
 
         public AgenticState(String originalQuestion, String resolvedQuestion, RetrievalFilters filters,
                             List<String> explicitDocIds, List<SourceDependency> retainedDependencies) {
@@ -183,6 +229,7 @@ public final class AgenticModels {
         public List<DraftClaim> claims() { return claims; }
         public List<SlotGap> gaps() { return gaps; }
         public LinkedHashSet<String> executedQueries() { return executedQueries; }
+        public List<AttemptedQuery> attemptedQueries() { return attemptedQueries; }
         public LinkedHashMap<String, List<RetrieveHit>> queryResultCache() { return queryResultCache; }
         public List<TermHit> termHits() { return termHits; }
         public List<StageTrace> traces() { return traces; }
@@ -212,6 +259,32 @@ public final class AgenticModels {
         }
         public RouteDecision route() { return route; }
         public void route(RouteDecision route) { this.route = route; }
+
+        public String lastScaViewId() { return lastScaViewId; }
+        public void lastScaViewId(String id) { this.lastScaViewId = id; }
+        public int lastCoveredSlots() { return lastCoveredSlots; }
+        public void lastCoveredSlots(int count) { this.lastCoveredSlots = count; }
+        public int consecutiveNoProgressRounds() { return consecutiveNoProgressRounds; }
+        public int incrementNoProgressRounds() { return ++this.consecutiveNoProgressRounds; }
+        public void resetNoProgressRounds() { this.consecutiveNoProgressRounds = 0; }
+
+        public void recordCompression(ContextWindowCompressor.CompressedEvidence item) {
+            if (item == null) return;
+            compressedProcessedCount++;
+            if (item.compressed()) compressedAppliedCount++;
+            compressedOriginalChars += item.originalChars();
+            compressedFinalChars += item.compressedChars();
+            compressedOriginalTokens += item.originalEstTokens();
+            compressedFinalTokens += item.compressedEstTokens();
+        }
+
+        public CompressionStats compressionStats() {
+            if (compressedProcessedCount == 0) return null;
+            return new CompressionStats(compressedProcessedCount, compressedAppliedCount,
+                    compressedOriginalChars, compressedFinalChars,
+                    compressedOriginalTokens, compressedFinalTokens,
+                    CompressionStats.ESTIMATE_NOTE);
+        }
 
         public int coveredSlots() {
             return (int) slots.stream().filter(s -> s.status() == SlotStatus.SUPPORTED).count();
