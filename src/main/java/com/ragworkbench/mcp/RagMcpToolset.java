@@ -14,6 +14,7 @@ import com.ragworkbench.contract.RetrieveRequest;
 import com.ragworkbench.error.RagException;
 import com.ragworkbench.generate.AskRequest;
 import com.ragworkbench.generate.ChatService;
+import com.ragworkbench.observability.LangfuseTracer;
 import com.ragworkbench.provider.CancellationToken;
 import com.ragworkbench.retrieve.HybridRetrievalService;
 import com.ragworkbench.shared.AccessPolicy;
@@ -104,7 +105,7 @@ public final class RagMcpToolset {
 
     CallToolResult call(String name, Map<String, Object> arguments, CancellationToken cancel) {
         return tools.stream().filter(tool -> tool.specification().tool().name().equals(name)).findFirst()
-                .map(tool -> invoke(tool.fields(), tool.handler(), arguments, cancel))
+                .map(tool -> invoke(name, tool.fields(), tool.handler(), arguments, cancel))
                 .orElseGet(this::unknownTool);
     }
 
@@ -127,7 +128,7 @@ public final class RagMcpToolset {
                     }
                     var cancel = new CancellationToken();
                     try (var deadline = deadlines.arm(cancel)) {
-                        return invoke(schema.properties(), handler, arguments, cancel);
+                        return invoke(name, schema.properties(), handler, arguments, cancel);
                     } finally {
                         releaseCall();
                     }
@@ -135,25 +136,30 @@ public final class RagMcpToolset {
         return new RegisteredTool(specification, schema.properties(), handler);
     }
 
-    private CallToolResult invoke(Map<String, Object> fields, BiFunction<ApiInput, CancellationToken, Object> handler,
+    private CallToolResult invoke(String toolName, Map<String, Object> fields, BiFunction<ApiInput, CancellationToken, Object> handler,
                                   Map<String, Object> arguments, CancellationToken cancel) {
-        try {
-            cancel.throwIfCancelled();
-            var input = new ApiInput(arguments == null ? null : json.valueToTree(arguments));
-            input.rejectUnknown(fields.keySet());
-            var result = json.writeValueAsString(handler.apply(input, cancel));
-            cancel.throwIfCancelled();
-            return new CallToolResult(result, null);
-        } catch (Exception failure) {
-            if (failure instanceof CancellationException || cancel.isCancelled()) {
-                return cancel.isTimedOut() ? error("REQUEST_TIMEOUT", "工具调用超时。", true)
-                        : error("REQUEST_CANCELLED", "工具调用已取消。", true);
+        try (var span = LangfuseTracer.active().startSpan("mcp." + toolName, Map.of("tool", toolName))) {
+            try {
+                cancel.throwIfCancelled();
+                var input = new ApiInput(arguments == null ? null : json.valueToTree(arguments));
+                input.rejectUnknown(fields.keySet());
+                var result = json.writeValueAsString(handler.apply(input, cancel));
+                cancel.throwIfCancelled();
+                span.setAttribute("resultChars", result.length());
+                return new CallToolResult(result, null);
+            } catch (Exception failure) {
+                span.recordError(failure);
+                if (failure instanceof CancellationException || cancel.isCancelled()) {
+                    span.setAttribute("cancelled", true);
+                    return cancel.isTimedOut() ? error("REQUEST_TIMEOUT", "工具调用超时。", true)
+                            : error("REQUEST_CANCELLED", "工具调用已取消。", true);
+                }
+                if (failure instanceof RagException rag) {
+                    var detail = rag.detail();
+                    return error(detail.code(), detail.message(), detail.retryable());
+                }
+                return error("INTERNAL_ERROR", "服务处理失败。", true);
             }
-            if (failure instanceof RagException rag) {
-                var detail = rag.detail();
-                return error(detail.code(), detail.message(), detail.retryable());
-            }
-            return error("INTERNAL_ERROR", "服务处理失败。", true);
         }
     }
 

@@ -55,6 +55,18 @@ public class IngestPipelineService implements IngestJobHandler {
     private final LayoutSnapshotStore layoutStore;
     private final DocumentQualityChecker qualityChecker;
     private final PreprocessReviewProperties reviewProperties;
+    private OptionalMetadataEnricher enricher = new OptionalMetadataEnricher(com.ragworkbench.config.EnrichmentProperties.defaults());
+    private SafeUrlFetcher urlFetcher = new SafeUrlFetcher(com.ragworkbench.config.UrlSubdocProperties.disabled());
+
+    @Autowired(required = false)
+    public void setEnricher(OptionalMetadataEnricher enricher) {
+        if (enricher != null) this.enricher = enricher;
+    }
+
+    @Autowired(required = false)
+    public void setUrlFetcher(SafeUrlFetcher urlFetcher) {
+        if (urlFetcher != null) this.urlFetcher = urlFetcher;
+    }
 
     @Autowired
     public IngestPipelineService(Repository repo, ObjectStore objects, DocStoreConnection store, IngestQueue queue,
@@ -464,10 +476,11 @@ public class IngestPipelineService implements IngestJobHandler {
         }
         doc = IngestRecords.withParse(doc, type, parsed.parser(), type.value(), parsed.pageCount());
 
-        // Normalize reading order before cross-page table merging and OCR correction.
+        // Normalize reading order, merge split cross-page paragraphs, then merge cross-page tables.
         var ordered = ReadingOrderNormalizer.normalize(parsed.parser(), parsed.blocks());
+        var paraMerged = com.ragworkbench.ingest.layout.CrossPageBoundaryMerger.mergeParagraphContinuations(ordered);
         stage(status, JobStage.TABLE_MERGE, 45, "合并跨页表格");
-        var merged = TableMerger.mergeTables(ordered);
+        var merged = TableMerger.mergeTables(paraMerged);
         stage(status, JobStage.OCR_FIX, 60, "校验识别文本");
         boolean fix = options.enableOcrFix() == null
                 ? type == PipelineType.SCAN_OCR || parsed.parser().equals(ParserRouter.VLM) : options.enableOcrFix();
@@ -554,7 +567,71 @@ public class IngestPipelineService implements IngestJobHandler {
         var updated = IngestRecords.withCounts(IngestRecords.transition(doc, targetStatus), annotatedChunks)
                 .withReviewAndArtifacts(effectiveMode, report.overallStatus(), report.issues().size(),
                         approvalSource, approvedBy, approvedAt, layoutSnapshotKey, qualityReportKey);
+        if (!partial && enricher != null) {
+            updated = enricher.enrichIfAllowed(updated, annotatedChunks, false);
+        }
         repo.saveDocument(updated, annotatedChunks, edits, pages == null ? replacementPages : provenance);
+        if (!partial && urlFetcher != null && urlFetcher.properties().enabled()
+                && Boolean.TRUE.equals(options.enableUrlSubdocs())
+                && "pdf".equalsIgnoreCase(updated.ext())
+                && updated.parentDocId() == null) {
+            ingestUrlSubdocuments(updated, annotatedChunks);
+        }
+    }
+
+    private void ingestUrlSubdocuments(DocumentItem parent, List<ChunkItem> parentChunks) {
+        var urls = SafeUrlFetcher.extractUrls(
+                parentChunks.stream().map(ChunkItem::content).toList(),
+                urlFetcher.properties().maxLinksPerDoc());
+        if (urls.isEmpty()) return;
+        for (String url : urls) {
+            try {
+                var fetched = urlFetcher.fetch(url);
+                String childId = UUID.randomUUID().toString();
+                String childName = "subdoc-" + childId.substring(0, 8) + "." + fetched.ext();
+                var meta = objects.putBytes(DocumentWorkbenchService.source(childId), fetched.bytes(), fetched.contentType());
+                long now = System.currentTimeMillis();
+                // Inherit parent ACL (department, accessRoles, reviewMode) strictly; never expand visibility.
+                var child = new DocumentItem(childId, childName, fetched.ext(), meta.contentLength(), meta.sha256(), 1,
+                        UPLOADED, ParserRouter.defaultPipeline(fetched.ext()), null, null, null, 0, 0, null,
+                        parent.department(), parent.accessRoles(), now, now)
+                        .withReviewAndArtifacts(parent.reviewMode(), null, null, null, null, null, null, null)
+                        .withParent(parent.id(), fetched.finalUrl());
+                repo.insertDocument(child);
+                var parsingChild = IngestRecords.transition(child, PARSING);
+                repo.saveDocument(parsingChild);
+                var childStatus = new ParseJobStatus(UUID.randomUUID().toString(), childId, JobType.PARSE,
+                        JobState.RUNNING, JobStage.UPLOAD_CHECK, 0, "解析子文档", 0, null, null);
+                // Strictly depth 1: child.parentDocId() != null AND enableUrlSubdocs=false.
+                try {
+                    executeParse(childStatus, parsingChild, List.of(), new ParseWork(DEFAULTS, null, null));
+                } catch (IOException | RuntimeException parseErr) {
+                    repo.saveDocument(com.ragworkbench.shared.DocumentStateMachine.transition(
+                            parsingChild, PARSE_FAILED, System.currentTimeMillis(), parseErr.getMessage()));
+                    throw parseErr;
+                }
+            } catch (IOException | RuntimeException error) {
+                LOG.warn("URL_SUBDOC_FETCH_FAILED parentDocId={} url={} error={}",
+                        parent.id(), url, error.getMessage());
+            }
+        }
+    }
+
+    public DocumentItem updateEnrichment(String docId, String summary, List<String> keywords, boolean retry) {
+        return lock.runWithLock(docId, () -> {
+            var doc = requireDoc(docId);
+            if (isActive(queue.latest(docId)) || doc.status() == PARSING || doc.status() == INDEXING) throw busy();
+            DocumentItem next;
+            if (summary != null || keywords != null) {
+                next = enricher.applyManual(doc, summary, keywords);
+            } else if (retry) {
+                next = enricher.enrichIfAllowed(doc, repo.chunks(docId), true);
+            } else {
+                throw new RagException("INVALID_REQUEST", "请提供 summary/keywords 或设置 retry=true。");
+            }
+            repo.saveDocument(next);
+            return next;
+        });
     }
 
     private String persistQualityReport(DocumentQualityReport report) {

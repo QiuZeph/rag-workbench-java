@@ -19,6 +19,7 @@ import com.ragworkbench.storage.repo.Repository;
 import com.ragworkbench.storage.repo.SessionRecord;
 import com.ragworkbench.storage.repo.SessionRecord.SourceDependency;
 import org.openapitools.jackson.nullable.JsonNullable;
+import com.ragworkbench.observability.LangfuseTracer;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
@@ -275,8 +276,18 @@ public class ChatService {
         String turnId = UUID.randomUUID().toString();
         var timings = new Timings();
         var delivery = new EventDelivery(sink, cancel);
-        try (var registration = cancel.interruptCurrentThread()) {
-            lock.runWithLock("session:" + request.sessionId(), () -> runTurn(request, delivery::emit, cancel, timings));
+        try (var registration = cancel.interruptCurrentThread();
+             var span = LangfuseTracer.active().startSpan("chat.stream", Map.of(
+                     "mode", request.mode() == null ? "basic" : request.mode().value(),
+                     "questionChars", request.question() == null ? 0 : request.question().length()))) {
+            try {
+                lock.runWithLock("session:" + request.sessionId(), () -> runTurn(request, delivery::emit, cancel, timings));
+            } catch (RuntimeException error) {
+                span.recordError(error);
+                throw error;
+            } finally {
+                if (cancel.isCancelled()) span.setAttribute("cancelled", true);
+            }
         } catch (RuntimeException error) {
             if (!cancel.isCancelled() && !(error instanceof CancellationException)) {
                 delivery.fail(request, error);
@@ -512,6 +523,27 @@ public class ChatService {
     }
 
     public AskResult ask(AskRequest request, CancellationToken cancel) {
+        try (var span = LangfuseTracer.active().startSpan("chat.ask", Map.of(
+                "mode", request.mode() == null ? "basic" : request.mode().value(),
+                "questionChars", request.question() == null ? 0 : request.question().length()))) {
+            try {
+                var result = askInternal(request, cancel);
+                span.setAttribute("evidenceLevel", result.evidenceLevel().name());
+                span.setAttribute("citations", result.citations().size());
+                if (result.agentic() != null && result.agentic().terminationReason() != null) {
+                    span.setAttribute("terminationReason", result.agentic().terminationReason());
+                }
+                return result;
+            } catch (RuntimeException error) {
+                span.recordError(error);
+                throw error;
+            } finally {
+                if (cancel.isCancelled()) span.setAttribute("cancelled", true);
+            }
+        }
+    }
+
+    private AskResult askInternal(AskRequest request, CancellationToken cancel) {
         long start = System.nanoTime();
         ChatMode effectiveMode = validateMode(request.mode(), request.fastMode());
         var filters = AccessPolicy.effectiveFilters(new RetrievalFilters(request.accessRole(), request.department(), request.headingPath()));

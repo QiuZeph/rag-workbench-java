@@ -3,10 +3,10 @@ package com.ragworkbench.ingest.pdf;
 import com.ragworkbench.config.PdfRoutingProperties;
 import com.ragworkbench.error.RagException;
 import com.ragworkbench.ingest.ParsedBlock;
+import com.ragworkbench.ingest.pdf.PdfPageInspection.SmallRegionCandidate;
 import org.apache.pdfbox.Loader;
 import org.apache.pdfbox.contentstream.PDFGraphicsStreamEngine;
 import org.apache.pdfbox.cos.COSName;
-import org.apache.pdfbox.pdmodel.PDDocument;
 import org.apache.pdfbox.pdmodel.PDPage;
 import org.apache.pdfbox.pdmodel.graphics.image.PDImage;
 import org.apache.pdfbox.pdmodel.graphics.image.PDImageXObject;
@@ -19,9 +19,14 @@ import java.util.*;
 /**
  * Lightweight PDFBox-based page prechecker:
  * Inspects actual drawn images (via PDFGraphicsStreamEngine + CTM, including Form XObjects & inline images)
- * combined with native text & garbled character statistics to classify each page into
- * PURE_TEXT / SCANNED / MIXED_TEXT_IMAGE / GARBLED_TEXT / BLANK_OR_LOW_TEXT while filtering decorative
- * logos, thin dividers, semi-transparent watermarks, and repeated header/footer graphics.
+ * combined with native text & garbled character statistics.
+ *
+ * Key refinement for small critical images:
+ * - Preserves every drawn image region and its exact top-left bbox before decorative filtering.
+ * - Filters genuine header/footer logos, semi-transparent watermarks, and micro-icons/rules.
+ * - NEVER discards opaque body-area small images (even if repeated across pages, e.g. repeated important notices)
+ *   purely because their area is below the full-page mixed threshold; preserves them as SmallRegionCandidates
+ *   for cropped region VLM OCR!
  */
 public final class PdfPagePrechecker {
     private static final int COVERAGE_GRID = 50;
@@ -64,24 +69,25 @@ public final class PdfPagePrechecker {
                 }
             }
 
-            // Identify cross-page repeated header/footer logos or watermarks on multi-page scans (>= 3 pages).
-            var repeatedDecorativeFingerprints = new HashSet<String>();
+            // Identify cross-page repeated edge-band header/footer logos on multi-page PDFs (>= 3 pages).
+            // NOTE: Repeated images in the BODY area (e.g. important restriction banners) are NOT filtered here!
+            var repeatedEdgeFingerprints = new HashSet<String>();
             if (pages.size() >= 3) {
                 for (var entry : fingerprintPagePresence.entrySet()) {
                     double ratio = (double) entry.getValue().size() / pages.size();
                     if (ratio >= props.repeatedDecorativeMinPageRatio()) {
-                        repeatedDecorativeFingerprints.add(entry.getKey());
+                        repeatedEdgeFingerprints.add(entry.getKey());
                     }
                 }
             }
 
-            // Pass 2: classify decorative vs content images and determine each page type with explicit reasons.
+            // Pass 2: classify decorative vs large content images vs suspicious small body regions.
             var inspections = new ArrayList<PdfPageInspection>(pages.size());
             for (var entry : rawByPage.entrySet()) {
                 int pageNo = entry.getKey();
                 var summary = entry.getValue();
                 var textStats = textStats(blocksByPage.getOrDefault(pageNo, List.of()));
-                inspections.add(classifyPage(pageNo, summary, textStats, repeatedDecorativeFingerprints, props));
+                inspections.add(classifyPage(pageNo, summary, textStats, repeatedEdgeFingerprints, props));
             }
             return List.copyOf(inspections);
         } catch (IOException e) {
@@ -90,18 +96,26 @@ public final class PdfPagePrechecker {
     }
 
     private static PdfPageInspection classifyPage(int pageNo, PageDrawSummary summary, TextStats text,
-                                                  Set<String> repeatedFingerprints, PdfRoutingProperties props) {
+                                                  Set<String> repeatedEdgeFingerprints, PdfRoutingProperties props) {
         double pageW = summary.width;
         double pageH = summary.height;
         var contentImages = new ArrayList<DrawnImage>();
+        var smallRegions = new ArrayList<SmallRegionCandidate>();
         int decorativeCount = 0;
         var decorativeReasons = new LinkedHashSet<String>();
 
         for (var img : summary.images) {
-            String decReason = decorativeReason(img, pageW, pageH, repeatedFingerprints, props);
+            String decReason = decorativeReason(img, repeatedEdgeFingerprints, props);
             if (decReason != null) {
                 decorativeCount++;
                 decorativeReasons.add(decReason);
+            } else if (isSmallBodyRegion(img, props)) {
+                smallRegions.add(new SmallRegionCandidate(
+                        List.of(round2(img.left), round2(img.right), round2(img.top), round2(img.bottom)),
+                        round4(img.areaRatio), img.pixelWidth, img.pixelHeight, round2(img.alpha),
+                        img.inEdgeBand, img.fingerprint,
+                        String.format(Locale.ROOT, "正文区小面积非装饰图（%.1f%%，%dx%d px），纳入区域 OCR 候选",
+                                img.areaRatio * 100.0, img.pixelWidth, img.pixelHeight)));
             } else {
                 contentImages.add(img);
             }
@@ -142,7 +156,10 @@ public final class PdfPagePrechecker {
                     text.meaningful, contentImages.size(), unionCoverage * 100.0, maxSingleCoverage * 100.0));
         } else {
             pageType = PdfPageType.PURE_TEXT;
-            if (decorativeCount > 0) {
+            if (!smallRegions.isEmpty()) {
+                reasons.add(String.format(Locale.ROOT, "纯文本正文（%d 字）包含 %d 处小面积可疑业务图区域，触发局部裁剪 OCR 核查",
+                        text.meaningful, smallRegions.size()));
+            } else if (decorativeCount > 0) {
                 reasons.add(String.format(Locale.ROOT, "原生有效字数 %d，已过滤 %d 张装饰性图片（%s）",
                         text.meaningful, decorativeCount, String.join("/", decorativeReasons)));
             } else {
@@ -155,35 +172,44 @@ public final class PdfPagePrechecker {
                 text.meaningful, text.nonWhitespace, text.garbled, round4(garbledRatio),
                 summary.images.size(), contentImages.size(), decorativeCount,
                 round4(unionCoverage), round4(maxSingleCoverage), unionBbox, reasons,
-                null, null, false, null);
+                null, null, false, null, smallRegions, 0, List.of());
     }
 
-    private static String decorativeReason(DrawnImage img, double pageW, double pageH,
-                                           Set<String> repeatedFingerprints, PdfRoutingProperties props) {
+    private static boolean isSmallBodyRegion(DrawnImage img, PdfRoutingProperties props) {
+        if (img.inEdgeBand) return false;
+        double w = img.right - img.left;
+        double h = img.bottom - img.top;
+        return img.areaRatio >= props.regionMinAreaRatio()
+                && img.areaRatio < props.singleContentImageMinCoverageRatio()
+                && Math.min(w, h) >= props.regionMinDimensionPt();
+    }
+
+    private static String decorativeReason(DrawnImage img, Set<String> repeatedEdgeFingerprints,
+                                           PdfRoutingProperties props) {
         // 1. Semi-transparent watermark
         if (img.alpha <= props.watermarkMaxAlpha()) {
             return "半透明水印";
         }
-        // 2. Tiny icon or thin rule / divider line
         double w = img.right - img.left;
         double h = img.bottom - img.top;
-        if (Math.min(w, h) < props.decorativeMinDimensionPt() && img.areaRatio <= props.decorativeEdgeMaxAreaRatio()) {
-            return "小图标/分隔线";
-        }
+        // 2. Thin decorative divider line
         if (img.aspectRatio >= props.decorativeMaxAspectRatio() && img.areaRatio <= props.decorativeEdgeMaxAreaRatio()) {
             return "细长装饰线";
         }
-        // 3. Repeated across >= 50% of multi-page PDF at edge/watermark band with small/moderate footprint
-        if (repeatedFingerprints.contains(img.fingerprint) && img.areaRatio <= props.repeatedDecorativeMaxAreaRatio()
-                && (img.inEdgeBand || img.areaRatio <= props.decorativeMaxAreaRatio())) {
+        // 3. Repeated header/footer logo strictly in the edge band (NEVER drop repeated body notices!)
+        if (img.inEdgeBand && repeatedEdgeFingerprints.contains(img.fingerprint)
+                && img.areaRatio <= props.repeatedDecorativeMaxAreaRatio()) {
             return "跨页重复页眉页脚Logo";
         }
         // 4. Small logo in top/bottom header-footer band
         if (img.inEdgeBand && img.areaRatio <= props.decorativeEdgeMaxAreaRatio()) {
             return "页眉页脚Logo";
         }
-        // 5. Very small standalone badge/icon anywhere on the page
-        if (img.areaRatio <= props.decorativeMaxAreaRatio() && img.areaRatio < props.singleContentImageMinCoverageRatio()) {
+        // 5. Micro-icon below both small-region dimension and area thresholds
+        if (Math.min(w, h) < props.regionMinDimensionPt() && img.areaRatio <= props.decorativeEdgeMaxAreaRatio()) {
+            return "小图标/分隔线";
+        }
+        if (img.areaRatio < props.regionMinAreaRatio()) {
             return "极小装饰图";
         }
         return null;
@@ -249,7 +275,7 @@ public final class PdfPagePrechecker {
 
     private record DrawnImage(double left, double right, double top, double bottom,
                               double areaRatio, double aspectRatio, double alpha,
-                              boolean inEdgeBand, String fingerprint) {}
+                              boolean inEdgeBand, int pixelWidth, int pixelHeight, String fingerprint) {}
 
     private static final class DrawnImageCollector extends PDFGraphicsStreamEngine {
         private final double cropX;
@@ -309,7 +335,6 @@ public final class PdfPagePrechecker {
             double aspectRatio = Math.max(w / h, h / w);
             double alpha = getGraphicsState().getNonStrokeAlphaConstant();
             boolean inEdgeBand = bottom <= pageHeight * edgeBandRatio || top >= pageHeight * (1.0 - edgeBandRatio);
-            // Position-bucketed + pixel-dimension fingerprint catches repeated header/footer logos across pages.
             int pw = pdImage.getWidth();
             int ph = pdImage.getHeight();
             long posBucketX = Math.round(left / Math.max(1.0, pageWidth) * 20.0);
@@ -319,7 +344,8 @@ public final class PdfPagePrechecker {
                     : "inline:" + pw + "x" + ph;
             String fingerprint = objectKey + "@" + posBucketX + "," + posBucketY;
 
-            images.add(new DrawnImage(left, right, top, bottom, areaRatio, aspectRatio, alpha, inEdgeBand, fingerprint));
+            images.add(new DrawnImage(left, right, top, bottom, areaRatio, aspectRatio, alpha,
+                    inEdgeBand, pw, ph, fingerprint));
         }
 
         private double[] toViewport(double x, double y) {

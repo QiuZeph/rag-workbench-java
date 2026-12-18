@@ -248,6 +248,36 @@ public final class Chunker {
         return slices;
     }
 
+    private static List<Slice> slideSlices(List<ParsedBlock> blocks, ParseRequest settings) {
+        int childTarget = settings.childTarget() == null ? 350 : settings.childTarget();
+        double overlap = settings.overlap() == null ? 0.15 : settings.overlap();
+        var byPage = new java.util.TreeMap<Integer, List<ParsedBlock>>();
+        int fallbackPage = 1;
+        for (var b : blocks) {
+            int page = b.page() != null && b.page() > 0 ? b.page()
+                    : (!b.positions().isEmpty() ? b.positions().getFirst().page() : fallbackPage++);
+            byPage.computeIfAbsent(page, k -> new ArrayList<>()).add(b);
+        }
+        var out = new ArrayList<Slice>();
+        for (var entry : byPage.entrySet()) {
+            var pageBlocks = entry.getValue();
+            String combined = pageBlocks.stream().map(ParsedBlock::text).filter(t -> !t.isBlank())
+                    .collect(Collectors.joining("\n"));
+            var whole = new Slice(pageBlocks, combined);
+            if (units(combined) <= childTarget) {
+                out.add(whole);
+            } else {
+                out.add(whole);
+                for (var win : windows(combined, childTarget, overlap)) {
+                    var child = new Slice(pageBlocks, win.text());
+                    child.parent = whole;
+                    out.add(child);
+                }
+            }
+        }
+        return out;
+    }
+
     private static List<Slice> tableSlices(ParsedBlock block, int tableMaxRows) {
         var whole = new Slice(List.of(block), block.text());
         if (block.kind() != ChunkKind.TABLE || block.rows().isEmpty()) return List.of(whole);
@@ -342,7 +372,8 @@ public final class Chunker {
         var blocks = all.stream().filter(b -> !b.text().isBlank() || !b.rows().isEmpty() || b.imageUrl() != null)
                 .map(b -> b.text().isEmpty() && !b.rows().isEmpty() ? b.withText(TableMerger.markdownTable(b.rows())) : b).toList();
         ParseRequest settings = options == null ? DEFAULTS : options;
-        List<Slice> slices = switch (doc.pipelineType()) {
+        boolean isSlideDoc = "ppt".equalsIgnoreCase(doc.ext()) || "pptx".equalsIgnoreCase(doc.ext());
+        List<Slice> slices = isSlideDoc ? slideSlices(blocks, settings) : switch (doc.pipelineType()) {
             case GENERAL_SECTION -> sectionSlices(blocks, settings, tableMaxRows);
             case POLICY_CLAUSE -> clauseSlices(blocks, settings, tableMaxRows);
             case TABLE_KV -> blocks.stream().flatMap(b -> tableSlices(b, tableMaxRows).stream()).toList();
@@ -409,7 +440,8 @@ public final class Chunker {
             var metadata = new ChunkMeta(blockParser, doc.pipelineType(), meta.clauseNo(), meta.tableRows(),
                     meta.tableSpanPages(), meta.tableHeaderDeduped(), meta.tableHtml(), meta.ocrFixed(), meta.ocrDiffSummary(), meta.lowConfidence(),
                     sourceBlockIds.isEmpty() ? null : List.copyOf(sourceBlockIds),
-                    meta.qualityIssueCodes(), meta.qualitySeverity(), meta.sheetName(), meta.rowStart(), meta.rowEnd());
+                    meta.qualityIssueCodes(), meta.qualitySeverity(), meta.sheetName(), meta.rowStart(), meta.rowEnd(),
+                    meta.headerKeyMap());
             boolean same = prior != null && Objects.equals(prior.parentId(), parent) && prior.needsReview() == slice.review
                     && prior.positions().equals(positions) && Objects.equals(prior.meta(), metadata)
                     && prior.imageUrl().equals(image(slice.image));

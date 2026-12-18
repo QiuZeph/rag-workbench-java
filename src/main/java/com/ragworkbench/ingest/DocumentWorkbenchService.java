@@ -100,7 +100,7 @@ public class DocumentWorkbenchService {
         int dot = name.lastIndexOf('.');
         String ext = dot < 0 ? "" : name.substring(dot + 1).toLowerCase(Locale.ROOT);
         if (!UploadMimeValidator.EXTENSIONS.contains(ext)) {
-            throw error("INVALID_FILE_TYPE", "仅支持 pdf / docx / md / txt / xlsx / csv 文件。", HttpStatus.UNSUPPORTED_MEDIA_TYPE, false);
+            throw error("INVALID_FILE_TYPE", "仅支持 pdf / docx / md / txt / xlsx / csv / ppt / pptx 文件。", HttpStatus.UNSUPPORTED_MEDIA_TYPE, false);
         }
         if (name.length() > 255 || name.codePoints().anyMatch(Character::isISOControl)) {
             throw new RagException("INVALID_FILE_NAME", "文件名无效或长度超过 255 个字符。");

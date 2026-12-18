@@ -75,8 +75,15 @@ public class HybridRetrievalService {
     public RetrieveDebugResult retrieve(RetrieveRequest input, RetrievalOptions options, CancellationToken cancel) {
         var timings = new Timings();
         cancel.throwIfCancelled();
-        try (var registration = cancel.interruptCurrentThread(); var parallel = new Parallel(cancel, overallTimeoutMs)) {
-            return retrieve(input, options, cancel, timings, parallel);
+        try (var registration = cancel.interruptCurrentThread();
+             var span = com.ragworkbench.observability.LangfuseTracer.active().startSpan("retrieve.hybrid", Map.of(
+                     "queryChars", input.query() == null ? 0 : input.query().length(),
+                     "topK", input.topK() == null ? 5 : input.topK()));
+             var parallel = new Parallel(cancel, overallTimeoutMs)) {
+            var result = retrieve(input, options, cancel, timings, parallel);
+            span.setAttribute("hits", result.finalTop().size());
+            span.setAttribute("cacheHit", Boolean.TRUE.equals(result.cacheHit()));
+            return result;
         } catch (RuntimeException error) {
             cancel.throwIfCancelled();
             throw error;
@@ -415,8 +422,10 @@ public class HybridRetrievalService {
 
         <T> CompletableFuture<T> start(Supplier<T> operation) {
             var result = new CompletableFuture<T>();
+            var parentCtx = com.ragworkbench.observability.LangfuseTracer.capture();
             Thread worker = Thread.ofVirtual().unstarted(() -> {
-                try (var registration = cancel.interruptCurrentThread()) {
+                try (var registration = cancel.interruptCurrentThread();
+                     var ignored = com.ragworkbench.observability.LangfuseTracer.attach(parentCtx)) {
                     cancel.throwIfCancelled();
                     T value = operation.get();
                     cancel.throwIfCancelled();

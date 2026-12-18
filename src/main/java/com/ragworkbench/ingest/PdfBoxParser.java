@@ -78,6 +78,50 @@ public class PdfBoxParser {
         }
     }
 
+    /**
+     * Render a single PDF page and crop strictly to the requested top-left pdf_points rect [left, right, top, bottom].
+     * Honors page CropBox and rotation via PDFBox PDFRenderer so cropped PNG matches exact page coordinates.
+     */
+    public byte[] renderRegion(byte[] pdfBytes, int pageNumber, List<Double> rectTopLeftPt, int dpi, long maxRegionPixels) {
+        if (dpi <= 0) throw new RagException("INVALID_DPI", "渲染 DPI 必须为正数。");
+        if (rectTopLeftPt == null || rectTopLeftPt.size() != 4) {
+            throw new RagException("INVALID_REGION_BBOX", "裁剪区域坐标无效。");
+        }
+        try (var pdf = Loader.loadPDF(pdfBytes)) {
+            selectedPages(pdf.getNumberOfPages(), List.of(pageNumber));
+            var size = Viewport.of(pdf.getPage(pageNumber - 1)).size();
+            double pageW = size.get(0), pageH = size.get(1);
+            double scale = dpi / 72.0;
+            if (Math.ceil(pageW * scale) * Math.ceil(pageH * scale) > MAX_PIXELS) {
+                throw new RagException("PDF_RENDER_TOO_LARGE", "PDF 页面超过渲染大小限制。");
+            }
+            var fullImage = new PDFRenderer(pdf).renderImageWithDPI(pageNumber - 1, dpi);
+            try {
+                double sx = fullImage.getWidth() / Math.max(1.0, pageW);
+                double sy = fullImage.getHeight() / Math.max(1.0, pageH);
+                int pad = 2;
+                int x1 = Math.max(0, (int) Math.floor(rectTopLeftPt.get(0) * sx) - pad);
+                int x2 = Math.min(fullImage.getWidth(), (int) Math.ceil(rectTopLeftPt.get(1) * sx) + pad);
+                int y1 = Math.max(0, (int) Math.floor(rectTopLeftPt.get(2) * sy) - pad);
+                int y2 = Math.min(fullImage.getHeight(), (int) Math.ceil(rectTopLeftPt.get(3) * sy) + pad);
+                int w = Math.max(1, x2 - x1);
+                int h = Math.max(1, y2 - y1);
+                if (maxRegionPixels > 0 && (long) w * h > maxRegionPixels) {
+                    throw new RagException("PDF_REGION_TOO_LARGE", "裁剪区域像素量超过限制。");
+                }
+                var sub = fullImage.getSubimage(x1, y1, w, h);
+                try (var out = new ByteArrayOutputStream()) {
+                    ImageIO.write(sub, "png", out);
+                    return out.toByteArray();
+                }
+            } finally {
+                fullImage.flush();
+            }
+        } catch (IOException e) {
+            throw invalidPdf();
+        }
+    }
+
     public static boolean isCmapGarbled(List<ParsedBlock> blocks) {
         long total = 0, garbled = 0, meaningful = 0;
         for (var block : blocks) {

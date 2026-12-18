@@ -77,6 +77,7 @@ public final class TableMerger {
                     : previous.page() == null ? List.of() : List.of(previous.page());
             Integer page = current.page();
             if (pages.isEmpty() || page == null || page - pages.getLast() != 1 || pages.size() >= 3
+                    || !previous.headingPath().equals(current.headingPath())
                     || !close(previous, current, pages.getLast(), page)) {
                 result.add(current);
                 continue;

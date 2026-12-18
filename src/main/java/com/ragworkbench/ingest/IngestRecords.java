@@ -32,7 +32,8 @@ final class IngestRecords {
                 d.parser(), d.chunker(), d.pageCount(), d.chunkCount(), d.needsReviewCount(), error,
                 access.department(), access.accessRoles(), d.createdAt(), updatedAt,
                 d.reviewMode(), d.qualityStatus(), d.qualityIssueCount(), d.approvalSource(),
-                d.approvedBy(), d.approvedAt(), d.layoutSnapshotKey(), d.qualityReportKey());
+                d.approvedBy(), d.approvedAt(), d.layoutSnapshotKey(), d.qualityReportKey(),
+                d.docSummary(), d.docKeywords(), d.enrichmentStatus(), d.enrichmentError(), d.parentDocId(), d.sourceUrl());
     }
 
     static DocumentItem withParse(DocumentItem doc, PipelineType type, String parser, String chunker, Integer pages) {
@@ -40,7 +41,8 @@ final class IngestRecords {
                 type, parser, chunker, pages, doc.chunkCount(), doc.needsReviewCount(), doc.errorMsg(),
                 doc.department(), doc.accessRoles(), doc.createdAt(), doc.updatedAt(),
                 doc.reviewMode(), doc.qualityStatus(), doc.qualityIssueCount(), doc.approvalSource(),
-                doc.approvedBy(), doc.approvedAt(), doc.layoutSnapshotKey(), doc.qualityReportKey());
+                doc.approvedBy(), doc.approvedAt(), doc.layoutSnapshotKey(), doc.qualityReportKey(),
+                doc.docSummary(), doc.docKeywords(), doc.enrichmentStatus(), doc.enrichmentError(), doc.parentDocId(), doc.sourceUrl());
     }
 
     static DocumentItem withCounts(DocumentItem doc, List<ChunkItem> chunks) {
@@ -49,7 +51,8 @@ final class IngestRecords {
                 doc.pipelineType(), doc.parser(), doc.chunker(), doc.pageCount(), chunks.size(), reviewed, doc.errorMsg(),
                 doc.department(), doc.accessRoles(), doc.createdAt(), doc.updatedAt(),
                 doc.reviewMode(), doc.qualityStatus(), doc.qualityIssueCount(), doc.approvalSource(),
-                doc.approvedBy(), doc.approvedAt(), doc.layoutSnapshotKey(), doc.qualityReportKey());
+                doc.approvedBy(), doc.approvedAt(), doc.layoutSnapshotKey(), doc.qualityReportKey(),
+                doc.docSummary(), doc.docKeywords(), doc.enrichmentStatus(), doc.enrichmentError(), doc.parentDocId(), doc.sourceUrl());
     }
 
     static ChunkEdit edit(ObjectMapper json, String id, String field, Object before, Object after, String reason) {

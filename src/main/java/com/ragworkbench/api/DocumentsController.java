@@ -127,7 +127,8 @@ public class DocumentsController {
         if (parent != null && child != null && child > parent) throw ApiInput.invalid();
         var options = new ParseRequest(input.enumeration("pipelineType", PipelineType::fromValue),
                 input.enumeration("parserMode", ParserMode::fromValue), input.bool("enableOcrFix"), parent, child,
-                input.number("overlap", 0, .9));
+                input.number("overlap", 0, .9), input.text("xlsxMode"), input.integer("xlsxRowsPerChunk", 1, 1000),
+                input.text("xlsxQuestionCol"), input.text("xlsxAnswerCol"), input.bool("enableUrlSubdocs"));
         return new JobStarted(ingest.parse(id, options), "parsing");
     }
 
@@ -147,7 +148,9 @@ public class DocumentsController {
         Integer child = input.integer("childTarget", 1, 3_000);
         if (parent != null && child != null && child > parent) throw ApiInput.invalid();
         var options = new ParseRequest(input.enumeration("pipelineType", PipelineType::fromValue),
-                null, null, parent, child, input.number("overlap", 0, .9));
+                null, null, parent, child, input.number("overlap", 0, .9),
+                input.text("xlsxMode"), input.integer("xlsxRowsPerChunk", 1, 1000),
+                input.text("xlsxQuestionCol"), input.text("xlsxAnswerCol"), null);
         return ingest.rechunk(id, options, Boolean.TRUE.equals(input.bool("forceOverwrite")));
     }
 
@@ -171,6 +174,15 @@ public class DocumentsController {
                                          @RequestBody(required = false) JsonNode body) {
         var input = new ApiInput(body);
         return Map.of("quality", ingest.acknowledgeIssue(id, issueId, input.text("operator")));
+    }
+
+    @PostMapping("/{id}/enrichment")
+    Map<String, DocumentItem> enrichment(@PathVariable String id, @RequestBody(required = false) JsonNode body) {
+        var input = new ApiInput(body);
+        String summary = input.text("summary");
+        List<String> keywords = input.ids("keywords", 0);
+        boolean retry = Boolean.TRUE.equals(input.bool("retry"));
+        return Map.of("document", ingest.updateEnrichment(id, summary, keywords, retry));
     }
 
     @PostMapping("/{id}/reindex")

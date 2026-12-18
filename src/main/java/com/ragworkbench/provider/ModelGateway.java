@@ -3,6 +3,7 @@ package com.ragworkbench.provider;
 import com.ragworkbench.config.RagProperties;
 import com.ragworkbench.contract.RagMode;
 import com.ragworkbench.error.RagException;
+import com.ragworkbench.observability.LangfuseTracer;
 import com.ragworkbench.provider.LlmCompletionRequest.Tier;
 import com.ragworkbench.storage.cache.RateLimiterService;
 import io.micrometer.core.instrument.MeterRegistry;
@@ -105,11 +106,17 @@ public final class ModelGateway implements LlmTextClient {
                 count(tierTag, model, "success");
                 tokens(tierTag, model, "prompt", result.promptTokens());
                 tokens(tierTag, model, "completion", result.completionTokens());
+                double genMs = (System.nanoTime() - begin) / 1_000_000.0;
+                String inputPreview = request.messages().isEmpty() ? "" : request.messages().getLast().content();
+                LangfuseTracer.active().recordGeneration("llm." + tierTag, model, tierTag,
+                        result.promptTokens(), result.completionTokens(), genMs, fallback, null, inputPreview, result.text());
                 return result;
             } catch (TimeoutException e) {
                 LOG.warn("Model invocation timed out tier={} model={} timeoutMs={}", tierTag, model,
                         request.timeoutMs() == null ? 60_000 : request.timeoutMs());
                 failure = ProviderHttp.error("LLM_TIMEOUT", "语言模型请求超时。", HttpStatus.GATEWAY_TIMEOUT, true);
+                LangfuseTracer.active().recordGeneration("llm." + tierTag, model, tierTag,
+                        0, 0, (System.nanoTime() - begin) / 1_000_000.0, fallback, "LLM_TIMEOUT", "", "");
             } catch (SinkFailure e) {
                 count(tierTag, model, "error");
                 throw e.error;
@@ -118,6 +125,8 @@ public final class ModelGateway implements LlmTextClient {
                 if (e instanceof CancellationException) throw e;
                 LOG.warn("Model invocation failed tier={} model={}: {}", tierTag, model, describeFailure(e));
                 failure = sanitize(e);
+                LangfuseTracer.active().recordGeneration("llm." + tierTag, model, tierTag,
+                        0, 0, (System.nanoTime() - begin) / 1_000_000.0, fallback, failure.getMessage(), "", "");
             } finally {
                 meters.timer("rag_model_latency_seconds", "tier", tierTag, "model", model)
                         .record(System.nanoTime() - begin, TimeUnit.NANOSECONDS);

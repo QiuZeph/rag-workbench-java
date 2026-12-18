@@ -25,6 +25,7 @@ import org.springframework.stereotype.Component;
 
 import java.nio.charset.StandardCharsets;
 import java.util.*;
+import java.util.concurrent.*;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 
@@ -34,15 +35,23 @@ public class ParserRouter {
 
     public static final String MINERU = "mineru-cloud";
     public static final String VLM = "dashscope-vlm-ocr";
+    public static final String REGION_VLM = "region-vlm-ocr";
     public static final String DOCX = "docx-struct";
     public static final String EXCEL = "excel-kv";
     public static final String MARKDOWN = "markdown-tree";
+    public static final String PPT = "ppt-converter";
 
     private final PdfBoxParser pdf;
     private final MineruClient mineru;
     private final VlmOcrClient vlm;
     private final boolean mock;
     private final PdfRoutingProperties routingConfig;
+    private PptConverter pptConverter = new PptConverter(com.ragworkbench.config.PptProperties.defaults());
+
+    @Autowired(required = false)
+    public void setPptConverter(PptConverter pptConverter) {
+        if (pptConverter != null) this.pptConverter = pptConverter;
+    }
 
     @Autowired
     public ParserRouter(PdfBoxParser pdf, MineruClient mineru, VlmOcrClient vlm,
@@ -61,6 +70,25 @@ public class ParserRouter {
         this.vlm = vlm;
         this.mock = mock;
         this.routingConfig = routingConfig == null ? PdfRoutingProperties.defaults() : routingConfig;
+    }
+
+    private ParsedDocument parsePpt(DocumentItem doc, byte[] bytes, ParseRequest options, List<Integer> pages, Integer dpi) {
+        var result = pptConverter.convertOrExtract(bytes, doc.ext());
+        if (result instanceof PptConverter.PdfResult pdfResult) {
+            var asPdf = new DocumentItem(doc.id(), doc.name() + ".pdf", "pdf", pdfResult.pdfBytes().length,
+                    doc.sha256(), doc.version(), doc.status(), doc.pipelineType(), doc.parser(), doc.chunker(),
+                    doc.pageCount(), doc.chunkCount(), doc.needsReviewCount(), doc.errorMsg(),
+                    doc.department(), doc.accessRoles(), doc.createdAt(), doc.updatedAt(),
+                    doc.reviewMode(), doc.qualityStatus(), doc.qualityIssueCount(), doc.approvalSource(),
+                    doc.approvedBy(), doc.approvedAt(), doc.layoutSnapshotKey(), doc.qualityReportKey(),
+                    doc.docSummary(), doc.docKeywords(), doc.enrichmentStatus(), doc.enrichmentError(),
+                    doc.parentDocId(), doc.sourceUrl());
+            var routed = parse(asPdf, pdfResult.pdfBytes(), options, pages, dpi);
+            return new ParsedDocument(PptConverter.PPT_SOFFICE_ROUTE + "->" + routed.parser(),
+                    routed.pageCount(), routed.blocks(), routed.assets(), routed.reocr(), routed.routeReport());
+        }
+        var nativeSlides = (PptConverter.NativeSlidesResult) result;
+        return new ParsedDocument(PptConverter.PPTX_NATIVE_ROUTE, nativeSlides.slideCount(), nativeSlides.blocks());
     }
 
     public static PipelineType defaultPipeline(String ext) {
@@ -83,13 +111,14 @@ public class ParserRouter {
         return switch (ext) {
             case "docx" -> DOCX;
             case "xlsx", "csv" -> EXCEL;
+            case "ppt", "pptx" -> PPT;
             default -> MARKDOWN;
         };
     }
 
     public ParsedDocument parse(DocumentItem doc, byte[] bytes, ParseRequest options, List<Integer> pages, Integer dpi) {
         if (!"pdf".equalsIgnoreCase(doc.ext())) {
-            String route = parserRoute(doc.ext(), options, doc.pipelineType(), mineru.configured());
+            String route = parserRoute(doc.ext(), options, doc.pipelineType(), false);
             return switch (route) {
                 case MARKDOWN -> new ParsedDocument(route, null, OfficeAndTextParsers.parseMarkdown(
                         new String(bytes, StandardCharsets.UTF_8), "md"));
@@ -97,7 +126,8 @@ public class ParserRouter {
                 case EXCEL -> new ParsedDocument(route, null, doc.ext().equals("csv")
                         ? List.of(OfficeAndTextParsers.tableBlock("csv-0",
                         OfficeAndTextParsers.parseCsv(new String(bytes, StandardCharsets.UTF_8)), List.of()))
-                        : OfficeAndTextParsers.parseXlsx(bytes));
+                        : OfficeAndTextParsers.parseXlsx(bytes, options));
+                case PPT -> parsePpt(doc, bytes, options, pages, dpi);
                 default -> throw new IllegalStateException("Unexpected non-PDF route: " + route);
             };
         }
@@ -195,8 +225,102 @@ public class ParserRouter {
 
     // --- Smart AUTO PDF routing with lightweight page precheck & explicit non-silent degradation ---
 
+    private record NativeBatchOutcome(ParsedDocument nativeDoc, boolean paginationApplied, int batchCount, String paginationReason) {}
+
+    private NativeBatchOutcome parseNativeWithOptionalPagination(DocumentItem doc, byte[] bytes, List<Integer> pages) {
+        int totalPages = pdf.pageSizes(bytes).size();
+        var selectedPages = PdfBoxParser.selectedPages(totalPages, pages);
+        int batchSize = Math.max(2, routingConfig.pageBatchSize());
+        if (!routingConfig.paginationEnabled() || selectedPages.size() <= batchSize) {
+            return new NativeBatchOutcome(pdf.parse(bytes, pages), false, 1,
+                    selectedPages.size() <= batchSize ? "页数未超过分页阈值(" + batchSize + ")，单批解析" : "分页开关已关闭");
+        }
+
+        // Partition into contiguous batches (e.g. 23 pages -> 1-10, 11-20, 21-23).
+        var batches = new ArrayList<List<Integer>>();
+        for (int i = 0; i < selectedPages.size(); i += batchSize) {
+            batches.add(List.copyOf(selectedPages.subList(i, Math.min(selectedPages.size(), i + batchSize))));
+        }
+
+        var semaphore = new Semaphore(Math.max(1, routingConfig.pageBatchConcurrency()));
+        var futures = new ArrayList<CompletableFuture<List<ParsedBlock>>>(batches.size());
+        long deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(Math.max(1000L, routingConfig.pageBatchTimeoutMs()) * batches.size());
+        int maxRetries = Math.max(0, routingConfig.pageBatchMaxRetries());
+
+        for (var batchPages : batches) {
+            var future = new CompletableFuture<List<ParsedBlock>>();
+            Thread.ofVirtual().start(() -> {
+                boolean acquired = false;
+                try {
+                    semaphore.acquire();
+                    acquired = true;
+                    RuntimeException lastError = null;
+                    for (int attempt = 0; attempt <= maxRetries; attempt++) {
+                        if (Thread.currentThread().isInterrupted()) {
+                            future.completeExceptionally(new CancellationException("PDF 分页解析任务已取消"));
+                            return;
+                        }
+                        try {
+                            // Each batch opens its own independent PDDocument via pdf.parse; never share PDDocument across threads!
+                            var part = pdf.parse(bytes, batchPages);
+                            future.complete(part.blocks());
+                            return;
+                        } catch (RuntimeException e) {
+                            if (Thread.currentThread().isInterrupted()) {
+                                future.completeExceptionally(e);
+                                return;
+                            }
+                            lastError = e;
+                            LOG.warn("PDF batch {}-{} for doc {} v{} failed (attempt {}/{}): {}",
+                                    batchPages.getFirst(), batchPages.getLast(), doc.id(), doc.version(),
+                                    attempt + 1, maxRetries + 1, sanitizeError(e));
+                        }
+                    }
+                    future.completeExceptionally(lastError != null ? lastError
+                            : new RagException("PDF_BATCH_PARSE_FAILED", "PDF 分页子任务解析失败。", HttpStatus.INTERNAL_SERVER_ERROR, true, Map.of()));
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    future.completeExceptionally(new CancellationException("PDF 分页解析等待被中断"));
+                } catch (Throwable t) {
+                    future.completeExceptionally(t);
+                } finally {
+                    if (acquired) semaphore.release();
+                }
+            });
+            futures.add(future);
+        }
+
+        // Wait & assemble strictly in ascending batch/page order (immune to out-of-order completion).
+        var mergedBlocks = new ArrayList<ParsedBlock>();
+        try {
+            for (int i = 0; i < futures.size(); i++) {
+                long remainingMs = Math.max(1L, TimeUnit.NANOSECONDS.toMillis(deadlineNanos - System.nanoTime()));
+                var batchBlocks = futures.get(i).get(Math.min(remainingMs, routingConfig.pageBatchTimeoutMs()), TimeUnit.MILLISECONDS);
+                mergedBlocks.addAll(batchBlocks);
+            }
+        } catch (TimeoutException e) {
+            futures.forEach(f -> f.cancel(true));
+            throw new RagException("PDF_BATCH_TIMEOUT", "PDF 分页并行解析超时，已取消未完成子任务，未发布残缺版本。",
+                    HttpStatus.GATEWAY_TIMEOUT, true, Map.of("batches", batches.size()));
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            futures.forEach(f -> f.cancel(true));
+            throw new CancellationException("PDF 分页并行解析被中断");
+        } catch (ExecutionException e) {
+            futures.forEach(f -> f.cancel(true));
+            if (e.getCause() instanceof RuntimeException re) throw re;
+            throw new RagException("PDF_BATCH_PARSE_FAILED", "PDF 分页子任务失败，未发布残缺版本。",
+                    HttpStatus.INTERNAL_SERVER_ERROR, true, Map.of());
+        }
+
+        String reason = String.format(Locale.ROOT, "按每批 %d 页拆分为 %d 批并发执行（PDFBox 本地线程隔离，并发上限 %d）",
+                batchSize, batches.size(), routingConfig.pageBatchConcurrency());
+        return new NativeBatchOutcome(new ParsedDocument(PdfBoxParser.ROUTE, totalPages, mergedBlocks), true, batches.size(), reason);
+    }
+
     private ParsedDocument parseAutoPdfWithPrecheck(DocumentItem doc, byte[] bytes, List<Integer> pages, int dpi) {
-        var nativePdf = pdf.parse(bytes, pages);
+        var nativeOutcome = parseNativeWithOptionalPagination(doc, bytes, pages);
+        var nativePdf = nativeOutcome.nativeDoc();
         int pageCount = nativePdf.pageCount();
         var selectedPages = PdfBoxParser.selectedPages(pageCount, pages);
         var nativeByPage = groupByPage(nativePdf.blocks(), PdfBoxParser.ROUTE);
@@ -216,15 +340,32 @@ public class ParserRouter {
             }
         }
 
-        // Fast path: every selected page is clean PURE_TEXT (decorative logos/watermarks already filtered).
+        // Fast path: every selected page is clean PURE_TEXT (still enrich any suspicious small body regions via cropped Region VLM OCR!).
         if (elevatedPages.isEmpty()) {
-            var finalInspections = inspected.stream()
-                    .map(i -> i.withRouting(PdfBoxParser.ROUTE, PdfBoxParser.ROUTE, false, null))
-                    .toList();
-            var allNativeBlocks = flattenPages(selectedPages, nativeByPage);
-            var report = new PdfRouteReport(ParserMode.AUTO.value(), PdfBoxParser.ROUTE, List.of(PdfBoxParser.ROUTE),
-                    "全部选中页面预检为纯文本，优先使用 PDFBox 原生提取", false, null, 0, 0, finalInspections);
-            return new ParsedDocument(PdfBoxParser.ROUTE, pageCount, allNativeBlocks, Map.of(), null, report);
+            var blocksByPage = new LinkedHashMap<Integer, List<ParsedBlock>>();
+            var finalByPage = new LinkedHashMap<Integer, PdfPageInspection>();
+            for (var item : inspected) {
+                blocksByPage.put(item.page(), new ArrayList<>(nativeByPage.getOrDefault(item.page(), List.of())));
+                finalByPage.put(item.page(), item.withRouting(PdfBoxParser.ROUTE, PdfBoxParser.ROUTE, false, null));
+            }
+            int regionCalls = enrichSmallRegionsOnPureTextPages(bytes, blocksByPage, finalByPage);
+            var finalInspections = selectedPages.stream().map(finalByPage::get).filter(Objects::nonNull).toList();
+            var allBlocks = flattenPages(selectedPages, blocksByPage);
+            var parsersUsed = new LinkedHashSet<String>();
+            parsersUsed.add(PdfBoxParser.ROUTE);
+            if (regionCalls > 0 && allBlocks.stream().anyMatch(b -> REGION_VLM.equals(b.meta().parser()))) {
+                parsersUsed.add(REGION_VLM);
+            }
+            boolean anyDegraded = finalInspections.stream().anyMatch(PdfPageInspection::degraded);
+            String reason = regionCalls > 0
+                    ? "全部选中页面预检为纯文本，已对小面积可疑业务图执行裁剪区域 VLM OCR（" + regionCalls + " 处）"
+                    : "全部选中页面预检为纯文本，优先使用 PDFBox 原生提取";
+            var report = new PdfRouteReport(ParserMode.AUTO.value(), PdfBoxParser.ROUTE, List.copyOf(parsersUsed),
+                    reason, anyDegraded, anyDegraded ? "部分小面积图片区域 OCR 失败或超限，已标记待复核" : null,
+                    0, 0, finalInspections, regionCalls,
+                    nativeOutcome.paginationApplied(), routingConfig.pageBatchSize(), nativeOutcome.batchCount(),
+                    nativeOutcome.paginationReason());
+            return new ParsedDocument(PdfBoxParser.ROUTE, pageCount, allBlocks, Map.of(), null, report);
         }
 
         // Prepare per-page output map, seeded with clean PDFBox native pages.
@@ -367,6 +508,9 @@ public class ParserRouter {
             }
         }
 
+        // Also enrich any non-elevated PURE_TEXT pages that contain suspicious small body regions via cropped Region VLM OCR.
+        int regionCalls = enrichSmallRegionsOnPureTextPages(bytes, blocksByPage, finalByPage);
+
         var mergedBlocks = flattenPages(selectedPages, blocksByPage);
         var orderedInspections = selectedPages.stream().map(finalByPage::get).filter(Objects::nonNull).toList();
 
@@ -382,21 +526,151 @@ public class ParserRouter {
                     HttpStatus.BAD_GATEWAY, true, Map.of("pages", selectedPages));
         }
 
-        var parsersUsed = orderedInspections.stream()
-                .map(PdfPageInspection::actualParser)
-                .filter(Objects::nonNull)
-                .distinct()
-                .toList();
+        var parsersUsedSet = new LinkedHashSet<String>();
+        orderedInspections.stream().map(PdfPageInspection::actualParser).filter(Objects::nonNull).forEach(parsersUsedSet::add);
+        if (regionCalls > 0 && mergedBlocks.stream().anyMatch(b -> REGION_VLM.equals(b.meta().parser()))) {
+            parsersUsedSet.add(REGION_VLM);
+        }
+        var parsersUsed = List.copyOf(parsersUsedSet);
         String effectiveParser = parsersUsed.contains(MINERU) ? MINERU
                 : parsersUsed.contains(VLM) ? VLM : PdfBoxParser.ROUTE;
         String routeReason = buildRouteReason(orderedInspections, mineruCalls, vlmPageCalls, fallbackApplied);
+        String paginationNote = mineruCalls > 0
+                ? "MinerU 云端维持单次上传策略（不按每" + routingConfig.pageBatchSize() + "页重复上传）；" + nativeOutcome.paginationReason()
+                : nativeOutcome.paginationReason();
 
         var report = new PdfRouteReport(ParserMode.AUTO.value(), effectiveParser, parsersUsed, routeReason,
-                fallbackApplied, fallbackReason, mineruCalls, vlmPageCalls, orderedInspections);
-        ParsedDocument.Reocr reocr = (parsersUsed.contains(MINERU) || parsersUsed.contains(VLM))
+                fallbackApplied, fallbackReason, mineruCalls, vlmPageCalls, orderedInspections,
+                regionCalls, nativeOutcome.paginationApplied(), routingConfig.pageBatchSize(),
+                nativeOutcome.batchCount(), paginationNote);
+        ParsedDocument.Reocr reocr = (parsersUsed.contains(MINERU) || parsersUsed.contains(VLM) || parsersUsed.contains(REGION_VLM))
                 ? block -> vlmPage(bytes, block.page(), (int) Math.min(dpi * 1.5, 300), null)
                 : null;
         return new ParsedDocument(effectiveParser, pageCount, mergedBlocks, assets, reocr, report);
+    }
+
+    /**
+     * Crops suspicious small body-area image regions on PDFBox-parsed PURE_TEXT pages and runs bounded VLM OCR.
+     * Distinct from full-page VLM OCR: sends genuinely cropped PNG bytes and tags blocks as {@link #REGION_VLM}.
+     * Deduplicates against overlapping native text; any failed/over-budget region is recorded explicitly for review.
+     */
+    private int enrichSmallRegionsOnPureTextPages(byte[] bytes, Map<Integer, List<ParsedBlock>> blocksByPage,
+                                                  Map<Integer, PdfPageInspection> finalByPage) {
+        if (!routingConfig.regionOcrEnabled()) return 0;
+        var semaphore = new Semaphore(Math.max(1, routingConfig.regionOcrConcurrency()));
+        int totalCalls = 0;
+
+        for (var entry : finalByPage.entrySet()) {
+            int pageNo = entry.getKey();
+            var insp = entry.getValue();
+            if (!PdfBoxParser.ROUTE.equals(insp.actualParser()) || insp.smallRegions().isEmpty()) continue;
+
+            var pageBlocks = new ArrayList<>(blocksByPage.getOrDefault(pageNo, List.of()));
+            var failedBboxes = new ArrayList<List<Double>>();
+            int completed = 0;
+            int maxPerPage = Math.max(1, routingConfig.regionMaxPerPage());
+            var pageSize = List.of(insp.pageWidth(), insp.pageHeight());
+
+            // Cap regions per page; excess regions are explicitly flagged as unparsed (never silently dropped).
+            var candidates = insp.smallRegions();
+            if (candidates.size() > maxPerPage) {
+                for (int i = maxPerPage; i < candidates.size(); i++) {
+                    failedBboxes.add(candidates.get(i).rect());
+                }
+            }
+
+            int toRun = Math.min(maxPerPage, candidates.size());
+            var futures = new ArrayList<CompletableFuture<RegionOcrResult>>(toRun);
+            for (int i = 0; i < toRun; i++) {
+                var region = candidates.get(i);
+                int regionIdx = i;
+                var future = new CompletableFuture<RegionOcrResult>();
+                Thread.ofVirtual().start(() -> {
+                    boolean acquired = false;
+                    try {
+                        semaphore.acquire();
+                        acquired = true;
+                        byte[] croppedPng = pdf.renderRegion(bytes, pageNo, region.rect(),
+                                routingConfig.regionOcrDpi(), routingConfig.regionMaxPixels());
+                        String text = mock ? vlm.transcribe(croppedPng, "") : vlm.transcribe(croppedPng, "");
+                        future.complete(new RegionOcrResult(regionIdx, region, text, null));
+                    } catch (Throwable t) {
+                        future.complete(new RegionOcrResult(regionIdx, region, null,
+                                t instanceof RuntimeException re ? sanitizeError(re) : t.getClass().getSimpleName()));
+                    } finally {
+                        if (acquired) semaphore.release();
+                    }
+                });
+                futures.add(future);
+            }
+
+            for (int i = 0; i < futures.size(); i++) {
+                var region = candidates.get(i);
+                totalCalls++;
+                try {
+                    var res = futures.get(i).get(Math.max(500L, routingConfig.regionOcrTimeoutMs()), TimeUnit.MILLISECONDS);
+                    if (res.error() != null || res.text() == null || res.text().isBlank()) {
+                        failedBboxes.add(region.rect());
+                        continue;
+                    }
+                    String cleaned = res.text().strip();
+                    completed++;
+                    // Deduplicate against overlapping native text on the same page.
+                    if (isDuplicateAtRegion(pageBlocks, region.rect(), cleaned)) {
+                        continue;
+                    }
+                    var pos = List.of(new ChunkPosition(pageNo, region.rect(), pageSize));
+                    var block = new ParsedBlock("region-vlm-p" + pageNo + "-" + res.index(), ChunkKind.TEXT, cleaned,
+                            pos, List.of(), pageNo, null, null, null, false, null).withParser(REGION_VLM);
+                    pageBlocks.add(block);
+                } catch (Exception e) {
+                    futures.get(i).cancel(true);
+                    failedBboxes.add(region.rect());
+                }
+            }
+
+            // Re-sort page blocks by top-left reading order after inserting region blocks.
+            pageBlocks.sort(Comparator
+                    .comparingDouble((ParsedBlock b) -> b.positions().isEmpty() ? Double.MAX_VALUE : b.positions().getFirst().rect().get(2))
+                    .thenComparingDouble(b -> b.positions().isEmpty() ? Double.MAX_VALUE : b.positions().getFirst().rect().get(0)));
+            blocksByPage.put(pageNo, pageBlocks);
+
+            if (!failedBboxes.isEmpty() || completed > 0) {
+                boolean degraded = insp.degraded() || !failedBboxes.isEmpty();
+                String degradeReason = !failedBboxes.isEmpty()
+                        ? "第 " + pageNo + " 页有 " + failedBboxes.size() + " 处小面积可疑图片区域未能完成裁剪 OCR（失败或超限），需人工复核"
+                        : insp.degradeReason();
+                finalByPage.put(pageNo, insp.withRegionOutcome(completed, failedBboxes, degraded, degradeReason));
+            }
+        }
+        return totalCalls;
+    }
+
+    private record RegionOcrResult(int index, PdfPageInspection.SmallRegionCandidate region, String text, String error) {}
+
+    private static boolean isDuplicateAtRegion(List<ParsedBlock> existingBlocks, List<Double> rect, String ocrText) {
+        String normOcr = ocrText.replaceAll("\\s+", "").toLowerCase(Locale.ROOT);
+        if (normOcr.isEmpty()) return true;
+        double l1 = rect.get(0), r1 = rect.get(1), t1 = rect.get(2), b1 = rect.get(3);
+        double area1 = Math.max(1.0, (r1 - l1) * (b1 - t1));
+        for (var block : existingBlocks) {
+            boolean overlaps = false;
+            for (var pos : block.positions()) {
+                var r = pos.rect();
+                double ix = Math.max(0.0, Math.min(r1, r.get(1)) - Math.max(l1, r.get(0)));
+                double iy = Math.max(0.0, Math.min(b1, r.get(3)) - Math.max(t1, r.get(2)));
+                if (ix * iy / area1 >= 0.35) {
+                    overlaps = true;
+                    break;
+                }
+            }
+            if (!overlaps) continue;
+            String normExisting = block.text().replaceAll("\\s+", "").toLowerCase(Locale.ROOT);
+            if (normExisting.equals(normOcr) || normExisting.contains(normOcr)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private ParsedDocument parseLegacyAutoPdf(DocumentItem doc, byte[] bytes, ParseRequest options,

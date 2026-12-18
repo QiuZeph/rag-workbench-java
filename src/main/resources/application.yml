@@ -209,3 +209,43 @@ rag:
     repeated-decorative-max-area-ratio: ${RAG_PDF_ROUTING_REPEATED_DECORATIVE_MAX_AREA:0.08}
     mineru-whole-doc-page-ratio: ${RAG_PDF_ROUTING_MINERU_WHOLE_DOC_RATIO:0.50}
     vlm-max-fallback-pages: ${RAG_PDF_ROUTING_VLM_MAX_FALLBACK_PAGES:20}
+    region-ocr-enabled: ${RAG_PDF_REGION_OCR_ENABLED:true}
+    region-min-area-ratio: ${RAG_PDF_REGION_MIN_AREA_RATIO:0.008}
+    region-min-dimension-pt: ${RAG_PDF_REGION_MIN_DIM_PT:28.0}
+    region-max-per-page: ${RAG_PDF_REGION_MAX_PER_PAGE:4}
+    region-max-pixels: ${RAG_PDF_REGION_MAX_PIXELS:2000000}
+    region-ocr-timeout-ms: ${RAG_PDF_REGION_OCR_TIMEOUT_MS:15000}
+    region-ocr-concurrency: ${RAG_PDF_REGION_OCR_CONCURRENCY:2}
+    region-ocr-dpi: ${RAG_PDF_REGION_OCR_DPI:180}
+    pagination-enabled: ${RAG_PDF_PAGINATION_ENABLED:true}
+    page-batch-size: ${RAG_PDF_PAGE_BATCH_SIZE:10}
+    page-batch-concurrency: ${RAG_PDF_PAGE_BATCH_CONCURRENCY:3}
+    page-batch-timeout-ms: ${RAG_PDF_PAGE_BATCH_TIMEOUT_MS:30000}
+    page-batch-max-retries: ${RAG_PDF_PAGE_BATCH_MAX_RETRIES:1}
+  enrichment:
+    enabled: ${RAG_ENRICHMENT_ENABLED:false}
+    max-summary-chars: ${RAG_ENRICHMENT_MAX_SUMMARY_CHARS:300}
+    max-keywords: ${RAG_ENRICHMENT_MAX_KEYWORDS:8}
+  langfuse:
+    enabled: ${RAG_LANGFUSE_ENABLED:false}
+    base-url: ${RAG_LANGFUSE_BASE_URL:}
+    public-key: ${RAG_LANGFUSE_PUBLIC_KEY:}
+    secret-key: ${RAG_LANGFUSE_SECRET_KEY:}
+    max-queue-size: ${RAG_LANGFUSE_MAX_QUEUE_SIZE:512}
+    flush-interval-ms: ${RAG_LANGFUSE_FLUSH_INTERVAL_MS:2000}
+    timeout-ms: ${RAG_LANGFUSE_TIMEOUT_MS:3000}
+    include-raw-text: ${RAG_LANGFUSE_INCLUDE_RAW_TEXT:false}
+  ppt:
+    soffice-path: ${RAG_PPT_SOFFICE_PATH:}
+    timeout-ms: ${RAG_PPT_TIMEOUT_MS:30000}
+    max-output-bytes: ${RAG_PPT_MAX_OUTPUT_BYTES:52428800}
+  url-subdoc:
+    enabled: ${RAG_URL_SUBDOC_ENABLED:false}
+    allowed-domains: []
+    max-links-per-doc: ${RAG_URL_SUBDOC_MAX_LINKS:5}
+    max-bytes: ${RAG_URL_SUBDOC_MAX_BYTES:5242880}
+    timeout-ms: ${RAG_URL_SUBDOC_TIMEOUT_MS:10000}
+    allowed-content-types:
+      - text/plain
+      - text/markdown
+      - application/pdf

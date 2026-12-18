@@ -2,6 +2,7 @@ package com.ragworkbench.contract;
 
 import com.fasterxml.jackson.annotation.JsonInclude;
 import java.util.List;
+import java.util.Map;
 
 public record ChunkMeta(
         @JsonInclude(JsonInclude.Include.NON_NULL) String parser,
@@ -19,26 +20,37 @@ public record ChunkMeta(
         @JsonInclude(JsonInclude.Include.NON_NULL) String qualitySeverity,
         @JsonInclude(JsonInclude.Include.NON_NULL) String sheetName,
         @JsonInclude(JsonInclude.Include.NON_NULL) Integer rowStart,
-        @JsonInclude(JsonInclude.Include.NON_NULL) Integer rowEnd
+        @JsonInclude(JsonInclude.Include.NON_NULL) Integer rowEnd,
+        @JsonInclude(JsonInclude.Include.NON_NULL) Map<String, String> headerKeyMap
 ) {
     public ChunkMeta(String parser, PipelineType pipelineType, String clauseNo, Integer tableRows,
                      List<Integer> tableSpanPages, Boolean tableHeaderDeduped, String tableHtml,
                      Boolean ocrFixed, String ocrDiffSummary, Boolean lowConfidence) {
         this(parser, pipelineType, clauseNo, tableRows, tableSpanPages, tableHeaderDeduped, tableHtml,
-                ocrFixed, ocrDiffSummary, lowConfidence, null, null, null, null, null, null);
+                ocrFixed, ocrDiffSummary, lowConfidence, null, null, null, null, null, null, null);
+    }
+
+    public ChunkMeta(String parser, PipelineType pipelineType, String clauseNo, Integer tableRows,
+                     List<Integer> tableSpanPages, Boolean tableHeaderDeduped, String tableHtml,
+                     Boolean ocrFixed, String ocrDiffSummary, Boolean lowConfidence,
+                     List<String> sourceBlockIds, List<String> qualityIssueCodes, String qualitySeverity,
+                     String sheetName, Integer rowStart, Integer rowEnd) {
+        this(parser, pipelineType, clauseNo, tableRows, tableSpanPages, tableHeaderDeduped, tableHtml,
+                ocrFixed, ocrDiffSummary, lowConfidence, sourceBlockIds, qualityIssueCodes, qualitySeverity,
+                sheetName, rowStart, rowEnd, null);
     }
 
     public ChunkMeta withQuality(List<String> issueCodes, String severity) {
         return new ChunkMeta(parser, pipelineType, clauseNo, tableRows, tableSpanPages, tableHeaderDeduped,
                 tableHtml, ocrFixed, ocrDiffSummary, lowConfidence, sourceBlockIds,
                 issueCodes == null || issueCodes.isEmpty() ? null : List.copyOf(issueCodes),
-                severity, sheetName, rowStart, rowEnd);
+                severity, sheetName, rowStart, rowEnd, headerKeyMap);
     }
 
     public ChunkMeta withSourceBlocks(List<String> blockIds) {
         return new ChunkMeta(parser, pipelineType, clauseNo, tableRows, tableSpanPages, tableHeaderDeduped,
                 tableHtml, ocrFixed, ocrDiffSummary, lowConfidence,
                 blockIds == null || blockIds.isEmpty() ? null : List.copyOf(blockIds),
-                qualityIssueCodes, qualitySeverity, sheetName, rowStart, rowEnd);
+                qualityIssueCodes, qualitySeverity, sheetName, rowStart, rowEnd, headerKeyMap);
     }
 }

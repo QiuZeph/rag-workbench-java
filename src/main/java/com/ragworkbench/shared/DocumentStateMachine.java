@@ -35,7 +35,8 @@ public final class DocumentStateMachine {
                 doc.pipelineType(), doc.parser(), doc.chunker(), doc.pageCount(), doc.chunkCount(),
                 doc.needsReviewCount(), error, doc.department(), doc.accessRoles(), doc.createdAt(), at,
                 doc.reviewMode(), doc.qualityStatus(), doc.qualityIssueCount(), doc.approvalSource(),
-                doc.approvedBy(), doc.approvedAt(), doc.layoutSnapshotKey(), doc.qualityReportKey());
+                doc.approvedBy(), doc.approvedAt(), doc.layoutSnapshotKey(), doc.qualityReportKey(),
+                doc.docSummary(), doc.docKeywords(), doc.enrichmentStatus(), doc.enrichmentError(), doc.parentDocId(), doc.sourceUrl());
     }
 
     public static void validate(DocumentStatus from, DocumentStatus to) {

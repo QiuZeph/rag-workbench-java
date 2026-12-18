@@ -36,7 +36,7 @@ public record ParsedBlock(String id, ChunkKind kind, String text, List<ChunkPosi
         var updatedMeta = new ChunkMeta(parserName, meta.pipelineType(), meta.clauseNo(), meta.tableRows(),
                 meta.tableSpanPages(), meta.tableHeaderDeduped(), meta.tableHtml(), meta.ocrFixed(),
                 meta.ocrDiffSummary(), meta.lowConfidence(), meta.sourceBlockIds(), meta.qualityIssueCodes(),
-                meta.qualitySeverity(), meta.sheetName(), meta.rowStart(), meta.rowEnd());
+                meta.qualitySeverity(), meta.sheetName(), meta.rowStart(), meta.rowEnd(), meta.headerKeyMap());
         return revise(text, needsReview, updatedMeta);
     }
 }

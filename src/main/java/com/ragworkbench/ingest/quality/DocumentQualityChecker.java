@@ -228,7 +228,8 @@ public class DocumentQualityChecker {
             // 4.5 Coordinate / bbox validation ONLY for coordinate-capable PDF parsers (per-chunk aware for hybrid PDF)
             String chunkParser = chunk.meta() != null && chunk.meta().parser() != null && !chunk.meta().parser().isBlank()
                     ? chunk.meta().parser() : parser;
-            boolean chunkSupportsCoords = isPdf && (PdfBoxParser.ROUTE.equals(chunkParser) || ParserRouter.MINERU.equals(chunkParser));
+            boolean chunkSupportsCoords = isPdf && (PdfBoxParser.ROUTE.equals(chunkParser)
+                    || ParserRouter.MINERU.equals(chunkParser) || ParserRouter.REGION_VLM.equals(chunkParser));
             if (chunkSupportsCoords) {
                 if (chunk.positions().isEmpty()) {
                     issues.add(issue("BBOX_MISSING", QualitySeverity.REVIEW, doc, blockId, chunk.id(), page, null,
@@ -362,6 +363,14 @@ public class DocumentQualityChecker {
                 issues.add(issue("SCANNED_PAGE_OCR_UNAVAILABLE", QualitySeverity.REVIEW, doc, null, chunkId,
                         page.page(), bbox, reason, "actualParser=" + page.actualParser(), "MinerU or VLM OCR",
                         "恢复 MinerU/VLM 服务后对该页执行局部重解析，禁止直接静默入库。"));
+            } else if (!page.unparsedRegionBboxes().isEmpty()) {
+                for (var regionRect : page.unparsedRegionBboxes()) {
+                    issues.add(issue("UNPARSED_SMALL_REGION_RISK", QualitySeverity.REVIEW, doc, null, chunkId,
+                            page.page(), regionRect,
+                            "第 " + page.page() + " 页存在小面积可疑图片区域未能完成裁剪 OCR（服务不可用、超时或超出单页预算），可能漏掉重要条款。",
+                            "unparsedRegions=" + page.unparsedRegionBboxes().size(), "全部可疑区域完成识别或人工确认",
+                            "请在审核台对照高亮区域原文确认内容，或使用局部重解析补全后再放行。"));
+                }
             } else if (page.degraded()) {
                 issues.add(issue("PDF_PARSER_DEGRADED", QualitySeverity.WARNING, doc, null, chunkId,
                         page.page(), bbox,

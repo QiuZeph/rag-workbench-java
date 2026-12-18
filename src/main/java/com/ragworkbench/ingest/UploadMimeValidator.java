@@ -14,7 +14,7 @@ import java.util.Set;
 
 @Component
 public class UploadMimeValidator {
-    public static final Set<String> EXTENSIONS = Set.of("pdf", "docx", "xlsx", "md", "txt", "csv");
+    public static final Set<String> EXTENSIONS = Set.of("pdf", "docx", "xlsx", "md", "txt", "csv", "ppt", "pptx");
     private static final int PEEK = 64 * 1024;
     private final Tika tika = new Tika();
 
@@ -30,8 +30,10 @@ public class UploadMimeValidator {
         String mime = tika.detect(new ByteArrayInputStream(prefix));
         boolean allowed = switch (ext) {
             case "pdf" -> mime.equals("application/pdf");
-            case "docx", "xlsx" -> mime.equals("application/zip") || mime.equals("application/x-tika-ooxml")
+            case "docx", "xlsx", "pptx" -> mime.equals("application/zip") || mime.equals("application/x-tika-ooxml")
                     || mime.equals(ObjectStore.mimeFor("file." + ext));
+            case "ppt" -> mime.equals("application/x-tika-msoffice")
+                    || mime.equals("application/vnd.ms-powerpoint");
             case "md", "txt", "csv" -> isText(prefix, mime);
             default -> false;
         };
