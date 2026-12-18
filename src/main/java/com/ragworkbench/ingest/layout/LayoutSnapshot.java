@@ -6,6 +6,7 @@ import com.ragworkbench.contract.ChunkKind;
 import com.ragworkbench.contract.ChunkMeta;
 import com.ragworkbench.contract.ChunkPosition;
 import com.ragworkbench.ingest.ParsedBlock;
+import com.ragworkbench.ingest.pdf.PdfRouteReport;
 
 import java.util.List;
 
@@ -22,10 +23,29 @@ public record LayoutSnapshot(
         @JsonInclude(JsonInclude.Include.NON_NULL) BBoxSpace coordinateSystem,
         List<LayoutBlock> blocks,
         List<String> assetKeys,
-        long createdAt
+        long createdAt,
+        @JsonInclude(JsonInclude.Include.NON_NULL) PdfRouteReport routeReport
 ) {
     public static final String CURRENT_SCHEMA_VERSION = "1.0";
     public static final String STAGE_POST_OCR_PRE_CHUNK = "post_ocr_pre_chunk";
+
+    public LayoutSnapshot(
+            String schemaVersion,
+            String stage,
+            String docId,
+            int docVersion,
+            String sourceSha256,
+            String parser,
+            String parserImplVersion,
+            String parseConfigDigest,
+            Integer pageCount,
+            BBoxSpace coordinateSystem,
+            List<LayoutBlock> blocks,
+            List<String> assetKeys,
+            long createdAt) {
+        this(schemaVersion, stage, docId, docVersion, sourceSha256, parser, parserImplVersion,
+                parseConfigDigest, pageCount, coordinateSystem, blocks, assetKeys, createdAt, null);
+    }
 
     public LayoutSnapshot {
         blocks = blocks == null ? List.of() : List.copyOf(blocks);

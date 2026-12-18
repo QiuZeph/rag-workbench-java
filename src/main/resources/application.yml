@@ -180,3 +180,22 @@ rag:
     oversized-chunk-units-review: ${RAG_QUALITY_OVERSIZED_CHUNK_UNITS_REVIEW:3500}
     bbox-tolerance-pt: ${RAG_QUALITY_BBOX_TOLERANCE_PT:5.0}
     table-max-rows-per-chunk: ${RAG_CHUNKER_TABLE_MAX_ROWS:20}
+  pdf-routing:
+    enabled: ${RAG_PDF_ROUTING_ENABLED:true}
+    vlm-fallback-enabled: ${RAG_PDF_ROUTING_VLM_FALLBACK_ENABLED:true}
+    min-text-chars-for-pure-text: ${RAG_PDF_ROUTING_MIN_TEXT_CHARS:25}
+    garbled-ratio-threshold: ${RAG_PDF_ROUTING_GARBLED_RATIO:0.30}
+    full-page-image-coverage-ratio: ${RAG_PDF_ROUTING_FULL_PAGE_IMAGE_RATIO:0.60}
+    dominant-scan-image-coverage-ratio: ${RAG_PDF_ROUTING_DOMINANT_SCAN_RATIO:0.75}
+    mixed-image-min-coverage-ratio: ${RAG_PDF_ROUTING_MIXED_IMAGE_MIN_RATIO:0.06}
+    single-content-image-min-coverage-ratio: ${RAG_PDF_ROUTING_SINGLE_IMAGE_MIN_RATIO:0.04}
+    decorative-max-area-ratio: ${RAG_PDF_ROUTING_DECORATIVE_MAX_AREA:0.025}
+    decorative-edge-band-ratio: ${RAG_PDF_ROUTING_DECORATIVE_EDGE_BAND:0.14}
+    decorative-edge-max-area-ratio: ${RAG_PDF_ROUTING_DECORATIVE_EDGE_MAX_AREA:0.035}
+    decorative-min-dimension-pt: ${RAG_PDF_ROUTING_DECORATIVE_MIN_DIM_PT:36.0}
+    decorative-max-aspect-ratio: ${RAG_PDF_ROUTING_DECORATIVE_MAX_ASPECT:12.0}
+    watermark-max-alpha: ${RAG_PDF_ROUTING_WATERMARK_MAX_ALPHA:0.35}
+    repeated-decorative-min-page-ratio: ${RAG_PDF_ROUTING_REPEATED_DECORATIVE_RATIO:0.50}
+    repeated-decorative-max-area-ratio: ${RAG_PDF_ROUTING_REPEATED_DECORATIVE_MAX_AREA:0.08}
+    mineru-whole-doc-page-ratio: ${RAG_PDF_ROUTING_MINERU_WHOLE_DOC_RATIO:0.50}
+    vlm-max-fallback-pages: ${RAG_PDF_ROUTING_VLM_MAX_FALLBACK_PAGES:20}

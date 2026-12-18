@@ -9,6 +9,7 @@ import com.ragworkbench.error.RagException;
 import com.ragworkbench.ingest.ParsedBlock;
 import com.ragworkbench.ingest.ParserRouter;
 import com.ragworkbench.ingest.PdfBoxParser;
+import com.ragworkbench.ingest.pdf.PdfRouteReport;
 import com.ragworkbench.storage.object.ObjectStore;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Component;
@@ -35,6 +36,12 @@ public class LayoutSnapshotStore {
 
     public LayoutSnapshot buildSnapshot(DocumentItem doc, String parser, Integer pageCount, ParseRequest options,
                                         boolean ocrFixEnabled, List<ParsedBlock> blocks, Collection<String> assetNames) {
+        return buildSnapshot(doc, parser, pageCount, options, ocrFixEnabled, blocks, assetNames, null);
+    }
+
+    public LayoutSnapshot buildSnapshot(DocumentItem doc, String parser, Integer pageCount, ParseRequest options,
+                                        boolean ocrFixEnabled, List<ParsedBlock> blocks, Collection<String> assetNames,
+                                        PdfRouteReport routeReport) {
         String digest = parseConfigDigest(doc.ext(), parser, options, ocrFixEnabled);
         boolean hasCoords = blocks.stream().anyMatch(b -> !b.positions().isEmpty());
         BBoxSpace coordSpace = hasCoords ? BBoxSpace.PDF_POINTS : null;
@@ -95,7 +102,8 @@ public class LayoutSnapshotStore {
                 coordSpace,
                 layoutBlocks,
                 assetKeys,
-                System.currentTimeMillis());
+                System.currentTimeMillis(),
+                routeReport);
     }
 
     public String saveAndVerify(LayoutSnapshot snapshot) throws IOException {
@@ -145,6 +153,12 @@ public class LayoutSnapshotStore {
 
     public Optional<LayoutSnapshot> trySplicePages(DocumentItem doc, List<Integer> reparsedPages,
                                                    List<ParsedBlock> replacementBlocks, Collection<String> newAssetNames) {
+        return trySplicePages(doc, reparsedPages, replacementBlocks, newAssetNames, null);
+    }
+
+    public Optional<LayoutSnapshot> trySplicePages(DocumentItem doc, List<Integer> reparsedPages,
+                                                   List<ParsedBlock> replacementBlocks, Collection<String> newAssetNames,
+                                                   PdfRouteReport partialRouteReport) {
         if (doc.layoutSnapshotKey() == null || reparsedPages == null || reparsedPages.isEmpty()) {
             return Optional.empty();
         }
@@ -186,15 +200,35 @@ public class LayoutSnapshotStore {
                     assets.add(name.contains("/") ? name : doc.id() + "/assets/" + name);
                 }
             }
-            var rebuilt = buildSnapshot(doc, base.parser(), base.pageCount(), null, false, merged, assets);
+            var mergedRoute = mergeRouteReports(base.routeReport(), partialRouteReport);
+            var rebuilt = buildSnapshot(doc, base.parser(), base.pageCount(), null, false, merged, assets, mergedRoute);
             // Preserve base parseConfigDigest to keep config provenance intact.
             return Optional.of(new LayoutSnapshot(rebuilt.schemaVersion(), rebuilt.stage(), rebuilt.docId(),
                     rebuilt.docVersion(), rebuilt.sourceSha256(), rebuilt.parser(), rebuilt.parserImplVersion(),
                     base.parseConfigDigest(), rebuilt.pageCount(), rebuilt.coordinateSystem(),
-                    rebuilt.blocks(), rebuilt.assetKeys(), System.currentTimeMillis()));
+                    rebuilt.blocks(), rebuilt.assetKeys(), System.currentTimeMillis(), mergedRoute));
         } catch (IOException | RuntimeException e) {
             return Optional.empty();
         }
+    }
+
+    private static PdfRouteReport mergeRouteReports(PdfRouteReport base, PdfRouteReport partial) {
+        if (base == null) return partial;
+        if (partial == null) return base;
+        var byPage = new LinkedHashMap<Integer, com.ragworkbench.ingest.pdf.PdfPageInspection>();
+        for (var p : base.pages()) byPage.put(p.page(), p);
+        for (var p : partial.pages()) byPage.put(p.page(), p);
+        var mergedPages = byPage.values().stream()
+                .sorted(Comparator.comparingInt(com.ragworkbench.ingest.pdf.PdfPageInspection::page))
+                .toList();
+        var parsersUsed = mergedPages.stream()
+                .map(com.ragworkbench.ingest.pdf.PdfPageInspection::actualParser)
+                .filter(Objects::nonNull).distinct().toList();
+        return new PdfRouteReport(base.requestedMode(), base.effectiveParser(), parsersUsed,
+                base.routeReason() + "；局部重解析已更新", base.fallbackApplied() || partial.fallbackApplied(),
+                partial.fallbackReason() != null ? partial.fallbackReason() : base.fallbackReason(),
+                base.mineruCalls() + partial.mineruCalls(), base.vlmPageCalls() + partial.vlmPageCalls(),
+                mergedPages);
     }
 
     public String saveQualityReport(DocumentQualityReport report) throws IOException {

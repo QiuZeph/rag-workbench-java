@@ -7,6 +7,9 @@ import com.ragworkbench.ingest.ParsedBlock;
 import com.ragworkbench.ingest.ParserRouter;
 import com.ragworkbench.ingest.PdfBoxParser;
 import com.ragworkbench.ingest.layout.LayoutSnapshot;
+import com.ragworkbench.ingest.pdf.PdfPageInspection;
+import com.ragworkbench.ingest.pdf.PdfPageType;
+import com.ragworkbench.ingest.pdf.PdfRouteReport;
 import org.springframework.stereotype.Component;
 
 import java.text.Normalizer;
@@ -30,6 +33,13 @@ public class DocumentQualityChecker {
 
     public CheckResult check(DocumentItem doc, LayoutSnapshot snapshot, List<ParsedBlock> blocks,
                              List<ChunkItem> chunks, boolean ocrFixSkipped, boolean partialReparse) {
+        return check(doc, snapshot, blocks, chunks, ocrFixSkipped, partialReparse,
+                snapshot == null ? null : snapshot.routeReport());
+    }
+
+    public CheckResult check(DocumentItem doc, LayoutSnapshot snapshot, List<ParsedBlock> blocks,
+                             List<ChunkItem> chunks, boolean ocrFixSkipped, boolean partialReparse,
+                             PdfRouteReport routeReport) {
         var issues = new ArrayList<QualityIssue>();
         String parser = doc.parser();
         String ext = doc.ext() == null ? "" : doc.ext().toLowerCase(Locale.ROOT);
@@ -41,6 +51,11 @@ public class DocumentQualityChecker {
             issues.add(issue("EMPTY_DOCUMENT_CHUNKS", QualitySeverity.ERROR, doc, null, null, null, null,
                     "解析与切片后未生成任何有效切片。", "0", ">= 1", "请检查原文件是否损坏或切换解析器后重新解析。"));
             return finish(doc, parser, ext, chunks == null ? List.of() : chunks, issues, partialReparse);
+        }
+
+        // 1b. PDF page precheck & routing degradation / mixed-page image omission risk checks
+        if (isPdf && routeReport != null) {
+            checkPdfRoutingRisks(doc, routeReport, chunks, issues);
         }
 
         long totalDocChars = 0;
@@ -210,8 +225,11 @@ public class DocumentQualityChecker {
                 }
             }
 
-            // 4.5 Coordinate / bbox validation ONLY for coordinate-capable PDF parsers
-            if (supportsCoords) {
+            // 4.5 Coordinate / bbox validation ONLY for coordinate-capable PDF parsers (per-chunk aware for hybrid PDF)
+            String chunkParser = chunk.meta() != null && chunk.meta().parser() != null && !chunk.meta().parser().isBlank()
+                    ? chunk.meta().parser() : parser;
+            boolean chunkSupportsCoords = isPdf && (PdfBoxParser.ROUTE.equals(chunkParser) || ParserRouter.MINERU.equals(chunkParser));
+            if (chunkSupportsCoords) {
                 if (chunk.positions().isEmpty()) {
                     issues.add(issue("BBOX_MISSING", QualitySeverity.REVIEW, doc, blockId, chunk.id(), page, null,
                             "PDF 切片缺少应有的物理页码与 bbox 坐标。", "0 positions", ">= 1 position",
@@ -264,21 +282,27 @@ public class DocumentQualityChecker {
             }
 
             // Preserve genuine structural/reparse needsReview signals without forcing review merely for SCAN_OCR/VLM/MinerU
-            boolean blanketParserDefault = !partialReparse && chunk.kind() != ChunkKind.TABLE
+            boolean crossPageUnverifiedTable = chunk.kind() == ChunkKind.TABLE
+                    && chunk.meta() != null
+                    && chunk.meta().tableSpanPages() != null
+                    && chunk.meta().tableSpanPages().size() > 1
+                    && !Boolean.TRUE.equals(chunk.meta().tableHeaderDeduped());
+            boolean blanketParserDefault = !partialReparse
+                    && !crossPageUnverifiedTable
                     && (doc.pipelineType() == PipelineType.SCAN_OCR
-                    || ParserRouter.VLM.equals(parser)
-                    || ParserRouter.MINERU.equals(parser));
+                    || ParserRouter.VLM.equals(chunkParser)
+                    || ParserRouter.MINERU.equals(chunkParser));
             if (chunk.needsReview() && !blanketParserDefault
                     && issues.stream().noneMatch(i -> Objects.equals(i.chunkId(), chunk.id())
                     && (i.severity() == QualitySeverity.REVIEW || i.severity() == QualitySeverity.ERROR))) {
-                String reason = chunk.kind() == ChunkKind.TABLE
+                String reason = crossPageUnverifiedTable
                         ? "跨页表格合并或列结构存在异常，需人工复核。"
                         : partialReparse ? "局部重解析完成，请人工核对修正结果。" : "解析/纠错阶段标记该切片待人工复核。";
-                String code = chunk.kind() == ChunkKind.TABLE ? "TABLE_MERGE_ANOMALY"
+                String code = crossPageUnverifiedTable ? "TABLE_MERGE_ANOMALY"
                         : partialReparse ? "PARTIAL_REPARSE_REVIEW" : "PARSER_FLAGGED_REVIEW";
                 // Partial reparse already transitions the document to REVIEWING for human sign-off;
-                // do not emit a blocking REVIEW issue when the reparsed text itself passes all real quality rules.
-                QualitySeverity severity = partialReparse && chunk.kind() != ChunkKind.TABLE
+                // do not emit a blocking REVIEW issue when the reparsed content itself passes all real quality rules.
+                QualitySeverity severity = partialReparse && !crossPageUnverifiedTable
                         ? QualitySeverity.WARNING : QualitySeverity.REVIEW;
                 issues.add(issue(code, severity, doc, blockId, chunk.id(), page, bbox,
                         reason, "needsReview=true", "false", "核对原文内容确认无误后取消待审标记。"));
@@ -300,6 +324,52 @@ public class DocumentQualityChecker {
         }
 
         return finish(doc, parser, ext, chunks, issues, partialReparse);
+    }
+
+    private void checkPdfRoutingRisks(DocumentItem doc, PdfRouteReport routeReport,
+                                      List<ChunkItem> chunks, List<QualityIssue> issues) {
+        if (routeReport == null || routeReport.pages().isEmpty()) return;
+        // Map first chunk per page so page-level mixed-image omission risks link directly to the workbench chunk view.
+        var firstChunkByPage = new HashMap<Integer, ChunkItem>();
+        for (var chunk : chunks) {
+            if (chunk.parentId() != null || firstChunkByPage.values().stream().noneMatch(c -> c.id().equals(chunk.id()))) {
+                for (var pos : chunk.positions()) {
+                    firstChunkByPage.putIfAbsent(pos.page(), chunk);
+                }
+            }
+        }
+        for (PdfPageInspection page : routeReport.pages()) {
+            ChunkItem anchor = firstChunkByPage.get(page.page());
+            String chunkId = anchor == null ? null : anchor.id();
+            List<Double> bbox = !page.contentImageUnionBbox().isEmpty()
+                    ? page.contentImageUnionBbox()
+                    : (anchor == null ? null : firstRect(anchor.positions()));
+
+            if (page.pageType() == PdfPageType.MIXED_TEXT_IMAGE && PdfBoxParser.ROUTE.equals(page.actualParser())) {
+                String actual = String.format(Locale.ROOT, "%d 张内容图，覆盖 %s（单图最大 %s）",
+                        page.contentImageCount(), pct(page.contentImageCoverage()), pct(page.maxSingleImageCoverage()));
+                String reason = page.degraded() && page.degradeReason() != null
+                        ? "第 " + page.page() + " 页为图文混排页，" + page.degradeReason() + "。"
+                        : "第 " + page.page() + " 页为图文混排页（存在非装饰性内容图片），但仅由 PDFBox 原生提取正文，存在图内表格/业务规则漏识别风险。";
+                issues.add(issue("MIXED_PAGE_IMAGE_OMISSION_RISK", QualitySeverity.REVIEW, doc, null, chunkId,
+                        page.page(), bbox, reason, actual, "需由 MinerU/VLM 视觉解析或人工确认",
+                        "建议对该页使用 MinerU 或 VLM OCR 局部重解析，或对照原页确认无遗漏图内业务信息后再放行。"));
+            } else if ((page.pageType() == PdfPageType.SCANNED || page.pageType() == PdfPageType.GARBLED_TEXT)
+                    && page.degraded()) {
+                String reason = "第 " + page.page() + " 页为"
+                        + (page.pageType() == PdfPageType.SCANNED ? "扫描页" : "乱码页")
+                        + "，但 MinerU/VLM 解析能力不可用，未能完成视觉识别。";
+                issues.add(issue("SCANNED_PAGE_OCR_UNAVAILABLE", QualitySeverity.REVIEW, doc, null, chunkId,
+                        page.page(), bbox, reason, "actualParser=" + page.actualParser(), "MinerU or VLM OCR",
+                        "恢复 MinerU/VLM 服务后对该页执行局部重解析，禁止直接静默入库。"));
+            } else if (page.degraded()) {
+                issues.add(issue("PDF_PARSER_DEGRADED", QualitySeverity.WARNING, doc, null, chunkId,
+                        page.page(), bbox,
+                        "第 " + page.page() + " 页发生解析器降级：" + (page.degradeReason() == null ? "回退至原生解析" : page.degradeReason()),
+                        "actual=" + page.actualParser(), "target=" + page.targetParser(),
+                        "可抽检该页排版与表格完整性。"));
+            }
+        }
     }
 
     private void checkBlockLayout(DocumentItem doc, List<ParsedBlock> blocks, boolean supportsCoords, List<QualityIssue> issues) {

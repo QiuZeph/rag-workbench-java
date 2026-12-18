@@ -448,6 +448,12 @@ public class IngestPipelineService implements IngestJobHandler {
         doc = IngestRecords.withParse(doc, type, doc.parser(), doc.chunker(), doc.pageCount());
         stage(status, JobStage.PARSER_ROUTE, 18, "解析文档");
         var parsed = parser.parse(doc, bytes, options, pages, work.dpi());
+        if (parsed.routeReport() != null) {
+            LOG.info("PDF routing for doc {}: effective={} parsers={} mineruCalls={} vlmPages={} degraded={} reason={}",
+                    doc.id(), parsed.routeReport().effectiveParser(), parsed.routeReport().parsersUsed(),
+                    parsed.routeReport().mineruCalls(), parsed.routeReport().vlmPageCalls(),
+                    parsed.routeReport().degradedPages().size(), parsed.routeReport().routeReason());
+        }
         var savedAssets = new ArrayList<String>();
         for (var asset : parsed.assets().entrySet()) {
             String name = asset.getKey();
@@ -473,10 +479,10 @@ public class IngestPipelineService implements IngestJobHandler {
         String layoutSnapshotKey = doc.layoutSnapshotKey();
         if (pages == null) {
             snapshot = layoutStore.buildSnapshot(doc, parsed.parser(), parsed.pageCount(), options, fix,
-                    corrected.blocks(), savedAssets);
+                    corrected.blocks(), savedAssets, parsed.routeReport());
             layoutSnapshotKey = layoutStore.saveAndVerify(snapshot);
         } else {
-            var spliced = layoutStore.trySplicePages(doc, pages, corrected.blocks(), savedAssets);
+            var spliced = layoutStore.trySplicePages(doc, pages, corrected.blocks(), savedAssets, parsed.routeReport());
             if (spliced.isPresent()) {
                 snapshot = spliced.get();
                 layoutSnapshotKey = layoutStore.saveAndVerify(snapshot);
@@ -496,8 +502,11 @@ public class IngestPipelineService implements IngestJobHandler {
         var chunks = pages == null ? replacements : splice(previous, affected, replacements, provenance, replacementPages);
         chunks = IngestRecords.refreshSearchability(previous, chunks);
 
-        // Run unified DocumentQualityChecker (format- & parser-aware).
-        var check = qualityChecker.check(doc, snapshot, blocksForChunk, chunks, corrected.ocrFixSkipped(), pages != null);
+        // Run unified DocumentQualityChecker (format- & parser-aware, including PDF mixed-page omission risks).
+        var effectiveRouteReport = snapshot != null && snapshot.routeReport() != null
+                ? snapshot.routeReport() : parsed.routeReport();
+        var check = qualityChecker.check(doc, snapshot, blocksForChunk, chunks, corrected.ocrFixSkipped(),
+                pages != null, effectiveRouteReport);
         var report = check.report();
         var annotatedChunks = check.annotatedChunks();
         String qualityReportKey = persistQualityReport(report);

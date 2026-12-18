@@ -30,4 +30,13 @@ public record ParsedBlock(String id, ChunkKind kind, String text, List<ChunkPosi
     public ParsedBlock onPage(int number, boolean review) {
         return new ParsedBlock(id, kind, text, positions, headingPath, number, charHeight, rows, imageUrl, review, meta);
     }
+
+    public ParsedBlock withParser(String parserName) {
+        if (parserName == null || parserName.isBlank()) return this;
+        var updatedMeta = new ChunkMeta(parserName, meta.pipelineType(), meta.clauseNo(), meta.tableRows(),
+                meta.tableSpanPages(), meta.tableHeaderDeduped(), meta.tableHtml(), meta.ocrFixed(),
+                meta.ocrDiffSummary(), meta.lowConfidence(), meta.sourceBlockIds(), meta.qualityIssueCodes(),
+                meta.qualitySeverity(), meta.sheetName(), meta.rowStart(), meta.rowEnd());
+        return revise(text, needsReview, updatedMeta);
+    }
 }

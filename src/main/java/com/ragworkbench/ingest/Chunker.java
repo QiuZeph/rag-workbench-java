@@ -405,7 +405,8 @@ public final class Chunker {
                     sourceBlockIds.add(src.id());
                 }
             }
-            var metadata = new ChunkMeta(doc.parser(), doc.pipelineType(), meta.clauseNo(), meta.tableRows(),
+            String blockParser = meta.parser() != null && !meta.parser().isBlank() ? meta.parser() : doc.parser();
+            var metadata = new ChunkMeta(blockParser, doc.pipelineType(), meta.clauseNo(), meta.tableRows(),
                     meta.tableSpanPages(), meta.tableHeaderDeduped(), meta.tableHtml(), meta.ocrFixed(), meta.ocrDiffSummary(), meta.lowConfidence(),
                     sourceBlockIds.isEmpty() ? null : List.copyOf(sourceBlockIds),
                     meta.qualityIssueCodes(), meta.qualitySeverity(), meta.sheetName(), meta.rowStart(), meta.rowEnd());

@@ -18,14 +18,13 @@ public final class ReadingOrderNormalizer {
 
     public static List<ParsedBlock> normalize(String parser, List<ParsedBlock> blocks) {
         if (blocks == null || blocks.size() <= 1) return blocks == null ? List.of() : List.copyOf(blocks);
-        // Respect parsers that already perform layout reading order analysis (MinerU, VLM, DOCX, XLSX, MD).
-        if (ParserRouter.MINERU.equals(parser) || ParserRouter.VLM.equals(parser)
-                || ParserRouter.DOCX.equals(parser) || ParserRouter.EXCEL.equals(parser)
+        // Non-PDF parsers always preserve parser-trusted order.
+        if (ParserRouter.DOCX.equals(parser) || ParserRouter.EXCEL.equals(parser)
                 || ParserRouter.MARKDOWN.equals(parser)) {
             return List.copyOf(blocks);
         }
-        // Only reorder when blocks have reliable physical coordinates.
-        if (blocks.stream().noneMatch(b -> hasReliableCoords(b))) {
+        // Only reorder when at least one block has reliable physical coordinates.
+        if (blocks.stream().noneMatch(ReadingOrderNormalizer::hasReliableCoords)) {
             return List.copyOf(blocks);
         }
 
@@ -40,10 +39,29 @@ public final class ReadingOrderNormalizer {
 
         var result = new ArrayList<ParsedBlock>(blocks.size());
         for (var entry : byPage.entrySet()) {
-            result.addAll(orderPage(entry.getValue()));
+            var pageBlocks = entry.getValue();
+            // Respect per-page parser provenance: MinerU/VLM pages already provide layout-aware reading order,
+            // while PDFBox native pages (including inside hybrid PDF parses) benefit from two-column ordering.
+            if (isLayoutTrustedPage(parser, pageBlocks)) {
+                result.addAll(pageBlocks);
+            } else {
+                result.addAll(orderPage(pageBlocks));
+            }
         }
         result.addAll(unpaginated);
         return List.copyOf(result);
+    }
+
+    private static boolean isLayoutTrustedPage(String docParser, List<ParsedBlock> pageBlocks) {
+        boolean hasExplicitBlockParser = pageBlocks.stream()
+                .anyMatch(b -> b.meta() != null && b.meta().parser() != null && !b.meta().parser().isBlank());
+        if (hasExplicitBlockParser) {
+            return pageBlocks.stream().allMatch(b -> {
+                String p = b.meta() == null ? null : b.meta().parser();
+                return ParserRouter.MINERU.equals(p) || ParserRouter.VLM.equals(p);
+            });
+        }
+        return ParserRouter.MINERU.equals(docParser) || ParserRouter.VLM.equals(docParser);
     }
 
     private static List<ParsedBlock> orderPage(List<ParsedBlock> pageBlocks) {
