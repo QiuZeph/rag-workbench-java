@@ -47,6 +47,88 @@ COMPLEX_AGENTIC_CATEGORIES = {
 REFUSAL_MARKERS = ("未找到", "无法回答", "无相关依据", "抱歉", "无法给出可靠结论", "没有足够")
 CLARIFY_MARKERS = ("请问", "澄清", "补充", "普通订单", "是否", "哪一种", "前提")
 
+# Metric rule version changelog:
+# - metrics-v1.1.0: RAGAS N/A for refuse/clarify, workflow_completed vs task_completion separation
+# - metrics-v1.2.0: DeepEval custom BaseMetric unified management for 5 business metrics
+# - metrics-v1.3.0: Answer completeness check (repetitive degeneration + key numeric-unit fact coverage) in task_completion
+METRIC_RULES_VERSION = "metrics-v1.3.0"
+
+_CITATION_TAG_RE = re.compile(r"\[\d+\]")
+_SENT_SPLIT_RE = re.compile(r"[。！？!?\n]+")
+_NON_ALNUM_CJK_RE = re.compile(r"[^\u4e00-\u9fffA-Za-z0-9]+")
+_NUMERIC_UNIT_FACT_RE = re.compile(
+    r"(?<![vV\d])(\d+(?:\.\d+)?)\s*(天|小时|工作日|分钟|个月|年|元|%|折|件|次|寸|dB|kg|g|ml|cm|mm|GB|TB|MB)"
+)
+
+
+def _norm_alnum_cjk(text: str) -> str:
+    return _NON_ALNUM_CJK_RE.sub("", (text or "").lower())
+
+
+def _check_answer_completeness(answer: str, reference_answer: str) -> tuple[bool, str, dict[str, Any]]:
+    """Generic answer completeness check: detects degenerate repetition or missing key reference facts."""
+    cleaned = _CITATION_TAG_RE.sub("", answer or "")
+    cleaned = re.sub(r"[*_`#>]+", "", cleaned)
+    raw_sents = [s.strip(" -•\t") for s in _SENT_SPLIT_RE.split(cleaned)]
+    norm_sents = [_norm_alnum_cjk(s) for s in raw_sents if len(_norm_alnum_cjk(s)) >= 6]
+    if len(norm_sents) >= 2:
+        counts: dict[str, int] = {}
+        for ns in norm_sents:
+            counts[ns] = counts.get(ns, 0) + 1
+        max_repeat = max(counts.values())
+        unique_ratio = len(counts) / len(norm_sents)
+        if max_repeat >= 3 or unique_ratio <= 0.5:
+            return (
+                False,
+                f"Degenerate repetitive answer (unique={len(counts)}/{len(norm_sents)}, max_repeat={max_repeat})",
+                {
+                    "completeness_issue": "repetitive_answer",
+                    "unique_sentence_ratio": round(unique_ratio, 4),
+                    "max_sentence_repeat": max_repeat,
+                },
+            )
+
+    ref = (reference_answer or "").strip()
+    if not ref:
+        return True, "ok", {}
+
+    # Check key numeric+unit fact coverage when reference contains >= 2 distinct numeric+unit facts
+    ref_facts = sorted({f"{m.group(1)}{m.group(2)}" for m in _NUMERIC_UNIT_FACT_RE.finditer(ref)})
+    if len(ref_facts) >= 2:
+        ans_norm = _norm_alnum_cjk(cleaned)
+        covered = [f for f in ref_facts if _norm_alnum_cjk(f) in ans_norm]
+        missing = [f for f in ref_facts if f not in covered]
+        cov_ratio = len(covered) / len(ref_facts)
+        if cov_ratio < 0.75:
+            return (
+                False,
+                f"Incomplete answer: covered {len(covered)}/{len(ref_facts)} key numeric facts (missing={missing})",
+                {
+                    "completeness_issue": "missing_key_facts",
+                    "numeric_fact_coverage": round(cov_ratio, 4),
+                    "missing_facts": missing,
+                },
+            )
+
+    # Check minimal lexical overlap for substantial reference answers
+    ref_norm = _norm_alnum_cjk(ref)
+    if len(ref_norm) >= 20:
+        ans_norm = _norm_alnum_cjk(cleaned)
+        ref_bigrams = {ref_norm[i:i + 2] for i in range(len(ref_norm) - 1)}
+        ans_bigrams = {ans_norm[i:i + 2] for i in range(len(ans_norm) - 1)} if len(ans_norm) >= 2 else set()
+        recall = len(ref_bigrams & ans_bigrams) / len(ref_bigrams) if ref_bigrams else 1.0
+        if recall < 0.20:
+            return (
+                False,
+                f"Incomplete answer: low reference content overlap ({recall:.2f})",
+                {
+                    "completeness_issue": "low_reference_overlap",
+                    "reference_bigram_recall": round(recall, 4),
+                },
+            )
+
+    return True, "ok", {}
+
 
 def is_deepeval_installed() -> bool:
     return DEEPEVAL_INSTALLED
@@ -128,6 +210,13 @@ def evaluate_task_completion(case: EvalCase, ask_res: dict[str, Any], *, ask_mod
             "task_completion", 0.5, False, 1.0,
             f"Degraded to basic retrieval on complex task (category={case.category}, degradeReason={agentic.get('degradeReason')})",
             "python_rule", details={"degraded_to_basic": True},
+        )
+    complete_ok, complete_reason, complete_details = _check_answer_completeness(answer, case.reference_answer)
+    if not complete_ok:
+        return MetricResult(
+            "task_completion", 0.5, False, 1.0,
+            complete_reason,
+            "python_rule", details=complete_details,
         )
     return MetricResult("task_completion", 1.0, True, 1.0, "Produced grounded answer", "python_rule")
 

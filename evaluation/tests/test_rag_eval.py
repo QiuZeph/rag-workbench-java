@@ -828,6 +828,63 @@ class TestBadCaseAndEndToEndOffline(unittest.TestCase):
                 self.assertEqual(off_no_de["report"]["deepeval"]["status"], "skipped_in_non_live_mode")
                 self.assertEqual(off_no_de["report"]["counts"]["total_evaluated"], 3)
 
+    def test_task_completion_completeness_check_catches_repetition_and_missing_facts(self) -> None:
+        from rag_eval.adapters.deepeval_adapter import (
+            METRIC_RULES_VERSION,
+            build_deepeval_custom_metric,
+            evaluate_task_completion,
+        )
+        self.assertEqual(METRIC_RULES_VERSION, "metrics-v1.3.0")
+
+        case = EvalCase(
+            case_id="ec-comp", dataset_version="v2.0.0", question="规则A和规则B的期限分别是多少？",
+            category="policy_promo_conflict", difficulty="hard",
+            reference_answer="规则A规定为 7 天，规则B规定为 15 天。",
+            reference_document_ids=["doc-a", "doc-b"], reference_evidence=[],
+            expected_behavior="conflict_resolved", expected_tools=["retrieve"], expected_termination="all_slots_supported",
+        )
+        # 1) Degenerate 3x repeated single-sided answer -> must FAIL completeness (score=0.5, passed=False)
+        rep_ask = {
+            "answer": "规则A适用期限为 7 天[1]。规则A适用期限为 7 天[1]。规则A适用期限为 7 天[1]。",
+            "evidenceLevel": "NORMAL",
+            "citations": [{"docId": "doc-a", "chunkId": "c1"}],
+            "agentic": {"terminationReason": "all_slots_supported", "degradedToBasic": False},
+        }
+        py_rep = evaluate_task_completion(case, rep_ask, ask_mode="deep")
+        de_rep = build_deepeval_custom_metric("task_completion_custom", case, rep_ask, ask_mode="deep")
+        de_rep.measure(None)
+        self.assertFalse(py_rep.passed)
+        self.assertEqual(py_rep.score, 0.5)
+        self.assertEqual(py_rep.details.get("completeness_issue"), "repetitive_answer")
+        self.assertEqual(de_rep.score, py_rep.score)
+        self.assertEqual(de_rep.is_successful(), py_rep.passed)
+
+        # 2) Non-repetitive answer that omits key fact "15天" -> must FAIL completeness
+        omit_ask = {
+            "answer": "根据说明文档，规则A的适用期限为 7 天，具体按类型划分[1]。",
+            "evidenceLevel": "NORMAL",
+            "citations": [{"docId": "doc-a", "chunkId": "c1"}],
+            "agentic": {"terminationReason": "all_slots_supported", "degradedToBasic": False},
+        }
+        py_omit = evaluate_task_completion(case, omit_ask, ask_mode="deep")
+        de_omit = build_deepeval_custom_metric("task_completion_custom", case, omit_ask, ask_mode="deep")
+        de_omit.measure(None)
+        self.assertFalse(py_omit.passed)
+        self.assertEqual(py_omit.score, 0.5)
+        self.assertEqual(py_omit.details.get("completeness_issue"), "missing_key_facts")
+        self.assertEqual(de_omit.score, py_omit.score)
+
+        # 3) Complete answer covering both 7天 and 15天 -> PASS
+        ok_ask = {
+            "answer": "规则A规定适用期限为 7 天[1]，规则B规定适用期限为 15 天[2]。",
+            "evidenceLevel": "NORMAL",
+            "citations": [{"docId": "doc-a", "chunkId": "c1"}, {"docId": "doc-b", "chunkId": "c2"}],
+            "agentic": {"terminationReason": "all_slots_supported", "degradedToBasic": False},
+        }
+        py_ok = evaluate_task_completion(case, ok_ask, ask_mode="deep")
+        self.assertTrue(py_ok.passed)
+        self.assertEqual(py_ok.score, 1.0)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

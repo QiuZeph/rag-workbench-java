@@ -358,4 +358,100 @@ class AgenticPlanAndRefusalRegressionTest {
         assertThat(answerUserPrompt.get()).contains("【多来源引用要求】");
         assertThat(res.citations()).hasSize(2);
     }
+
+    @Test
+    void draftFallbackDiversifiesSentencesAndScaRejectsIdenticalDuplicateSlotClaims() {
+        // Case A: Draft LLM returns invalid JSON -> deterministic buildMockDraftJson must not repeat the same sentence across slots
+        var seenAnswerPrompt = new AtomicReference<String>("");
+        var harnessA = new Harness(defaultProps(), inv -> {
+            String sys = inv.messages().getFirst().content();
+            if (sys.contains("深度检索规划器")) {
+                return new ModelBackend.Result("""
+                        {"needsClarification":false,"clarificationQuestion":"",
+                         "subQuestions":[
+                           {"id":"q1","question":"规则A的适用期限是多少","constraints":[]},
+                           {"id":"q2","question":"规则B的适用期限是多少","constraints":[]}
+                         ],
+                         "slots":[
+                           {"slotId":"s1","subQuestionId":"q1","factQuestion":"规则A的适用期限","required":true,"queryHints":["规则A 适用期限"]},
+                           {"slotId":"s2","subQuestionId":"q2","factQuestion":"规则B的适用期限","required":true,"queryHints":["规则B 适用期限"]}
+                         ]}
+                        """, 100, 70);
+            }
+            if (sys.contains("草稿生成器")) {
+                return new ModelBackend.Result("{ invalid json", 80, 30);
+            }
+            if (sys.contains("充分性审查器")) {
+                return new ModelBackend.Result("""
+                        {"slots":[
+                          {"slotId":"s1","status":"supported","reason":"ok","rewriteHint":""},
+                          {"slotId":"s2","status":"supported","reason":"ok","rewriteHint":""}
+                        ]}
+                        """, 90, 40);
+            }
+            seenAnswerPrompt.set(inv.messages().getLast().content());
+            return new ModelBackend.Result("规则A适用期限为7天[1]。规则B适用期限为15天[2]。", 180, 40);
+        });
+        harnessA.seedDoc("doc-summary", "scope_summary.md", ChunkKind.TEXT,
+                Map.of("c-sum", "规则A的适用期限为7天。\n规则B的适用期限为15天。"));
+        harnessA.seedDoc("doc-rule-a", "rule_a.md", ChunkKind.TEXT,
+                Map.of("c-a", "规则A的适用期限为7天，需保持完好。"));
+        harnessA.seedDoc("doc-rule-b", "rule_b.md", ChunkKind.TEXT,
+                Map.of("c-b", "规则B的适用期限为15天，仅限活动期内。"));
+
+        var resA = harnessA.chat.ask(new AskRequest("规则A和规则B的适用期限分别是多少？",
+                false, null, null, null, null, 5, true, ChatMode.DEEP), new CancellationToken());
+        assertThat(seenAnswerPrompt.get()).contains("规则A的适用期限为7天").contains("规则B的适用期限为15天");
+        assertThat(resA.citations().stream().map(CitationItem::docId).distinct().count()).isGreaterThanOrEqualTo(2);
+
+        // Case B: Draft erroneously copies the exact same single-sentence conclusion for 2 distinct slots -> SCA must NOT mark all_slots_supported
+        var harnessB = new Harness(defaultProps(), inv -> {
+            String sys = inv.messages().getFirst().content();
+            if (sys.contains("深度检索规划器")) {
+                return new ModelBackend.Result("""
+                        {"needsClarification":false,"clarificationQuestion":"",
+                         "subQuestions":[
+                           {"id":"q1","question":"方案甲的期限","constraints":[]},
+                           {"id":"q2","question":"方案乙的期限","constraints":[]}
+                         ],
+                         "slots":[
+                           {"slotId":"s1","subQuestionId":"q1","factQuestion":"方案甲的期限","required":true,"queryHints":["方案甲 期限"]},
+                           {"slotId":"s2","subQuestionId":"q2","factQuestion":"方案乙的期限","required":true,"queryHints":["方案乙 期限"]}
+                         ]}
+                        """, 100, 70);
+            }
+            if (sys.contains("草稿生成器")) {
+                return new ModelBackend.Result("""
+                        {"claims":[
+                          {"claimId":"c1","slotId":"s1","conclusion":"方案甲的期限为7天","evidenceIds":["doc-sum:v1:c-s"],"directEvidence":true},
+                          {"claimId":"c2","slotId":"s2","conclusion":"方案甲的期限为7天","evidenceIds":["doc-sum:v1:c-s"],"directEvidence":true}
+                        ],"gaps":[]}
+                        """, 120, 60);
+            }
+            if (sys.contains("充分性审查器")) {
+                // Even if semantic SCA mistakenly says supported, deterministic cross-slot duplicate guard must reject s2!
+                return new ModelBackend.Result("""
+                        {"slots":[
+                          {"slotId":"s1","status":"supported","reason":"ok","rewriteHint":""},
+                          {"slotId":"s2","status":"supported","reason":"ok","rewriteHint":""}
+                        ]}
+                        """, 90, 40);
+            }
+            if (sys.contains("检索缺口改写器")) {
+                return new ModelBackend.Result("{\"queries\":[]}", 60, 20);
+            }
+            // Also verify repeated sentence deduplication in final answer
+            return new ModelBackend.Result("方案甲的期限为7天[1]。方案甲的期限为7天[1]。方案甲的期限为7天[1]。", 140, 30);
+        });
+        harnessB.seedDoc("doc-sum", "summary.md", ChunkKind.TEXT, Map.of("c-s", "方案甲的期限为7天，方案乙的期限为15天。"));
+
+        var resB = harnessB.chat.ask(new AskRequest("方案甲和方案乙的期限分别是多少？",
+                false, null, null, null, null, 5, true, ChatMode.DEEP), new CancellationToken());
+        assertThat(resB.agentic()).isNotNull();
+        assertThat(resB.agentic().terminationReason()).isNotEqualTo("all_slots_supported");
+        assertThat(resB.agentic().coveredSlots()).isEqualTo(1);
+        assertThat(resB.agentic().missingSlots()).isEqualTo(1);
+        // Final answer must deduplicate verbatim repeated sentences
+        assertThat(resB.answer().split("方案甲的期限为7天", -1).length - 1).isEqualTo(1);
+    }
 }

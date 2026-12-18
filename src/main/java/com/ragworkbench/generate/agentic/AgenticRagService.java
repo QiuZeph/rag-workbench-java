@@ -667,14 +667,16 @@ public class AgenticRagService {
                 continue;
             }
 
-            // Verify actual lexical/n-gram support between claims and their cited authorized evidence (against FULL content).
+            // Verify actual lexical/n-gram support between claims and their cited authorized evidence (against FULL content),
+            // AND verify the claim is relevant to this specific slot (preventing off-topic or copy-pasted claims from passing SCA).
             var groundedClaims = slotClaims.stream()
                     .filter(c -> c.evidenceIds().stream().anyMatch(eid -> isClaimSupportedByEvidence(c.conclusion(), state.evidencePool().get(eid))))
+                    .filter(c -> isClaimRelevantToSlot(slot.factQuestion(), c.conclusion()))
                     .toList();
 
             if (groundedClaims.isEmpty()) {
                 deterministic.put(slot.slotId(), SlotStatus.MISSING);
-                slotReasons.put(slot.slotId(), "草稿断言未通过原文证据支撑度校验。");
+                slotReasons.put(slot.slotId(), "草稿断言未通过原文证据支撑度或槽位相关性校验。");
                 continue;
             }
 
@@ -684,6 +686,29 @@ public class AgenticRagService {
             } else {
                 deterministic.put(slot.slotId(), SlotStatus.SUPPORTED);
                 slotReasons.put(slot.slotId(), "已获授权证据支持。");
+            }
+        }
+
+        // Cross-slot duplicate-claim guard: if multiple distinct slots receive the exact same verbatim single-sentence
+        // conclusion, later slots cannot be marked SUPPORTED solely by that copied sentence.
+        if (state.slots().size() >= 2) {
+            var claimedConclusions = new HashMap<String, String>();
+            for (var slot : state.slots()) {
+                if (deterministic.get(slot.slotId()) != SlotStatus.SUPPORTED) continue;
+                var slotClaims = state.claims().stream()
+                        .filter(c -> c.slotId().equals(slot.slotId()))
+                        .filter(c -> !c.evidenceIds().isEmpty() && c.evidenceIds().stream().allMatch(state.evidencePool()::containsKey))
+                        .toList();
+                if (slotClaims.size() == 1) {
+                    String normConclusion = normalizeQuery(slotClaims.getFirst().conclusion());
+                    String priorSlotQuestion = claimedConclusions.get(normConclusion);
+                    if (priorSlotQuestion != null && !priorSlotQuestion.equals(normalizeQuery(slot.factQuestion()))) {
+                        deterministic.put(slot.slotId(), SlotStatus.MISSING);
+                        slotReasons.put(slot.slotId(), "草稿断言与其他槽位完全重复，未独立覆盖当前槽位事实。");
+                    } else if (!normConclusion.isEmpty()) {
+                        claimedConclusions.put(normConclusion, normalizeQuery(slot.factQuestion()));
+                    }
+                }
             }
         }
 
@@ -964,11 +989,11 @@ public class AgenticRagService {
         verifySourcesAndDependencies(finalSources, state, cancel);
 
         var parsed = CitationParser.parseCitations(rawAnswer, finalSources.size());
-        var sentences = parsed.sentences();
+        var sentences = deduplicateSentences(parsed.sentences());
         if (sentences.isEmpty()) {
             // Fallback to strictly grounded deterministic synthesis if model dropped all citations.
             parsed = CitationParser.parseCitations(mockAnswer, finalSources.size());
-            sentences = parsed.sentences();
+            sentences = deduplicateSentences(parsed.sentences());
         }
 
         boolean runG4 = enableSemanticVerify != null ? enableSemanticVerify : ragProperties.semanticVerify();
@@ -1361,6 +1386,29 @@ public class AgenticRagService {
         return RerankClient.termCoverage(claim, entry.content()) >= 0.35;
     }
 
+    private static boolean isClaimRelevantToSlot(String slotQuestion, String claim) {
+        if (claim == null || claim.isBlank()) return false;
+        if (slotQuestion == null || slotQuestion.isBlank()) return true;
+        var tokens = TextUtils.tokenize(slotQuestion);
+        if (tokens.isEmpty()) return true;
+        return RerankClient.termCoverage(slotQuestion, claim) >= 0.10
+                || AnswerVerifier.supportScore(slotQuestion, claim) >= 0.10;
+    }
+
+    private static List<CitationParser.CitedSentence> deduplicateSentences(List<CitationParser.CitedSentence> sentences) {
+        if (sentences == null || sentences.size() <= 1) return sentences == null ? List.of() : sentences;
+        var seen = new HashSet<String>();
+        var deduped = new ArrayList<CitationParser.CitedSentence>(sentences.size());
+        for (var s : sentences) {
+            String key = normalizeQuery(s.text());
+            if (!key.isEmpty() && !seen.add(key)) {
+                continue;
+            }
+            deduped.add(s);
+        }
+        return List.copyOf(deduped);
+    }
+
     private static boolean hasDeterministicConflict(List<DraftClaim> claims) {
         if (claims.size() < 2) return false;
         var distinctEvidences = claims.stream().flatMap(c -> c.evidenceIds().stream()).collect(Collectors.toSet());
@@ -1471,19 +1519,25 @@ public class AgenticRagService {
 
     private String buildMockVerifiedAnswer(AgenticState state, List<DraftClaim> claims, Map<String, Integer> idToIndex) {
         var sb = new StringBuilder();
+        var seenSentences = new HashSet<String>();
         for (var slot : state.slots()) {
             var slotClaims = claims.stream().filter(c -> c.slotId().equals(slot.slotId())).toList();
             if (slot.status() == SlotStatus.CONFLICT && !slotClaims.isEmpty()) {
                 sb.append("关于「").append(slot.factQuestion()).append("」存在不同来源表述：");
                 for (var c : slotClaims) {
+                    String cleaned = cleanSentence(c.conclusion());
+                    if (cleaned.isEmpty() || !seenSentences.add(normalizeQuery(cleaned))) continue;
                     String refs = formatRefs(c.evidenceIds(), idToIndex);
-                    sb.append(cleanSentence(c.conclusion())).append(refs).append("；");
+                    sb.append(cleaned).append(refs).append("；");
                 }
                 sb.append("\n");
             } else if (!slotClaims.isEmpty()) {
-                var c = slotClaims.getFirst();
-                String refs = formatRefs(c.evidenceIds(), idToIndex);
-                sb.append(cleanSentence(c.conclusion())).append(refs).append("。");
+                for (var c : slotClaims) {
+                    String cleaned = cleanSentence(c.conclusion());
+                    if (cleaned.isEmpty() || !seenSentences.add(normalizeQuery(cleaned))) continue;
+                    String refs = formatRefs(c.evidenceIds(), idToIndex);
+                    sb.append(cleaned).append(refs).append("。");
+                }
             }
         }
         return sb.toString().strip();
@@ -1532,6 +1586,7 @@ public class AgenticRagService {
     private String buildMockDraftJson(AgenticState state) {
         var claims = new ArrayList<Map<String, Object>>();
         var gaps = new ArrayList<Map<String, Object>>();
+        var usedSentences = new HashSet<String>();
         int idx = 1;
         for (var slot : state.slots()) {
             var candidates = slot.evidenceIds().stream()
@@ -1543,18 +1598,46 @@ public class AgenticRagService {
                 gaps.add(Map.of("slotId", slot.slotId(), "reason", "未检索到相关证据", "kind", "missing", "hint", slot.factQuestion()));
                 continue;
             }
-            var best = candidates.getFirst();
-            double cov = RerankClient.termCoverage(slot.factQuestion(), best.content());
-            if (cov < 0.15 && best.hit().scores().finalScore() < 0.25) {
+            // Pick the highest-coverage candidate that yields a fresh (non-duplicate) sentence for this slot.
+            EvidenceEntry best = candidates.getFirst();
+            double bestCov = RerankClient.termCoverage(slot.factQuestion(), best.content());
+            if (bestCov < 0.15 && best.hit().scores().finalScore() < 0.25) {
                 gaps.add(Map.of("slotId", slot.slotId(), "reason", "候选证据相关性不足", "kind", "missing", "hint", slot.factQuestion()));
                 continue;
             }
-            String sentence = extractBestSentence(slot.factQuestion(), best.content());
+            String sentence = extractBestSentence(slot.factQuestion(), best.content(), usedSentences);
+            if (usedSentences.contains(normalizeQuery(sentence)) && candidates.size() > 1) {
+                for (int i = 1; i < candidates.size(); i++) {
+                    var alt = candidates.get(i);
+                    double altCov = RerankClient.termCoverage(slot.factQuestion(), alt.content());
+                    if (altCov < 0.15) continue;
+                    String altSentence = extractBestSentence(slot.factQuestion(), alt.content(), usedSentences);
+                    if (!usedSentences.contains(normalizeQuery(altSentence))) {
+                        best = alt;
+                        sentence = altSentence;
+                        break;
+                    }
+                }
+            }
+            usedSentences.add(normalizeQuery(sentence));
+
+            // Bind primary evidence plus up to 1 complementary distinct-document evidence strongly matching this slot.
+            var boundIds = new ArrayList<String>();
+            boundIds.add(best.evidenceId());
+            String primaryDocId = best.hit().docId();
+            for (var cand : candidates) {
+                if (boundIds.size() >= 2) break;
+                if (cand.hit().docId().equals(primaryDocId)) continue;
+                if (RerankClient.termCoverage(slot.factQuestion(), cand.content()) >= 0.25) {
+                    boundIds.add(cand.evidenceId());
+                }
+            }
+
             claims.add(Map.of(
                     "claimId", "c" + (idx++),
                     "slotId", slot.slotId(),
                     "conclusion", sentence,
-                    "evidenceIds", List.of(best.evidenceId()),
+                    "evidenceIds", List.copyOf(boundIds),
                     "directEvidence", true));
         }
         return ProviderHttp.json(Map.of("claims", claims, "gaps", gaps));
@@ -1591,10 +1674,22 @@ public class AgenticRagService {
         return ProviderHttp.json(Map.of("queries", queries));
     }
 
-    private static String extractBestSentence(String query, String content) {
-        return Arrays.stream(content.split("[。！？!?\\n]"))
+    private static String extractBestSentence(String query, String content, Set<String> usedSentences) {
+        var parts = Arrays.stream(content.split("[。！？!?\\n]"))
                 .map(String::strip)
                 .filter(s -> !s.isEmpty())
+                .toList();
+        if (parts.isEmpty()) return clip(content, 160);
+        if (usedSentences != null && !usedSentences.isEmpty()) {
+            var fresh = parts.stream()
+                    .filter(s -> !usedSentences.contains(normalizeQuery(s)))
+                    .max(Comparator.comparingDouble(s -> RerankClient.termCoverage(query, s)))
+                    .orElse(null);
+            if (fresh != null && RerankClient.termCoverage(query, fresh) >= 0.15) {
+                return fresh;
+            }
+        }
+        return parts.stream()
                 .max(Comparator.comparingDouble(s -> RerankClient.termCoverage(query, s)))
                 .orElse(clip(content, 160));
     }
