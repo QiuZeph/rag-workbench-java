@@ -159,7 +159,8 @@ public final class AgenticModels {
             boolean degradedToBasic,
             @JsonInclude(JsonInclude.Include.NON_NULL) String degradeReason,
             List<StageTrace> stages,
-            @JsonInclude(JsonInclude.Include.NON_NULL) CompressionStats compression
+            @JsonInclude(JsonInclude.Include.NON_NULL) CompressionStats compression,
+            @JsonInclude(JsonInclude.Include.NON_NULL) List<AttemptedQuery> attemptedQueries
     ) {
         public AgenticSummary(
                 String mode, int rounds, int totalSlots, int coveredSlots, int missingSlots,
@@ -168,7 +169,18 @@ public final class AgenticModels {
                 boolean degradedToBasic, String degradeReason, List<StageTrace> stages) {
             this(mode, rounds, totalSlots, coveredSlots, missingSlots, conflictSlots, failedSlots,
                     evidenceCount, retrievalsUsed, modelCalls, estimatedTokens, actualTokens,
-                    terminationReason, degradedToBasic, degradeReason, stages, null);
+                    terminationReason, degradedToBasic, degradeReason, stages, null, null);
+        }
+
+        public AgenticSummary(
+                String mode, int rounds, int totalSlots, int coveredSlots, int missingSlots,
+                int conflictSlots, int failedSlots, int evidenceCount, int retrievalsUsed,
+                int modelCalls, long estimatedTokens, long actualTokens, String terminationReason,
+                boolean degradedToBasic, String degradeReason, List<StageTrace> stages,
+                CompressionStats compression) {
+            this(mode, rounds, totalSlots, coveredSlots, missingSlots, conflictSlots, failedSlots,
+                    evidenceCount, retrievalsUsed, modelCalls, estimatedTokens, actualTokens,
+                    terminationReason, degradedToBasic, degradeReason, stages, compression, null);
         }
     }
 

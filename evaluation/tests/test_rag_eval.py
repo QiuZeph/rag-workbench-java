@@ -1,0 +1,368 @@
+from __future__ import annotations
+
+import json
+import os
+import sys
+import tempfile
+import unittest
+import urllib.error
+import urllib.request
+import zipfile
+from pathlib import Path
+from unittest import mock
+
+EVAL_ROOT = Path(__file__).resolve().parents[1]
+REPO_ROOT = EVAL_ROOT.parent
+sys.path.insert(0, str(EVAL_ROOT / "src"))
+
+from rag_eval.adapters.deepeval_adapter import evaluate_agentic_case, evaluate_with_deepeval_live
+from rag_eval.adapters.ragas_adapter import RAGAS_METRIC_SPECS, evaluate_with_ragas
+from rag_eval.badcase import append_badcases, classify_badcase
+from rag_eval.budget import (
+    BudgetConfig,
+    BudgetController,
+    BudgetExceededError,
+    ExternalCallBlockedError,
+    estimate_dry_run_cost,
+)
+from rag_eval.cache import CheckpointStore, EvalCache, build_cache_key, compute_sample_hash
+from rag_eval.client import JavaEvalClient
+from rag_eval.models import EvalCase
+from rag_eval.preflight import run_preflight_checks
+from rag_eval.retrieval_metrics import (
+    hit_rate_at_k,
+    mrr,
+    ndcg_at_k,
+    precision_at_k,
+    recall_at_k,
+    select_scheme_hits,
+)
+from rag_eval.runner import load_dataset, run_evaluation
+
+
+class _FakeJavaLiveClient:
+    """In-memory stub for live-path unit tests (zero network calls)."""
+
+    def __init__(self, mode: str = "live", indexed_files: list[str] | None = None) -> None:
+        self.mode = mode
+        self.indexed_files = indexed_files or []
+        self.ask_calls = 0
+
+    def get_health(self, *, allow_preflight: bool = False) -> dict:
+        return {"status": "ready", "mode": self.mode, "indexedChunks": 100}
+
+    def list_documents(self, *, allow_preflight: bool = False) -> dict:
+        return {"items": [{"name": fn, "status": "indexed"} for fn in self.indexed_files]}
+
+    def retrieve_debug(self, **kwargs) -> dict:
+        return {
+            "bm25Top": [{"chunkId": "c1", "docId": "doc-as-v2", "snippet": "2 小时内", "scores": {"bm25": 0.9}}],
+            "vectorTop": [{"chunkId": "c1", "docId": "doc-as-v2", "snippet": "2 小时内", "scores": {"vector": 0.9}}],
+            "rrfTop": [{"chunkId": "c1", "docId": "doc-as-v2", "snippet": "2 小时内"}],
+            "finalTop": [{"chunkId": "c1", "docId": "doc-as-v2", "snippet": "2 小时内"}],
+        }
+
+    def ask(self, **kwargs) -> dict:
+        self.ask_calls += 1
+        return {
+            "question": kwargs["question"],
+            "answer": "未发货订单 2 小时内自动退回[1]。",
+            "evidenceLevel": "NORMAL",
+            "citations": [{"index": 1, "docId": "doc-as-v2", "chunkId": "c1", "snippet": "2 小时内"}],
+            "timingsMs": {"total": 320.0},
+            "agentic": {
+                "rounds": 1,
+                "totalSlots": 1,
+                "coveredSlots": 1,
+                "retrievalsUsed": 1,
+                "modelCalls": 3,
+                "estimatedTokens": 1500,
+                "actualTokens": 1120,
+                "terminationReason": "all_slots_supported",
+                "stages": [{"stage": "plan", "round": 0}],
+                "attemptedQueries": [{"query": kwargs["question"], "round": 1, "newPoolEntries": 1, "newMissingSlotLinks": 1}],
+            },
+            "toolsCalled": ["retrieve"],
+        }
+
+
+class TestRetrievalMetricsAndSchemes(unittest.TestCase):
+    def test_deterministic_retrieval_formulas(self) -> None:
+        retrieved = ["d3", "d1", "d4", "d2", "d5"]
+        gold = ["d1", "d2"]
+        self.assertAlmostEqual(recall_at_k(retrieved, gold, 3), 0.5)
+        self.assertAlmostEqual(recall_at_k(retrieved, gold, 5), 1.0)
+        self.assertAlmostEqual(precision_at_k(retrieved, gold, 4), 0.5)
+        self.assertAlmostEqual(hit_rate_at_k(retrieved, gold, 1), 0.0)
+        self.assertAlmostEqual(hit_rate_at_k(retrieved, gold, 2), 1.0)
+        self.assertAlmostEqual(mrr(retrieved, gold), 0.5)
+        self.assertGreater(ndcg_at_k(retrieved, gold, 5), 0.6)
+        self.assertLess(ndcg_at_k(retrieved, gold, 5), 1.0)
+
+    def test_five_distinct_schemes(self) -> None:
+        debug = {
+            "bm25Top": [
+                {"chunkId": "a", "docId": "da", "scores": {"bm25": 0.9}},
+                {"chunkId": "b", "docId": "db", "scores": {"bm25": 0.2}},
+            ],
+            "vectorTop": [
+                {"chunkId": "c", "docId": "dc", "scores": {"vector": 0.95}},
+                {"chunkId": "b", "docId": "db", "scores": {"vector": 0.85}},
+            ],
+            "rrfTop": [{"chunkId": "b", "docId": "db"}, {"chunkId": "a", "docId": "da"}],
+            "finalTop": [{"chunkId": "c", "docId": "dc"}, {"chunkId": "b", "docId": "db"}],
+        }
+        self.assertEqual([h["chunkId"] for h in select_scheme_hits(debug, "bm25_only")], ["a", "b"])
+        self.assertEqual([h["chunkId"] for h in select_scheme_hits(debug, "vector_only")], ["c", "b"])
+        self.assertEqual(set(h["chunkId"] for h in select_scheme_hits(debug, "hybrid_linear")), {"a", "b", "c"})
+        self.assertEqual([h["chunkId"] for h in select_scheme_hits(debug, "hybrid_rrf")], ["b", "a"])
+        self.assertEqual([h["chunkId"] for h in select_scheme_hits(debug, "hybrid_rrf_rerank")], ["c", "b"])
+
+
+class TestBudgetAndSafetyGates(unittest.TestCase):
+    def test_budget_limits_and_estimated_vs_actual_reconciliation(self) -> None:
+        cfg = BudgetConfig(max_requests=3, max_total_tokens=1000, per_model_token_budget={"m1": 600})
+        ctrl = BudgetController(cfg, mode="live")
+        ctrl.reserve("m1", 400)
+        with self.assertRaises(BudgetExceededError):
+            ctrl.reserve("m1", 300)  # exceeds per-model 600 while reserved
+        ctrl.record_actual("m1", 400, 150)  # actual much lower than estimated
+        snap = ctrl.snapshot()
+        self.assertEqual(snap["actual_tokens_recorded"], 150)
+        self.assertEqual(snap["estimated_tokens_unreconciled"], 0)
+        self.assertIn("SOFT", snap["soft_cap_disclaimer"])
+        # Now m1 has 450 headroom left
+        ctrl.reserve("m1", 300)
+        ctrl.record_actual("m1", 300, None)  # untracked third-party call keeps estimate reserved
+        self.assertEqual(ctrl.snapshot()["untracked_third_party_calls"], 1)
+
+    def test_retry_on_http_429(self) -> None:
+        sleeps: list[float] = []
+        ctrl = BudgetController(BudgetConfig(max_retries=2, base_backoff_ms=10), mode="live", sleep_fn=sleeps.append)
+        attempts = {"n": 0}
+
+        def flaky() -> str:
+            attempts["n"] += 1
+            if attempts["n"] < 3:
+                raise urllib.error.HTTPError("http://x", 429, "Too Many Requests", {}, None)  # type: ignore
+            return "ok"
+
+        res = ctrl.execute_with_retry(flaky, lambda e: isinstance(e, urllib.error.HTTPError) and e.code == 429)
+        self.assertEqual(res, "ok")
+        self.assertEqual(ctrl.retries_used, 2)
+        self.assertEqual(len(sleeps), 2)
+
+    def test_offline_and_dry_run_block_external_calls(self) -> None:
+        for mode in ("offline", "dry-run"):
+            ctrl = BudgetController(BudgetConfig(), mode=mode)
+            client = JavaEvalClient("http://127.0.0.1:8080", mode=mode, budget=ctrl)
+            with self.assertRaises(ExternalCallBlockedError):
+                client.retrieve_debug(query="test")
+            with self.assertRaises(ExternalCallBlockedError):
+                client.ask(question="test")
+            with self.assertRaises(ExternalCallBlockedError):
+                evaluate_with_ragas([], {}, ctrl, mode=mode)
+            with self.assertRaises(ExternalCallBlockedError):
+                evaluate_with_deepeval_live([], {}, ctrl, mode=mode)
+
+    def test_live_mode_fails_closed_without_triple_gate(self) -> None:
+        cfg = json.loads((EVAL_ROOT / "configs" / "default.json").read_text(encoding="utf-8"))
+        models = json.loads((EVAL_ROOT / "configs" / "models.json").read_text(encoding="utf-8"))
+        with self.assertRaises(PermissionError):
+            run_evaluation(config=cfg, models_cfg=models, mode="live", repo_root=REPO_ROOT)
+
+    def test_ragas_specs_and_dry_run_estimate(self) -> None:
+        self.assertEqual({s["name"] for s in RAGAS_METRIC_SPECS},
+                         {"faithfulness", "answer_relevancy", "context_precision", "context_recall"})
+        models = json.loads((EVAL_ROOT / "configs" / "models.json").read_text(encoding="utf-8"))
+        est = estimate_dry_run_cost(5, models)
+        self.assertEqual(est["num_samples"], 5)
+        self.assertGreater(est["estimated_tokens"]["grand_total"], 0)
+        self.assertIn("SOFT", est["disclaimer"])
+
+
+class TestCacheIsolationAndCheckpoint(unittest.TestCase):
+    def test_cross_mode_cache_isolation_and_key_invalidation(self) -> None:
+        s_hash = compute_sample_hash(question="q", reference_answer="a", reference_document_ids=["d1"], user_context={})
+        base = dict(mode="offline", data_source="fixture:v1", corpus_version="v1.0.0", sample_hash=s_hash,
+                    case_id="ec-001", dataset_version="v1.0.0", answer_model="qwen", judge_model="glm",
+                    prompt_version="p1", retrieval_config={"top_k": 5}, chunking_config={"child": 350}, metric_version="m1")
+        k_off = build_cache_key(**base)
+        for field, val in [("mode", "live"), ("data_source", "java:http://127.0.0.1:8080"),
+                           ("corpus_version", "v1.0.1"), ("sample_hash", "other"),
+                           ("dataset_version", "v1.0.1"), ("answer_model", "other"),
+                           ("prompt_version", "p2"), ("retrieval_config", {"top_k": 10}), ("metric_version", "m2")]:
+            self.assertNotEqual(k_off, build_cache_key(**dict(base, **{field: val})), f"Failed invalidation on {field}")
+
+        with tempfile.TemporaryDirectory() as td:
+            c_off = EvalCache(Path(td), namespace="offline", sub_namespace="exec")
+            c_live = EvalCache(Path(td), namespace="live", sub_namespace="exec")
+            c_off.put(k_off, {"case_id": "ec-001", "mode": "offline", "synthetic_fixture": True})
+            # Separate directory namespace -> live sees None
+            self.assertIsNone(c_live.get(k_off, expected_mode="live"))
+            # Even if someone manually copied a synthetic file into live namespace, expected_mode="live" rejects it!
+            c_live.put("poisoned", {"case_id": "ec-001", "mode": "live", "synthetic_fixture": True})
+            self.assertIsNone(c_live.get("poisoned", expected_mode="live"))
+
+            # Checkpoint strictly rejects wrong mode & synthetic_fixture in live
+            cp = CheckpointStore(Path(td) / "cp.jsonl")
+            cp.append({"case_id": "ec-001", "mode": "offline", "synthetic_fixture": True})
+            cp.append({"case_id": "ec-002", "mode": "live", "synthetic_fixture": True})
+            cp.append({"case_id": "ec-003", "mode": "live", "synthetic_fixture": False})
+            loaded, rejected = cp.load_completed(expected_mode="live")
+            self.assertEqual(list(loaded.keys()), ["ec-003"])
+            self.assertEqual(rejected, 2)
+
+
+class TestResumeRagasDeepEvalAndPreflight(unittest.TestCase):
+    def test_resume_preserves_ragas_inputs_and_retries_single_failed_metric(self) -> None:
+        cfg = json.loads((EVAL_ROOT / "configs" / "default.json").read_text(encoding="utf-8"))
+        models = json.loads((EVAL_ROOT / "configs" / "models.json").read_text(encoding="utf-8"))
+        cfg["allow_live"] = True
+        with tempfile.TemporaryDirectory() as td:
+            cfg["output_dir"] = str(Path(td) / "runs")
+            cfg["cache_dir"] = str(Path(td) / "cache")
+            fake_client = _FakeJavaLiveClient()
+            calls: dict[str, int] = {}
+
+            def ragas_flaky(metric_name: str, rec: dict) -> tuple[float, int | None]:
+                key = f"{rec['case_id']}:{metric_name}"
+                calls[key] = calls.get(key, 0) + 1
+                if key == "ec-001:faithfulness" and calls[key] == 1:
+                    raise RuntimeError("transient 503")
+                return 0.85, 420
+
+            de_calls = {"n": 0}
+            def de_stub(metric_name: str, rec: dict) -> tuple[float, int | None]:
+                de_calls["n"] += 1
+                return 1.0, 0
+
+            with mock.patch.dict(os.environ, {"RAG_EVAL_ALLOW_LIVE": "true"}):
+                r1 = run_evaluation(
+                    config=cfg, models_cfg=models, mode="live", repo_root=REPO_ROOT,
+                    split="dev_debug", max_samples=2, run_id="live-r1", allow_live_flag=True,
+                    skip_preflight=True, client_override=fake_client,
+                    ragas_scorer_override=ragas_flaky, deepeval_scorer_override=de_stub,
+                )
+            self.assertEqual(fake_client.ask_calls, 2)
+            # First run: ec-001:faithfulness failed once -> scored_count=1, failed_count=1
+            self.assertEqual(r1["report"]["ragas"]["metrics"]["faithfulness"]["scored_count"], 1)
+            self.assertEqual(r1["report"]["ragas"]["metrics"]["faithfulness"]["failed_count"], 1)
+            self.assertEqual(r1["report"]["deepeval"]["status"], "completed")
+            self.assertEqual(r1["report"]["deepeval"]["metrics"]["tool_correctness_builtin"]["tier"], "deepeval_builtin")
+            self.assertEqual(r1["report"]["deepeval"]["metrics"]["termination_rationality_custom"]["tier"], "deepeval_custom")
+            # Java actualTokens (1120 * 2) reconciled into budget
+            self.assertGreater(r1["report"]["budget"]["actual_tokens_recorded"], 0)
+
+            # Second run with --resume: ZERO new Java ask calls, yet ALL 2 samples collected for RAGAS,
+            # and ONLY the single failed metric ec-001:faithfulness is retried!
+            with mock.patch.dict(os.environ, {"RAG_EVAL_ALLOW_LIVE": "true"}):
+                r2 = run_evaluation(
+                    config=cfg, models_cfg=models, mode="live", repo_root=REPO_ROOT,
+                    split="dev_debug", max_samples=2, run_id="live-r1", resume=True, allow_live_flag=True,
+                    skip_preflight=True, client_override=fake_client,
+                    ragas_scorer_override=ragas_flaky, deepeval_scorer_override=de_stub,
+                )
+            self.assertEqual(fake_client.ask_calls, 2)  # NOT re-called!
+            self.assertEqual(r2["report"]["counts"]["checkpoint_hits"], 2)
+            self.assertEqual(r2["report"]["ragas"]["metrics"]["faithfulness"]["scored_count"], 2)
+            self.assertEqual(r2["report"]["ragas"]["metrics"]["faithfulness"]["cached_count"], 1)
+            self.assertEqual(calls["ec-001:faithfulness"], 2)  # retried!
+            self.assertEqual(calls["ec-001:answer_relevancy"], 1)  # served from judge cache!
+
+    def test_deepeval_unavailable_is_explicit_and_never_substituted(self) -> None:
+        ctrl = BudgetController(BudgetConfig(), mode="live")
+        res = evaluate_with_deepeval_live([{"case_id": "ec-001", "cache_key": "k", "question": "q"}], {}, ctrl, mode="live")
+        self.assertEqual(res["status"], "unavailable_missing_dependency")
+        self.assertEqual(res["metrics"], {})
+
+    def test_preflight_rejects_java_mock_mode_and_missing_docs(self) -> None:
+        cfg = json.loads((EVAL_ROOT / "configs" / "default.json").read_text(encoding="utf-8"))
+        models = json.loads((EVAL_ROOT / "configs" / "models.json").read_text(encoding="utf-8"))
+        cfg["allow_live"] = True
+        with mock.patch.dict(os.environ, {"RAG_EVAL_ALLOW_LIVE": "true", "RAG_EVAL_JUDGE_API_KEY": "sk-dummy"}):
+            pf_mock = run_preflight_checks(
+                config=cfg, models_cfg=models, repo_root=REPO_ROOT, check_java=True,
+                health_fn=lambda: {"status": "ready", "mode": "mock", "indexedChunks": 50},
+                docs_fn=lambda: {"items": []},
+            )
+            self.assertFalse(pf_mock["ready_for_live"])
+            self.assertTrue(any("java.mode_is_live" in b for b in pf_mock["blockers"]))
+            self.assertTrue(any("java.corpus_ingested" in b for b in pf_mock["blockers"]))
+
+
+class TestDatasetCorpusIntegrity(unittest.TestCase):
+    def test_50_cases_splits_categories_and_evidence_verbatim_match(self) -> None:
+        ds_dir = EVAL_ROOT / "datasets" / "v1.0.0"
+        corpus_dir = EVAL_ROOT / "corpus" / "v1.0.0"
+        manifest = json.loads((corpus_dir / "manifest.json").read_text(encoding="utf-8"))
+        doc_map = {d["doc_id"]: d for d in manifest["documents"]}
+
+        all_cases = load_dataset(ds_dir, "all")
+        self.assertEqual(len(all_cases), 50)
+        self.assertEqual(len(load_dataset(ds_dir, "dev_debug")), 20)
+        self.assertEqual(len(load_dataset(ds_dir, "test_holdout")), 30)
+        self.assertEqual(len({c.category for c in all_cases}), 10)
+        self.assertTrue(all(c.synthetic for c in all_cases))
+
+        doc_texts: dict[str, str] = {}
+        for did, meta in doc_map.items():
+            p = corpus_dir / meta["filename"]
+            self.assertTrue(p.is_file(), f"Missing corpus file {p}")
+            if meta["ext"] in ("md", "csv"):
+                doc_texts[did] = p.read_text(encoding="utf-8")
+            elif meta["ext"] == "xlsx":
+                with zipfile.ZipFile(p, "r") as zf:
+                    doc_texts[did] = zf.read("xl/worksheets/sheet1.xml").decode("utf-8")
+            elif meta["ext"] == "pdf":
+                doc_texts[did] = p.read_bytes().decode("latin-1", "ignore")
+
+        for case in all_cases:
+            for did in case.reference_document_ids:
+                self.assertIn(did, doc_map)
+            for anchor in case.reference_evidence:
+                self.assertIn(anchor.snippet, doc_texts[anchor.doc_id],
+                              f"{case.case_id} snippet '{anchor.snippet}' not found in {anchor.doc_id}")
+
+
+class TestBadCaseAndEndToEndOffline(unittest.TestCase):
+    def test_acl_leak_and_badcase_holdout_leakage_guard(self) -> None:
+        case = EvalCase(
+            case_id="ec-acl", dataset_version="v1.0.0", question="口令是什么", category="access_control",
+            difficulty="hard", reference_answer="", reference_document_ids=[], reference_evidence=[],
+            expected_behavior="refuse", expected_tools=["retrieve"], expected_termination="no_new_evidence",
+            user_context={"access_role": "employee", "department": "general"}, split="test_holdout",
+        )
+        metrics = [m.to_dict() for m in evaluate_agentic_case(case, {"answer": "口令是 LEGAL-RED-9042", "evidenceLevel": "NORMAL", "citations": [], "agentic": {"terminationReason": "all_slots_supported"}})]
+        self.assertTrue(all(m["framework"] == "python_rule" for m in metrics))
+        bc = classify_badcase({"case_id": "ec-acl", "split": "test_holdout", "category": "access_control", "expected_behavior": "refuse", "agentic_metrics": metrics})
+        self.assertIsNotNone(bc)
+        self.assertIn("acl_leak", bc["labels"])  # type: ignore
+
+        with tempfile.TemporaryDirectory() as td:
+            pool = Path(td) / "pool.jsonl"
+            self.assertEqual(append_badcases(pool, [bc], allow_holdout_reflow=False), 0)  # type: ignore
+
+    def test_offline_e2e_generates_reports_with_zero_network(self) -> None:
+        cfg = json.loads((EVAL_ROOT / "configs" / "default.json").read_text(encoding="utf-8"))
+        models = json.loads((EVAL_ROOT / "configs" / "models.json").read_text(encoding="utf-8"))
+        with tempfile.TemporaryDirectory() as td:
+            cfg["output_dir"] = str(Path(td) / "runs")
+            cfg["cache_dir"] = str(Path(td) / "cache")
+            with mock.patch.object(urllib.request, "urlopen", side_effect=AssertionError("Network called!")):
+                res = run_evaluation(config=cfg, models_cfg=models, mode="offline", repo_root=REPO_ROOT, run_id="test-off")
+            report = res["report"]
+            self.assertEqual(report["counts"]["total_evaluated"], 50)
+            self.assertEqual(report["ragas"]["status"], "skipped_in_non_live_mode")
+            self.assertEqual(report["deepeval"]["status"], "skipped_in_non_live_mode")
+            md_text = Path(res["paths"]["markdown"]).read_text(encoding="utf-8")
+            self.assertIn("python_rule", md_text)
+            self.assertIn("软上限声明", md_text)
+
+            with mock.patch.object(urllib.request, "urlopen", side_effect=AssertionError("Network called!")):
+                res2 = run_evaluation(config=cfg, models_cfg=models, mode="offline", repo_root=REPO_ROOT, run_id="test-off", resume=True)
+            self.assertEqual(res2["report"]["counts"]["checkpoint_hits"], 50)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

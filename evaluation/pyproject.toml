@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "rag-workbench-eval"
+version = "0.1.0"
+description = "Independent RAGAS + DeepEval evaluation suite for rag-workbench-java"
+readme = "README.md"
+requires-python = ">=3.9"
+dependencies = []
+
+[project.optional-dependencies]
+# Requires Python >= 3.10 for latest ragas / deepeval releases (e.g. uv venv --python 3.11)
+live = [
+  "ragas>=0.2.10,<0.3.0",
+  "deepeval>=2.0.0,<3.0.0",
+  "langchain-openai>=0.2.0,<0.4.0",
+  "openai>=1.50.0,<2.0.0",
+]
+dev = [
+  "pytest>=8.0.0",
+]
+
+[project.scripts]
+rag-eval = "rag_eval.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

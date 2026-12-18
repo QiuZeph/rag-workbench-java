@@ -1540,7 +1540,8 @@ public class AgenticRagService {
                 state.degradedToBasic(),
                 state.degradeReason(),
                 List.copyOf(state.traces()),
-                state.compressionStats());
+                state.compressionStats(),
+                state.attemptedQueries().isEmpty() ? null : List.copyOf(state.attemptedQueries()));
     }
 
     private static boolean isDuplicateOrNearDuplicateQuery(String normCandidate, Set<String> executedQueries) {

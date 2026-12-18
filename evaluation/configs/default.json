@@ -1,0 +1,49 @@
+{
+  "config_version": "eval-cfg-v1.0.0",
+  "mode": "offline",
+  "allow_live": false,
+  "java_base_url": "http://127.0.0.1:8080",
+  "dataset_dir": "evaluation/datasets/v1.0.0",
+  "dataset_version": "v1.0.0",
+  "corpus_dir": "evaluation/corpus/v1.0.0",
+  "split": "all",
+  "output_dir": "evaluation/runs",
+  "cache_dir": "evaluation/cache",
+  "fixture_path": "evaluation/fixtures/offline_sample_runs.json",
+  "metric_version": "metrics-v1.0.0",
+  "prompt_version": "prompt-v1.0.0",
+  "chunking_config": {
+    "parent_target": 800,
+    "child_target": 350,
+    "overlap": 0.15
+  },
+  "retrieval_config": {
+    "top_k": 10,
+    "ks": [3, 5, 10],
+    "enable_glossary": true,
+    "enable_hyde": false,
+    "enable_rerank": true,
+    "rrf_k": 60,
+    "linear_bm25_weight": 0.5,
+    "schemes": [
+      "bm25_only",
+      "vector_only",
+      "hybrid_linear",
+      "hybrid_rrf",
+      "hybrid_rrf_rerank"
+    ]
+  },
+  "budget": {
+    "max_samples": 50,
+    "max_requests": 200,
+    "max_total_tokens": 300000,
+    "max_concurrency": 2,
+    "max_retries": 2,
+    "base_backoff_ms": 500,
+    "per_model_token_budget": {
+      "qwen4-35b-a3b": 120000,
+      "glm-5.4": 120000,
+      "deepseek-v4.1-flash-1214": 60000
+    }
+  }
+}

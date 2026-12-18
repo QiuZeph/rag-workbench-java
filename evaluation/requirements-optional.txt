@@ -1,0 +1,10 @@
+# Optional dependencies for LIVE RAGAS + DeepEval runs ONLY (NOT installed automatically).
+# Recommended Python: 3.11 or 3.12 (offline & dry-run modes require ZERO third-party packages).
+# Install ONLY after explicit user approval:
+#   uv venv --python 3.11 evaluation/.venv
+#   uv pip install --python evaluation/.venv/Scripts/python.exe -r evaluation/requirements-optional.txt
+ragas>=0.2.10,<0.3.0
+deepeval>=2.0.0,<3.0.0
+langchain-openai>=0.2.0,<0.4.0
+openai>=1.50.0,<2.0.0
+pytest>=8.0.0

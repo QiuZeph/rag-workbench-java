@@ -1,0 +1,21 @@
+{
+  "dataset_version": "v1.0.0",
+  "synthetic": true,
+  "total_cases": 50,
+  "dev_debug_count": 20,
+  "test_holdout_count": 30,
+  "needs_human_review_count": 5,
+  "categories": {
+    "single_doc_fact": 6,
+    "multi_doc_synthesis": 5,
+    "table_lookup": 5,
+    "policy_promo_conflict": 5,
+    "version_update": 5,
+    "access_control": 5,
+    "insufficient_evidence_refusal": 5,
+    "missing_context_clarification": 5,
+    "multi_round_retrieval": 5,
+    "complex_decomposition": 4
+  },
+  "leakage_policy": "Bad cases MUST only be appended to dev_debug.jsonl / badcases_pool.jsonl; NEVER write into test_holdout.jsonl."
+}

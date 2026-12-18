@@ -1,0 +1,38 @@
+{
+  "_note": "Model slots reserved for future authorized LIVE runs. NO API keys are hardcoded; NO compatibility claim is made before live testing.",
+  "answer_model": {
+    "name": "qwen4-35b-a3b",
+    "role": "business_answer",
+    "base_url_env": "RAG_EVAL_ANSWER_BASE_URL",
+    "api_key_env": "RAG_EVAL_ANSWER_API_KEY",
+    "est_input_cost_per_1k_usd": 0.001,
+    "est_output_cost_per_1k_usd": 0.002,
+    "verified_compatible": false
+  },
+  "judge_model": {
+    "name": "glm-5.4",
+    "role": "candidate_judge",
+    "base_url_env": "RAG_EVAL_JUDGE_BASE_URL",
+    "api_key_env": "RAG_EVAL_JUDGE_API_KEY",
+    "est_input_cost_per_1k_usd": 0.0015,
+    "est_output_cost_per_1k_usd": 0.003,
+    "verified_compatible": false
+  },
+  "fallback_model": {
+    "name": "deepseek-v4.1-flash-1214",
+    "role": "candidate_fallback",
+    "base_url_env": "RAG_EVAL_FALLBACK_BASE_URL",
+    "api_key_env": "RAG_EVAL_FALLBACK_API_KEY",
+    "est_input_cost_per_1k_usd": 0.0005,
+    "est_output_cost_per_1k_usd": 0.001,
+    "verified_compatible": false
+  },
+  "embedding_model": {
+    "name": "qwen3.7-text-embedding-flash",
+    "role": "ragas_response_relevancy_embedding",
+    "base_url_env": "RAG_EVAL_EMBED_BASE_URL",
+    "api_key_env": "RAG_EVAL_EMBED_API_KEY",
+    "est_input_cost_per_1k_usd": 0.0002,
+    "verified_compatible": false
+  }
+}

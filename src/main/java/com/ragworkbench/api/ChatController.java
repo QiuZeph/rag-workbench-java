@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.ragworkbench.contract.ChatMode;
 import com.ragworkbench.contract.ChatRequest;
+import com.ragworkbench.generate.AskRequest;
 import com.ragworkbench.generate.ChatService;
 import com.ragworkbench.provider.CancellationToken;
 import org.springframework.http.HttpHeaders;
@@ -23,6 +24,16 @@ public class ChatController {
     public ChatController(ChatService chat, ObjectMapper json) {
         this.chat = chat;
         this.json = json;
+    }
+
+    @PostMapping("/api/chat/ask")
+    ChatService.AskResult ask(@RequestBody(required = false) JsonNode body) {
+        var input = new ApiInput(body);
+        var request = new AskRequest(input.requiredText("question"), input.bool("fastMode"),
+                input.role(), input.department(), input.ids("docIds", 0), input.headings(),
+                input.integer("topK", 1, 50), input.bool("bypassCache"),
+                input.enumeration("mode", ChatMode::fromValue));
+        return chat.ask(request, new CancellationToken());
     }
 
     @PostMapping("/api/chat")

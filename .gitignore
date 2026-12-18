@@ -15,3 +15,7 @@ Thumbs.db
 *.swp
 *.swo
 *~
+evaluation/.venv/
+evaluation/runs/
+evaluation/cache/
+**/__pycache__/

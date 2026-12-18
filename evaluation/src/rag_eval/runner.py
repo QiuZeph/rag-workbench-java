@@ -1,0 +1,339 @@
+from __future__ import annotations
+
+import datetime as dt
+import json
+import os
+import subprocess
+from pathlib import Path
+from typing import Any, Callable
+
+from .adapters.deepeval_adapter import evaluate_agentic_case, evaluate_with_deepeval_live
+from .adapters.ragas_adapter import evaluate_with_ragas
+from .badcase import append_badcases, classify_badcase
+from .budget import BudgetConfig, BudgetController, BudgetExceededError, estimate_dry_run_cost
+from .cache import CheckpointStore, EvalCache, build_cache_key, compute_sample_hash
+from .client import JavaEvalClient
+from .models import EvalCase
+from .preflight import run_preflight_checks
+from .reporter import aggregate_report, write_reports
+from .retrieval_metrics import score_retrieval, select_scheme_hits
+
+
+def load_dataset(dataset_dir: Path, split: str = "all") -> list[EvalCase]:
+    files: list[Path] = []
+    if split in ("all", "dev_debug"):
+        files.append(dataset_dir / "dev_debug.jsonl")
+    if split in ("all", "test_holdout"):
+        files.append(dataset_dir / "test_holdout.jsonl")
+    cases: list[EvalCase] = []
+    for p in files:
+        if not p.is_file():
+            continue
+        for line in p.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if line:
+                cases.append(EvalCase.from_dict(json.loads(line)))
+    cases.sort(key=lambda c: c.case_id)
+    return cases
+
+
+def load_corpus_version(repo_root: Path, config: dict[str, Any]) -> str:
+    mp = repo_root / config["corpus_dir"] / "manifest.json"
+    if mp.is_file():
+        try:
+            return str(json.loads(mp.read_text(encoding="utf-8")).get("corpus_version", "unknown"))
+        except (OSError, json.JSONDecodeError):
+            pass
+    return "unknown"
+
+
+def git_commit_short(cwd: Path) -> str:
+    try:
+        out = subprocess.check_output(["git", "rev-parse", "--short", "HEAD"], cwd=str(cwd), stderr=subprocess.DEVNULL)
+        return out.decode("utf-8").strip()
+    except Exception:
+        return "unknown"
+
+
+def run_evaluation(
+    *,
+    config: dict[str, Any],
+    models_cfg: dict[str, Any],
+    mode: str,
+    repo_root: Path,
+    split: str | None = None,
+    max_samples: int | None = None,
+    run_id: str | None = None,
+    resume: bool = False,
+    allow_live_flag: bool = False,
+    route_badcases: bool = False,
+    skip_preflight: bool = False,
+    client_override: Any | None = None,
+    ragas_scorer_override: Callable[[str, dict[str, Any]], tuple[float, int | None]] | None = None,
+    deepeval_scorer_override: Callable[[str, dict[str, Any]], tuple[float, int | None]] | None = None,
+) -> dict[str, Any]:
+    if mode not in ("offline", "dry-run", "live"):
+        raise ValueError(f"Unsupported mode: {mode}")
+
+    if mode == "live":
+        env_ok = os.environ.get("RAG_EVAL_ALLOW_LIVE", "").strip().lower() == "true"
+        if not (allow_live_flag and env_ok and config.get("allow_live", False)):
+            raise PermissionError(
+                "LIVE mode is disabled by default. To run live evaluation after explicit approval, "
+                "set allow_live=true in config, export RAG_EVAL_ALLOW_LIVE=true, and pass --allow-live."
+            )
+
+    dataset_dir = repo_root / config["dataset_dir"]
+    effective_split = split or config.get("split", "all")
+    cases = load_dataset(dataset_dir, effective_split)
+
+    budget_cfg = BudgetConfig.from_dict(config.get("budget"))
+    limit = max_samples if max_samples is not None else budget_cfg.max_samples
+    cases = cases[: max(0, limit)]
+
+    if mode == "dry-run":
+        est = estimate_dry_run_cost(len(cases), models_cfg)
+        return {"mode": "dry-run", "dataset_version": config.get("dataset_version"), "split": effective_split, "estimate": est}
+
+    budget = BudgetController(budget_cfg, mode=mode)
+    client = client_override or JavaEvalClient(config.get("java_base_url", "http://127.0.0.1:8080"), mode=mode, budget=budget)
+
+    if mode == "live" and not skip_preflight:
+        pf = run_preflight_checks(
+            config=config,
+            models_cfg=models_cfg,
+            repo_root=repo_root,
+            check_java=True,
+            health_fn=lambda: client.get_health(allow_preflight=True),
+            docs_fn=lambda: client.list_documents(allow_preflight=True),
+        )
+        if not pf["ready_for_live"]:
+            raise RuntimeError("LIVE preflight failed: " + "; ".join(pf["blockers"]))
+
+    effective_run_id = run_id or f"{mode}-{dt.datetime.now().strftime('%Y%m%d-%H%M%S')}"
+    out_dir = repo_root / config["output_dir"] / effective_run_id
+    cache_root = repo_root / config["cache_dir"]
+    # Strictly isolate offline vs live namespaces, and execution cache vs judge score cache!
+    exec_cache = EvalCache(cache_root, namespace=mode, sub_namespace="exec")
+    judge_cache = EvalCache(cache_root, namespace=mode, sub_namespace="judge")
+
+    checkpoint = CheckpointStore(out_dir / "checkpoint.jsonl")
+    completed_map, checkpoint_rejected = checkpoint.load_completed(expected_mode=mode) if resume else ({}, 0)
+
+    corpus_version = load_corpus_version(repo_root, config)
+    fixture_path = repo_root / config["fixture_path"]
+    fixture_runs: dict[str, dict[str, Any]] = {}
+    if mode == "offline":
+        fx_data = json.loads(fixture_path.read_text(encoding="utf-8"))
+        fixture_runs = fx_data.get("runs", {})
+        data_source = f"fixture:{fx_data.get('fixture_version', 'unknown')}"
+    else:
+        data_source = f"java:{config.get('java_base_url', '').rstrip('/')}"
+
+    ans_model = models_cfg.get("answer_model", {}).get("name", "unknown")
+    judge_model = models_cfg.get("judge_model", {}).get("name", "unknown")
+    ret_cfg = config.get("retrieval_config", {})
+    chunk_cfg = config.get("chunking_config", {})
+    metric_version = config.get("metric_version", "v1")
+    schemes = list(ret_cfg.get("schemes", ["bm25_only", "vector_only", "hybrid_linear", "hybrid_rrf", "hybrid_rrf_rerank"]))
+    ks = [int(k) for k in ret_cfg.get("ks", [3, 5, 10])]
+
+    records: list[dict[str, Any]] = []
+    judge_inputs: list[dict[str, Any]] = []
+    stopped_due_to_budget = False
+
+    def _collect_judge_input(case: EvalCase, rec: dict[str, Any]) -> None:
+        """ALWAYS collect judge inputs even for cached/checkpointed execution records!"""
+        judge_inputs.append({
+            "case_id": case.case_id,
+            "cache_key": rec["cache_key"],
+            "synthetic_fixture": bool(rec.get("synthetic_fixture", False)),
+            "question": rec.get("question", case.question),
+            "answer": rec.get("answer", ""),
+            "retrieved_contexts": rec.get("retrieved_contexts") or [],
+            "reference_answer": rec.get("reference_answer", case.reference_answer),
+            "tools_called": rec.get("tools_called") or [],
+            "expected_tools": rec.get("expected_tools", case.expected_tools),
+            "expected_termination": rec.get("expected_termination", case.expected_termination),
+            "actual_termination": rec.get("actual_termination", ""),
+        })
+
+    for case in cases:
+        s_hash = compute_sample_hash(
+            question=case.question,
+            reference_answer=case.reference_answer,
+            reference_document_ids=case.reference_document_ids,
+            user_context=case.user_context,
+        )
+        cache_key = build_cache_key(
+            mode=mode,
+            data_source=data_source,
+            corpus_version=corpus_version,
+            sample_hash=s_hash,
+            case_id=case.case_id,
+            dataset_version=case.dataset_version,
+            answer_model=ans_model,
+            judge_model=judge_model,
+            prompt_version=config.get("prompt_version", "v1"),
+            retrieval_config=ret_cfg,
+            chunking_config=chunk_cfg,
+            metric_version=metric_version,
+        )
+        if resume and case.case_id in completed_map and completed_map[case.case_id].get("cache_key") == cache_key:
+            rec = dict(completed_map[case.case_id])
+            rec["from_checkpoint"] = True
+            records.append(rec)
+            _collect_judge_input(case, rec)
+            continue
+
+        cached = exec_cache.get(cache_key, expected_mode=mode)
+        if cached is not None:
+            rec = dict(cached)
+            rec["from_cache"] = True
+            records.append(rec)
+            checkpoint.append(rec)
+            _collect_judge_input(case, rec)
+            continue
+
+        try:
+            if mode == "offline":
+                fx = fixture_runs.get(case.case_id)
+                if not fx:
+                    continue
+                ret_debug = fx["retrieve"]
+                ask_res = fx["ask"]
+                is_synth = True
+            else:
+                est_ret = 200
+                budget.reserve(ans_model, est_ret)
+                ret_debug = client.retrieve_debug(
+                    query=case.question,
+                    top_k=int(ret_cfg.get("top_k", 10)),
+                    enable_glossary=bool(ret_cfg.get("enable_glossary", True)),
+                    enable_hyde=bool(ret_cfg.get("enable_hyde", False)),
+                    enable_rerank=bool(ret_cfg.get("enable_rerank", True)),
+                    access_role=case.user_context.get("access_role"),
+                    department=case.user_context.get("department"),
+                )
+                budget.record_actual(ans_model, est_ret, 0)
+
+                est_ask = 2400
+                budget.reserve(ans_model, est_ask)
+                ask_res = client.ask(
+                    question=case.question,
+                    mode="deep",
+                    top_k=5,
+                    access_role=case.user_context.get("access_role"),
+                    department=case.user_context.get("department"),
+                )
+                agentic_info = ask_res.get("agentic") or {}
+                actual_tok = agentic_info.get("actualTokens")
+                if actual_tok is not None and int(actual_tok) > 0:
+                    budget.record_actual(ans_model, est_ask, int(actual_tok))
+                else:
+                    est_java = agentic_info.get("estimatedTokens")
+                    budget.record_actual(ans_model, est_ask, int(est_java) if est_java else None)
+                is_synth = False
+        except BudgetExceededError:
+            stopped_due_to_budget = True
+            break
+
+        retrieval_scores: dict[str, dict[str, float]] = {}
+        if case.reference_document_ids:
+            for scheme in schemes:
+                hits = select_scheme_hits(
+                    ret_debug,
+                    scheme,
+                    rrf_k=int(ret_cfg.get("rrf_k", 60)),
+                    linear_bm25_weight=float(ret_cfg.get("linear_bm25_weight", 0.5)),
+                )
+                retrieval_scores[scheme] = score_retrieval(hits, case.reference_document_ids, ks=ks)
+
+        agentic_metrics = [m.to_dict() for m in evaluate_agentic_case(case, ask_res)]
+        tools_called = list(ask_res.get("toolsCalled") or [])
+        if not tools_called:
+            ag = ask_res.get("agentic") or {}
+            if ag.get("retrievalsUsed", 0) > 0:
+                tools_called.append("retrieve")
+            if any(s.get("stage") == "rewrite" for s in (ag.get("stages") or [])):
+                tools_called.append("rewrite")
+
+        rec = {
+            "case_id": case.case_id,
+            "mode": mode,
+            "synthetic_fixture": is_synth,
+            "data_source": data_source,
+            "corpus_version": corpus_version,
+            "split": case.split,
+            "category": case.category,
+            "expected_behavior": case.expected_behavior,
+            "has_gold_docs": bool(case.reference_document_ids),
+            "cache_key": cache_key,
+            "from_cache": False,
+            "question": case.question,
+            "answer": ask_res.get("answer", ""),
+            "retrieved_contexts": [h.get("snippet", "") for h in (ret_debug.get("finalTop") or [])[:5]],
+            "reference_answer": case.reference_answer,
+            "tools_called": tools_called,
+            "expected_tools": case.expected_tools,
+            "expected_termination": case.expected_termination,
+            "actual_termination": (ask_res.get("agentic") or {}).get("terminationReason", ""),
+            "retrieval": retrieval_scores,
+            "agentic_metrics": agentic_metrics,
+        }
+        exec_cache.put(cache_key, rec)
+        checkpoint.append(rec)
+        records.append(rec)
+        _collect_judge_input(case, rec)
+
+    ragas_result = None
+    deepeval_result = None
+    if mode == "live" and judge_inputs and not stopped_due_to_budget:
+        ragas_result = evaluate_with_ragas(
+            judge_inputs, models_cfg, budget,
+            mode="live", judge_cache=judge_cache, metric_version=metric_version,
+            scorer_override=ragas_scorer_override,
+        )
+        deepeval_result = evaluate_with_deepeval_live(
+            judge_inputs, models_cfg, budget,
+            mode="live", judge_cache=judge_cache, metric_version=metric_version,
+            scorer_override=deepeval_scorer_override,
+        )
+    elif mode != "live":
+        ragas_result = {"status": "skipped_in_non_live_mode", "framework": "ragas", "total_candidate_samples": len(judge_inputs), "metrics": {}}
+        deepeval_result = {"status": "skipped_in_non_live_mode", "framework": "deepeval", "total_candidate_samples": len(judge_inputs), "metrics": {}}
+
+    badcases = [bc for rec in records if (bc := classify_badcase(rec)) is not None]
+    if route_badcases and badcases:
+        append_badcases(dataset_dir / "badcases_pool.jsonl", badcases, allow_holdout_reflow=False)
+
+    metadata = {
+        "mode": mode,
+        "data_source": data_source,
+        "corpus_version": corpus_version,
+        "config_version": config.get("config_version"),
+        "dataset_version": config.get("dataset_version"),
+        "split": effective_split,
+        "metric_version": metric_version,
+        "prompt_version": config.get("prompt_version"),
+        "answer_model": ans_model,
+        "judge_model": judge_model,
+        "chunking_config": chunk_cfg,
+        "retrieval_config": ret_cfg,
+        "git_commit": git_commit_short(repo_root),
+        "checkpoint_rejected_count": checkpoint_rejected,
+        "stopped_due_to_budget": stopped_due_to_budget,
+    }
+    report = aggregate_report(
+        run_id=effective_run_id,
+        metadata=metadata,
+        records=records,
+        schemes=schemes,
+        ks=ks,
+        badcases=badcases,
+        budget_snapshot=budget.snapshot(),
+        ragas_result=ragas_result,
+        deepeval_result=deepeval_result,
+    )
+    paths = write_reports(out_dir, report, ks=ks)
+    return {"mode": mode, "run_id": effective_run_id, "paths": paths, "report": report}
