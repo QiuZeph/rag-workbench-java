@@ -1,0 +1,42 @@
+{
+  "_note": "Formal Bailian controlled experiment model registry. Zero hardcoded API keys; reference unit prices are rough estimates only and must be reconciled against Bailian console billing.",
+  "answer_model": {
+    "name": "deepseek-v4.1-flash-1214",
+    "role": "business_answer",
+    "base_url_env": "RAG_EVAL_ANSWER_BASE_URL",
+    "api_key_env": "RAG_EVAL_ANSWER_API_KEY",
+    "est_input_cost_per_1k_usd": 0.00028,
+    "est_output_cost_per_1k_usd": 0.00042,
+    "est_input_cost_per_1k_cny": 0.002,
+    "est_output_cost_per_1k_cny": 0.003,
+    "verified_compatible": true
+  },
+  "judge_model": {
+    "name": "qwen4-35b-a3b",
+    "role": "ragas_judge",
+    "base_url_env": "RAG_EVAL_JUDGE_BASE_URL",
+    "api_key_env": "RAG_EVAL_JUDGE_API_KEY",
+    "disable_thinking": true,
+    "est_input_cost_per_1k_usd": 0.00028,
+    "est_output_cost_per_1k_usd": 0.00112,
+    "est_input_cost_per_1k_cny": 0.002,
+    "est_output_cost_per_1k_cny": 0.008,
+    "verified_compatible": true
+  },
+  "embedding_model": {
+    "name": "qwen3.7-text-embedding-flash",
+    "dimensions": 1024,
+    "role": "retrieval_and_ragas_embedding",
+    "base_url_env": "RAG_EVAL_EMBED_BASE_URL",
+    "api_key_env": "RAG_EVAL_EMBED_API_KEY",
+    "est_input_cost_per_1k_usd": 0.0001,
+    "est_input_cost_per_1k_cny": 0.0007,
+    "verified_compatible": true
+  },
+  "rerank_model": {
+    "name": "qwen3-rerank",
+    "role": "retrieval_rerank",
+    "est_cost_per_1k_calls_cny": 0.5,
+    "verified_compatible": true
+  }
+}

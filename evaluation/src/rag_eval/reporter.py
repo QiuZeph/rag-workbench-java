@@ -34,6 +34,7 @@ def aggregate_report(
     budget_snapshot: dict[str, Any],
     ragas_result: dict[str, Any] | None = None,
     deepeval_result: dict[str, Any] | None = None,
+    generalization_metrics: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     scheme_summary: dict[str, dict[str, float]] = {}
     for scheme in schemes:
@@ -48,10 +49,13 @@ def aggregate_report(
 
     overall_metrics: dict[str, list[float]] = {}
     overall_pass: dict[str, list[float]] = {}
+    overall_na: dict[str, int] = {}
     overall_framework: dict[str, str] = {}
     by_category: dict[str, dict[str, list[float]]] = {}
     latencies: list[float] = []
     tokens_list: list[float] = []
+    prompt_tokens_list: list[float] = []
+    completion_tokens_list: list[float] = []
     calls_list: list[float] = []
 
     for rec in records:
@@ -59,24 +63,31 @@ def aggregate_report(
         by_category.setdefault(cat, {})
         for m in rec.get("agentic_metrics", []):
             name = m["name"]
+            det = m.get("details") or {}
+            overall_framework[name] = m.get("framework", "python_rule")
+            if det.get("applicable") is False:
+                overall_na[name] = overall_na.get(name, 0) + 1
+                continue
             overall_metrics.setdefault(name, []).append(float(m["score"]))
             overall_pass.setdefault(name, []).append(1.0 if m.get("passed") else 0.0)
-            overall_framework[name] = m.get("framework", "python_rule")
             by_category[cat].setdefault(name, []).append(float(m["score"]))
             if name == "efficiency_stats":
-                det = m.get("details") or {}
                 latencies.append(float(det.get("latency_ms", 0.0)))
                 tokens_list.append(float(det.get("tokens", 0.0)))
+                prompt_tokens_list.append(float(det.get("prompt_tokens", 0.0)))
+                completion_tokens_list.append(float(det.get("completion_tokens", 0.0)))
                 calls_list.append(float(det.get("model_calls", 0.0)))
 
+    all_metric_names = sorted(set(overall_metrics.keys()) | set(overall_na.keys()))
     rule_summary = {
         name: {
             "framework": overall_framework.get(name, "python_rule"),
-            "scored_count": len(vals),
-            "mean_score": round(mean(vals), 4),
-            "pass_rate": round(mean(overall_pass.get(name, [])), 4),
+            "scored_count": len(overall_metrics.get(name, [])),
+            "na_count": overall_na.get(name, 0),
+            "mean_score": round(mean(overall_metrics[name]), 4) if overall_metrics.get(name) else None,
+            "pass_rate": round(mean(overall_pass[name]), 4) if overall_pass.get(name) else None,
         }
-        for name, vals in sorted(overall_metrics.items())
+        for name in all_metric_names
     }
     category_summary = {
         cat: {name: round(mean(vals), 4) for name, vals in sorted(m_map.items())}
@@ -102,11 +113,14 @@ def aggregate_report(
         "python_rule_metrics": rule_summary,
         "ragas": ragas_result or {"status": "skipped_in_non_live_mode", "metrics": {}},
         "deepeval": deepeval_result or {"status": "skipped_in_non_live_mode", "metrics": {}},
+        "generalization_metrics": generalization_metrics or {},
         "by_category": category_summary,
         "efficiency": {
             "latency_ms_p50": round(percentile(latencies, 50), 2),
             "latency_ms_p95": round(percentile(latencies, 95), 2),
             "total_tokens": int(sum(tokens_list)),
+            "total_prompt_tokens": int(sum(prompt_tokens_list)),
+            "total_completion_tokens": int(sum(completion_tokens_list)),
             "mean_tokens_per_case": round(mean(tokens_list), 1),
             "total_model_calls": int(sum(calls_list)),
         },
@@ -181,20 +195,25 @@ def write_reports(out_dir: Path, report: dict[str, Any], ks: list[int]) -> dict[
 
     lines.extend([
         "",
-        "## 3. 普通 Python 确定性规则指标（`python_rule`，非 DeepEval 框架）",
-        "| 指标 | 层级 | 评分样本数 | 均值 | 通过率 |",
-        "| :--- | :---: | :---: | :---: | :---: |",
+        "## 3. 普通 Python 确定性规则指标（`python_rule`，区分流程完成与业务任务完成）",
+        "| 指标 | 层级 | 有效样本数 | N/A 数 | 均值 | 通过率 |",
+        "| :--- | :---: | :---: | :---: | :---: | :---: |",
     ])
     for name, vals in report.get("python_rule_metrics", {}).items():
-        lines.append(f"| `{name}` | `{vals['framework']}` | {vals['scored_count']} | {vals['mean_score']:.4f} | {vals['pass_rate']:.2%} |")
+        ms = "N/A" if vals.get("mean_score") is None else f"{vals['mean_score']:.4f}"
+        pr = "N/A" if vals.get("pass_rate") is None else f"{vals['pass_rate']:.2%}"
+        lines.append(f"| `{name}` | `{vals['framework']}` | {vals['scored_count']} | {vals.get('na_count', 0)} | {ms} | {pr} |")
 
     rg = report.get("ragas") or {}
     lines.extend(["", f"## 4. RAGAS 框架指标（状态：`{rg.get('status')}`）"])
     if rg.get("metrics"):
-        lines.extend(["| 指标 | 评分样本数 | 缓存命中 | 失败数 | 均值 |", "| :--- | :---: | :---: | :---: | :---: |"])
+        lines.extend(["| 指标 | 适用样本数 | N/A 数 | 评分样本数 | 缓存命中 | 失败数 | 均值 |", "| :--- | :---: | :---: | :---: | :---: | :---: | :---: |"])
         for m_name, mv in rg["metrics"].items():
             ms = "N/A" if mv.get("mean_score") is None else f"{mv['mean_score']:.4f}"
-            lines.append(f"| `{m_name}` | {mv.get('scored_count', 0)} | {mv.get('cached_count', 0)} | {mv.get('failed_count', 0)} | {ms} |")
+            lines.append(
+                f"| `{m_name}` | {mv.get('applicable_count', mv.get('scored_count', 0))} | {mv.get('na_count', 0)} "
+                f"| {mv.get('scored_count', 0)} | {mv.get('cached_count', 0)} | {mv.get('failed_count', 0)} | {ms} |"
+            )
     elif rg.get("reason"):
         lines.append(f"> {rg['reason']}")
 
@@ -208,14 +227,29 @@ def write_reports(out_dir: Path, report: dict[str, Any], ks: list[int]) -> dict[
     elif de.get("reason"):
         lines.append(f"> {de['reason']}")
 
+    gm = report.get("generalization_metrics") or {}
+    if gm:
+        cl = gm.get("clarification") or {}
+        ps = gm.get("plan_stability") or {}
+        rc = gm.get("refusal_and_citation_boundaries") or {}
+        dg = gm.get("document_generalization") or {}
+        lines.extend([
+            "",
+            "## 6. 泛化专项指标（过度澄清 / 规划稳定性 / 拒答引用边界 / 新文档泛化）",
+            f"- 误澄清率：`{cl.get('false_clarification_rate')}`（{cl.get('false_clarification_count', 0)}/{cl.get('sufficient_context_count', 0)}） | 必要澄清召回率：`{cl.get('necessary_clarification_recall')}`（{cl.get('necessary_clarification_hits', 0)}/{cl.get('must_clarify_count', 0)}）",
+            f"- 首次规划成功率：`{ps.get('first_try_plan_success_rate')}` | 纠错重试成功率：`{ps.get('plan_repair_success_rate')}` | 规划降级率：`{ps.get('plan_degradation_rate')}`",
+            f"- 纯拒答零引用率：`{rc.get('pure_refusal_zero_citation_rate')}` | 部分证据有效引用率：`{rc.get('partial_evidence_valid_citation_rate')}` | 相似不适用通过率：`{rc.get('similar_inapplicable_pass_rate')}` | 冲突双引用率：`{rc.get('conflict_dual_citation_rate')}`",
+            f"- 新文档泛化子集：`n={dg.get('unseen_docs_subset', {}).get('count', 0)}`, task={dg.get('unseen_docs_subset', {}).get('task_completion_rate')}, cit={dg.get('unseen_docs_subset', {}).get('citation_validity_rate')} | 已知文档子集：`n={dg.get('seen_docs_subset', {}).get('count', 0)}`",
+        ])
+
     eff = report["efficiency"]
     bud = report["budget"]
     lines.extend([
         "",
-        "## 6. 效率与预算统计（区分预估与实际）",
+        "## 6. 效率与预算统计（严格区分实际消耗、预估消耗与无法获取的消耗）",
         f"- 延迟：P50 = `{eff['latency_ms_p50']} ms`，P95 = `{eff['latency_ms_p95']} ms`",
-        f"- 业务样本 Token 汇总：`{eff['total_tokens']}`（均值 `{eff['mean_tokens_per_case']}` / 题），总模型调用 `{eff['total_model_calls']}` 次",
-        f"- 预算控制：请求 `{bud.get('requests_used')}/{bud.get('max_requests')}` | 实际记录 Token `{bud.get('actual_tokens_recorded')}` | 未核销预估 Token `{bud.get('estimated_tokens_unreconciled')}` | 第三方未透出 usage 调用 `{bud.get('untracked_third_party_calls')}`",
+        f"- 业务样本 Token 汇总：`{eff['total_tokens']}`（输入 `{eff.get('total_prompt_tokens', 0)}` / 输出 `{eff.get('total_completion_tokens', 0)}`，均值 `{eff['mean_tokens_per_case']}` / 题），总模型调用 `{eff['total_model_calls']}` 次",
+        f"- 预算控制：请求 `{bud.get('requests_used')}/{bud.get('max_requests')}` | 实际记录 Token `{bud.get('actual_tokens_recorded')}`（输入 `{bud.get('actual_input_tokens_recorded', 0)}` / 输出 `{bud.get('actual_output_tokens_recorded', 0)}`） | 未核销预估 Token `{bud.get('estimated_tokens_unreconciled')}` | 无法获取 usage 调用 `{bud.get('untracked_third_party_calls')}` | 重试 `{bud.get('retries_used', 0)}` | 失败 `{bud.get('failed_calls', 0)}` | 缓存命中 `{bud.get('cache_hits', 0)}`",
         f"- > **软上限声明**：{bud.get('soft_cap_disclaimer', '')}",
         "",
         "## 7. Bad Case 列表",

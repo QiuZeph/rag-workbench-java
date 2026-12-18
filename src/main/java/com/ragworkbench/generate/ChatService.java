@@ -43,14 +43,39 @@ public class ChatService {
     public record CreatedSession(String sessionId, long createdAt) {}
     public record SessionSummary(String sessionId, String title, long updatedAt, long turnCount) {}
     public record SemanticResult(List<CitedSentence> sentences, GateResult gate) {}
+    public record TokenUsage(
+            long promptTokens,
+            long completionTokens,
+            long totalTokens,
+            int modelCalls,
+            int embeddingCalls,
+            int rerankCalls
+    ) {}
+
     public record AskResult(String question, String answer, EvidenceLevel evidenceLevel, RouteDecision route,
                             boolean cacheHit, RetrievalFilters appliedFilters, List<CitationItem> citations,
                             Verification verification, ChatEvent.TimingsMs timingsMs,
-                            @JsonInclude(JsonInclude.Include.NON_NULL) AgenticSummary agentic) {
+                            @JsonInclude(JsonInclude.Include.NON_NULL) AgenticSummary agentic,
+                            @JsonInclude(JsonInclude.Include.NON_NULL) TokenUsage usage) {
+        @com.fasterxml.jackson.annotation.JsonProperty("toolsCalled")
+        public List<String> toolsCalled() {
+            if (agentic == null || agentic.degradedToBasic()) return List.of("retrieve");
+            var tools = new java.util.ArrayList<String>();
+            if (agentic.retrievalsUsed() > 0) tools.add("retrieve");
+            if (agentic.stages().stream().anyMatch(s -> "rewrite".equals(s.stage()))) tools.add("rewrite");
+            return List.copyOf(tools);
+        }
+
         public AskResult(String question, String answer, EvidenceLevel evidenceLevel, RouteDecision route,
                          boolean cacheHit, RetrievalFilters appliedFilters, List<CitationItem> citations,
                          Verification verification, ChatEvent.TimingsMs timingsMs) {
-            this(question, answer, evidenceLevel, route, cacheHit, appliedFilters, citations, verification, timingsMs, null);
+            this(question, answer, evidenceLevel, route, cacheHit, appliedFilters, citations, verification, timingsMs, null, null);
+        }
+
+        public AskResult(String question, String answer, EvidenceLevel evidenceLevel, RouteDecision route,
+                         boolean cacheHit, RetrievalFilters appliedFilters, List<CitationItem> citations,
+                         Verification verification, ChatEvent.TimingsMs timingsMs, AgenticSummary agentic) {
+            this(question, answer, evidenceLevel, route, cacheHit, appliedFilters, citations, verification, timingsMs, agentic, null);
         }
     }
     public record EvaluationAnswer(EvidenceLevel level, String answer, int citations, Verification verification) {}
@@ -553,8 +578,13 @@ public class ChatService {
                     List.of(), request.bypassCache(), null, "", false, null, cancel);
             if (!outcome.degradedToBasic()) {
                 verifySourcesAuthorized(outcome.sources(), filters, request.docIds(), cancel);
+                var sum = outcome.summary();
+                long pTok = sum.actualPromptTokens() == null ? 0L : sum.actualPromptTokens();
+                long cTok = sum.actualCompletionTokens() == null ? 0L : sum.actualCompletionTokens();
+                var usage = new TokenUsage(pTok, cTok, sum.actualTokens(), sum.modelCalls(),
+                        sum.retrievalsUsed(), sum.retrievalsUsed());
                 return new AskResult(request.question(), outcome.answer(), outcome.evidenceLevel(), outcome.route(),
-                        false, filters, outcome.citations(), outcome.verification(), outcome.timingsMs(), outcome.summary());
+                        false, filters, outcome.citations(), outcome.verification(), outcome.timingsMs(), sum, usage);
             }
             degradedSummary = outcome.summary();
         }
@@ -568,10 +598,20 @@ public class ChatService {
         var sources = selectSources(debug.finalTop(), level);
         verifySourcesAuthorized(sources, filters, request.docIds(), cancel);
         String raw = "";
+        long genPromptTokens = 0L;
+        long genCompletionTokens = 0L;
+        int genCalls = 0;
         if (level != EvidenceLevel.REFUSED) {
             long generating = System.nanoTime();
+            ModelGateway.takeLastResult();
             raw = gateway.complete(generationRequest(debug.rewrittenQuery(), sources, debug.route().intent(), tier(debug.route(), fast),
                     "", 1000, null, false), cancel);
+            var last = ModelGateway.takeLastResult();
+            if (last != null) {
+                genPromptTokens = Math.max(0L, last.promptTokens());
+                genCompletionTokens = Math.max(0L, last.completionTokens());
+            }
+            genCalls = 1;
             timings.generate = elapsed(generating);
         }
         long verifying = System.nanoTime();
@@ -591,8 +631,16 @@ public class ChatService {
             verification = new Verification(degradeLevel, verification.gates(), notice);
         }
         verifySourcesAuthorized(sources, filters, request.docIds(), cancel);
+        long prevPrompt = degradedSummary != null && degradedSummary.actualPromptTokens() != null ? degradedSummary.actualPromptTokens() : 0L;
+        long prevCompletion = degradedSummary != null && degradedSummary.actualCompletionTokens() != null ? degradedSummary.actualCompletionTokens() : 0L;
+        long prevTotal = degradedSummary != null ? degradedSummary.actualTokens() : 0L;
+        int prevCalls = degradedSummary != null ? degradedSummary.modelCalls() : 0;
+        int embedCalls = Boolean.TRUE.equals(debug.cacheHit()) ? 0 : 1;
+        int rerankCalls = !fast && !Boolean.TRUE.equals(debug.cacheHit()) && !debug.finalTop().isEmpty() ? 1 : 0;
+        var usage = new TokenUsage(prevPrompt + genPromptTokens, prevCompletion + genCompletionTokens,
+                prevTotal + genPromptTokens + genCompletionTokens, prevCalls + genCalls, embedCalls, rerankCalls);
         return new AskResult(request.question(), answer, level, debug.route(), Boolean.TRUE.equals(debug.cacheHit()),
-                debug.appliedFilters(), verified.items(), verification, timings.result(start), degradedSummary);
+                debug.appliedFilters(), verified.items(), verification, timings.result(start), degradedSummary, usage);
     }
 
     public EvaluationAnswer evaluationAnswer(String query, List<RetrieveHit> hits, EvalBudget budget) {

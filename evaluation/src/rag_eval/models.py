@@ -27,6 +27,11 @@ class EvalCase:
     expected_termination: str
     user_context: dict[str, Any] = field(default_factory=dict)
     split: str = "dev_debug"
+    domain_scenario: str = ""
+    semantic_family: str = ""
+    rule_group: str = ""
+    style_tags: list[str] = field(default_factory=list)
+    unseen_doc_generalization: bool = False
     synthetic: bool = True
     needs_human_review: bool = False
 
@@ -55,6 +60,11 @@ class EvalCase:
             expected_termination=raw.get("expected_termination", "all_slots_supported"),
             user_context=dict(raw.get("user_context") or {}),
             split=raw.get("split", "dev_debug"),
+            domain_scenario=raw.get("domain_scenario", ""),
+            semantic_family=raw.get("semantic_family", ""),
+            rule_group=raw.get("rule_group", ""),
+            style_tags=list(raw.get("style_tags") or []),
+            unseen_doc_generalization=bool(raw.get("unseen_doc_generalization", False)),
             synthetic=bool(raw.get("synthetic", True)),
             needs_human_review=bool(raw.get("needs_human_review", False)),
         )

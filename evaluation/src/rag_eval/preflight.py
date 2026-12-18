@@ -6,8 +6,48 @@ import os
 from pathlib import Path
 from typing import Any, Callable
 
-from .adapters.deepeval_adapter import is_deepeval_installed
-from .adapters.ragas_adapter import is_ragas_installed
+
+def check_ragas_compat() -> tuple[bool, str]:
+    """Verify RAGAS + langchain-openai are installed and expose expected 0.2.x symbols (no network)."""
+    try:
+        import ragas  # type: ignore
+        import langchain_openai  # type: ignore
+        from ragas.dataset_schema import SingleTurnSample  # type: ignore
+        from ragas.embeddings import LangchainEmbeddingsWrapper  # type: ignore
+        from ragas.llms import LangchainLLMWrapper  # type: ignore
+        from ragas.metrics import (  # type: ignore
+            Faithfulness,
+            LLMContextPrecisionWithReference,
+            LLMContextRecall,
+            ResponseRelevancy,
+        )
+        for cls in (Faithfulness, ResponseRelevancy, LLMContextPrecisionWithReference, LLMContextRecall):
+            if not hasattr(cls, "single_turn_score"):
+                return False, f"ragas {ragas.__version__}: {cls.__name__} missing single_turn_score"
+        _ = (SingleTurnSample, LangchainEmbeddingsWrapper, LangchainLLMWrapper, langchain_openai)
+        import importlib.metadata
+        lco_ver = importlib.metadata.version("langchain-openai")
+        return True, f"ragas=={ragas.__version__}, langchain-openai=={lco_ver} (compatible)"
+    except ImportError as exc:
+        return False, f"NOT installed ({exc}); see evaluation/requirements-optional.txt"
+    except Exception as exc:
+        return False, f"Incompatible API ({type(exc).__name__}: {exc})"
+
+
+def check_deepeval_compat() -> tuple[bool, str]:
+    """Verify DeepEval is installed and exposes expected 2.x symbols (no network)."""
+    try:
+        import deepeval  # type: ignore
+        from deepeval.metrics import BaseMetric, ToolCorrectnessMetric  # type: ignore
+        from deepeval.test_case import LLMTestCase, ToolCall  # type: ignore
+        if not hasattr(ToolCorrectnessMetric, "measure"):
+            return False, f"deepeval {deepeval.__version__}: ToolCorrectnessMetric missing measure"
+        _ = (BaseMetric, LLMTestCase, ToolCall)
+        return True, f"deepeval=={deepeval.__version__} (compatible)"
+    except ImportError as exc:
+        return False, f"NOT installed ({exc}); see evaluation/requirements-optional.txt"
+    except Exception as exc:
+        return False, f"Incompatible API ({type(exc).__name__}: {exc})"
 
 
 def run_preflight_checks(
@@ -16,10 +56,11 @@ def run_preflight_checks(
     models_cfg: dict[str, Any],
     repo_root: Path,
     check_java: bool = False,
+    require_frameworks: bool = True,
     health_fn: Callable[[], dict[str, Any]] | None = None,
     docs_fn: Callable[[], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Verify env vars, optional frameworks, dataset/corpus manifest, and (optionally) Java LIVE status."""
+    """Verify env vars, framework compat, non-OpenAI endpoint guard, corpus mapping, and Java LIVE status."""
     checks: list[dict[str, Any]] = []
     blockers: list[str] = []
 
@@ -28,43 +69,77 @@ def run_preflight_checks(
         if not ok and blocking:
             blockers.append(f"{name}: {detail}")
 
+    allow_official_openai = bool(config.get("allow_official_openai_endpoint", False))
+
     # 1. Model slots & environment variables (NEVER print secret values)
     for role_key in ("answer_model", "judge_model", "embedding_model"):
         slot = models_cfg.get(role_key) or {}
         m_name = slot.get("name", "")
         url_env = slot.get("base_url_env", "")
         key_env = slot.get("api_key_env", "")
-        has_name = bool(m_name)
-        has_url = bool(os.environ.get(url_env, "").strip()) if url_env else False
+        url_val = os.environ.get(url_env, "").strip() if url_env else ""
         has_key = bool(os.environ.get(key_env, "").strip()) if key_env else False
-        # Note: answer_model is configured on Java side; only judge_model is strictly required by Python RAGAS.
         strict = role_key == "judge_model"
         add(
             f"model.{role_key}",
-            has_name and (has_key if strict else True),
-            f"name={m_name or 'MISSING'}, {url_env}={'SET' if has_url else 'UNSET'}, {key_env}={'SET' if has_key else 'UNSET'}, verified_compatible={slot.get('verified_compatible', False)}",
+            bool(m_name) and (has_key if strict else True),
+            f"name={m_name or 'MISSING'}, {url_env}={'SET' if url_val else 'UNSET'}, {key_env}={'SET' if has_key else 'UNSET'}, verified_compatible={slot.get('verified_compatible', False)}",
             blocking=strict,
         )
+        if role_key in ("judge_model", "embedding_model"):
+            if strict and not url_val:
+                add(f"endpoint.{role_key}_explicit", False,
+                    f"{url_env} is UNSET; explicit OpenAI-compatible base_url is required to prevent accidental api.openai.com calls",
+                    blocking=True)
+            elif url_val and "api.openai.com" in url_val.lower() and not allow_official_openai:
+                add(f"endpoint.{role_key}_non_openai", False,
+                    f"{url_env} points to official api.openai.com (set allow_official_openai_endpoint=true if intentional)",
+                    blocking=True)
 
-    # 2. Optional frameworks
-    add("framework.ragas", is_ragas_installed(),
-        "installed" if is_ragas_installed() else "NOT installed (see evaluation/requirements-optional.txt)", blocking=False)
-    add("framework.deepeval", is_deepeval_installed(),
-        "installed" if is_deepeval_installed() else "NOT installed (see evaluation/requirements-optional.txt)", blocking=False)
+    # Guard against stray OPENAI_API_KEY causing default third-party calls
+    if os.environ.get("OPENAI_API_KEY", "").strip() and not allow_official_openai:
+        add("endpoint.no_stray_openai_key", False,
+            "OPENAI_API_KEY is set in environment while allow_official_openai_endpoint=false; unset it to avoid accidental default calls",
+            blocking=True)
+    else:
+        add("endpoint.no_stray_openai_key", True, "OPENAI_API_KEY not set (or explicitly allowed)", blocking=True)
 
-    # 3. Live triple-gate flags
+    # 2. Required frameworks for full LIVE evaluation (blocking when require_frameworks=True)
+    rg_ok, rg_detail = check_ragas_compat()
+    de_ok, de_detail = check_deepeval_compat()
+    add("framework.ragas", rg_ok, rg_detail, blocking=require_frameworks)
+    add("framework.deepeval", de_ok, de_detail, blocking=require_frameworks)
+
+    # 3. Live triple-gate flags (default OFF)
     env_gate = os.environ.get("RAG_EVAL_ALLOW_LIVE", "").strip().lower() == "true"
     cfg_gate = bool(config.get("allow_live", False))
     add("gate.allow_live_config", cfg_gate, f"configs.allow_live={cfg_gate}", blocking=True)
     add("gate.env_RAG_EVAL_ALLOW_LIVE", env_gate, f"RAG_EVAL_ALLOW_LIVE={'true' if env_gate else 'UNSET/false'}", blocking=True)
 
-    # 4. Corpus & dataset manifests
+    # 4. Corpus & dataset manifests + reference mapping check
     corpus_manifest_path = repo_root / config["corpus_dir"] / "manifest.json"
     ds_manifest_path = repo_root / config["dataset_dir"] / "manifest.json"
     add("corpus.manifest", corpus_manifest_path.is_file(), str(corpus_manifest_path))
     add("dataset.manifest", ds_manifest_path.is_file(), str(ds_manifest_path))
+    if corpus_manifest_path.is_file():
+        cm = json.loads(corpus_manifest_path.read_text(encoding="utf-8"))
+        known_ids = {d["doc_id"] for d in cm.get("documents", [])}
+        missing_refs: set[str] = set()
+        for fn in ("dev_debug.jsonl", "test_holdout.jsonl"):
+            dp = repo_root / config["dataset_dir"] / fn
+            if not dp.is_file():
+                continue
+            for line in dp.read_text(encoding="utf-8").splitlines():
+                if not line.strip():
+                    continue
+                row = json.loads(line)
+                for did in row.get("reference_document_ids", []):
+                    if did not in known_ids:
+                        missing_refs.add(did)
+        add("dataset.corpus_mapping", len(missing_refs) == 0,
+            f"known_corpus_docs={len(known_ids)}, missing_refs={sorted(missing_refs)}", blocking=True)
 
-    # 5. Live Java service & corpus ingestion check (when check_java=True)
+    # 5. Live Java service & corpus ingestion check
     if check_java:
         if health_fn is None or docs_fn is None:
             add("java.client", False, "No health_fn/docs_fn supplied")
@@ -92,7 +167,7 @@ def run_preflight_checks(
                     cm = json.loads(corpus_manifest_path.read_text(encoding="utf-8"))
                     expected_files = [
                         d["filename"] for d in cm.get("documents", [])
-                        if str(d.get("status", "INDEXED")).upper() == "INDEXED"
+                        if str(d.get("status", "INDEXED")).upper() == "INDEXED" and d.get("ext") != "csv"
                     ]
                 missing = [fn for fn in expected_files if fn not in indexed_names]
                 add("java.corpus_ingested", len(missing) == 0 and len(expected_files) > 0,

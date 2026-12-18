@@ -160,7 +160,11 @@ public final class AgenticModels {
             @JsonInclude(JsonInclude.Include.NON_NULL) String degradeReason,
             List<StageTrace> stages,
             @JsonInclude(JsonInclude.Include.NON_NULL) CompressionStats compression,
-            @JsonInclude(JsonInclude.Include.NON_NULL) List<AttemptedQuery> attemptedQueries
+            @JsonInclude(JsonInclude.Include.NON_NULL) List<AttemptedQuery> attemptedQueries,
+            @JsonInclude(JsonInclude.Include.NON_NULL) String degradeStage,
+            @JsonInclude(JsonInclude.Include.NON_NULL) String degradeErrorType,
+            @JsonInclude(JsonInclude.Include.NON_NULL) Long actualPromptTokens,
+            @JsonInclude(JsonInclude.Include.NON_NULL) Long actualCompletionTokens
     ) {
         public AgenticSummary(
                 String mode, int rounds, int totalSlots, int coveredSlots, int missingSlots,
@@ -169,7 +173,7 @@ public final class AgenticModels {
                 boolean degradedToBasic, String degradeReason, List<StageTrace> stages) {
             this(mode, rounds, totalSlots, coveredSlots, missingSlots, conflictSlots, failedSlots,
                     evidenceCount, retrievalsUsed, modelCalls, estimatedTokens, actualTokens,
-                    terminationReason, degradedToBasic, degradeReason, stages, null, null);
+                    terminationReason, degradedToBasic, degradeReason, stages, null, null, null, null, null, null);
         }
 
         public AgenticSummary(
@@ -180,7 +184,19 @@ public final class AgenticModels {
                 CompressionStats compression) {
             this(mode, rounds, totalSlots, coveredSlots, missingSlots, conflictSlots, failedSlots,
                     evidenceCount, retrievalsUsed, modelCalls, estimatedTokens, actualTokens,
-                    terminationReason, degradedToBasic, degradeReason, stages, compression, null);
+                    terminationReason, degradedToBasic, degradeReason, stages, compression, null, null, null, null, null);
+        }
+
+        public AgenticSummary(
+                String mode, int rounds, int totalSlots, int coveredSlots, int missingSlots,
+                int conflictSlots, int failedSlots, int evidenceCount, int retrievalsUsed,
+                int modelCalls, long estimatedTokens, long actualTokens, String terminationReason,
+                boolean degradedToBasic, String degradeReason, List<StageTrace> stages,
+                CompressionStats compression, List<AttemptedQuery> attemptedQueries) {
+            this(mode, rounds, totalSlots, coveredSlots, missingSlots, conflictSlots, failedSlots,
+                    evidenceCount, retrievalsUsed, modelCalls, estimatedTokens, actualTokens,
+                    terminationReason, degradedToBasic, degradeReason, stages, compression, attemptedQueries,
+                    null, null, null, null);
         }
     }
 
@@ -210,6 +226,8 @@ public final class AgenticModels {
         private String terminationReason = "completed";
         private boolean degradedToBasic;
         private String degradeReason;
+        private String degradeStage;
+        private String degradeErrorType;
         private RouteDecision route;
         private String lastScaViewId;
         private int lastCoveredSlots;
@@ -265,9 +283,17 @@ public final class AgenticModels {
         public void terminationReason(String reason) { this.terminationReason = reason; }
         public boolean degradedToBasic() { return degradedToBasic; }
         public String degradeReason() { return degradeReason; }
+        public String degradeStage() { return degradeStage; }
+        public String degradeErrorType() { return degradeErrorType; }
         public void markDegraded(String reason) {
+            markDegraded(reason, null, null);
+        }
+        public void markDegraded(String reason, String stage, String errorType) {
             this.degradedToBasic = true;
+            this.terminationReason = "degraded_to_basic";
             this.degradeReason = reason;
+            this.degradeStage = stage;
+            this.degradeErrorType = errorType;
         }
         public RouteDecision route() { return route; }
         public void route(RouteDecision route) { this.route = route; }

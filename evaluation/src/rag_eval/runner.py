@@ -7,7 +7,7 @@ import subprocess
 from pathlib import Path
 from typing import Any, Callable
 
-from .adapters.deepeval_adapter import evaluate_agentic_case, evaluate_with_deepeval_live
+from .adapters.deepeval_adapter import compute_generalization_metrics, evaluate_agentic_case, evaluate_with_deepeval_live
 from .adapters.ragas_adapter import evaluate_with_ragas
 from .badcase import append_badcases, classify_badcase
 from .budget import BudgetConfig, BudgetController, BudgetExceededError, estimate_dry_run_cost
@@ -23,6 +23,8 @@ def load_dataset(dataset_dir: Path, split: str = "all") -> list[EvalCase]:
     files: list[Path] = []
     if split in ("all", "dev_debug"):
         files.append(dataset_dir / "dev_debug.jsonl")
+    if split in ("all", "val_select"):
+        files.append(dataset_dir / "val_select.jsonl")
     if split in ("all", "test_holdout"):
         files.append(dataset_dir / "test_holdout.jsonl")
     cases: list[EvalCase] = []
@@ -47,6 +49,39 @@ def load_corpus_version(repo_root: Path, config: dict[str, Any]) -> str:
     return "unknown"
 
 
+def load_corpus_filename_map(repo_root: Path, config: dict[str, Any]) -> dict[str, str]:
+    """Map corpus filenames (from manifest.json) to canonical manifest doc_ids for LIVE retrieval scoring."""
+    mp = repo_root / config["corpus_dir"] / "manifest.json"
+    if not mp.is_file():
+        return {}
+    try:
+        data = json.loads(mp.read_text(encoding="utf-8"))
+        return {
+            str(d["filename"]): str(d["doc_id"])
+            for d in data.get("documents", [])
+            if d.get("filename") and d.get("doc_id")
+        }
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def _canonicalize_hits(hits: list[dict[str, Any]], filename_map: dict[str, str]) -> list[dict[str, Any]]:
+    if not filename_map:
+        return hits
+    out: list[dict[str, Any]] = []
+    for h in hits:
+        doc_name = h.get("docName")
+        canonical_id = filename_map.get(doc_name) if doc_name else None
+        if canonical_id and canonical_id != h.get("docId"):
+            nh = dict(h)
+            nh["rawDocId"] = h.get("docId")
+            nh["docId"] = canonical_id
+            out.append(nh)
+        else:
+            out.append(h)
+    return out
+
+
 def git_commit_short(cwd: Path) -> str:
     try:
         out = subprocess.check_output(["git", "rev-parse", "--short", "HEAD"], cwd=str(cwd), stderr=subprocess.DEVNULL)
@@ -62,7 +97,9 @@ def run_evaluation(
     mode: str,
     repo_root: Path,
     split: str | None = None,
+    ask_mode: str | None = None,
     max_samples: int | None = None,
+    case_ids: list[str] | None = None,
     run_id: str | None = None,
     resume: bool = False,
     allow_live_flag: bool = False,
@@ -86,14 +123,29 @@ def run_evaluation(
     dataset_dir = repo_root / config["dataset_dir"]
     effective_split = split or config.get("split", "all")
     cases = load_dataset(dataset_dir, effective_split)
+    if case_ids:
+        wanted = set(case_ids)
+        cases = [c for c in cases if c.case_id in wanted]
 
     budget_cfg = BudgetConfig.from_dict(config.get("budget"))
     limit = max_samples if max_samples is not None else budget_cfg.max_samples
     cases = cases[: max(0, limit)]
 
+    effective_ask_mode = (ask_mode or config.get("ask_mode") or "deep").strip().lower()
+    if effective_ask_mode not in ("deep", "basic"):
+        raise ValueError(f"Unsupported ask_mode: {effective_ask_mode}")
+    experiment_id = str(config.get("experiment_id") or "")
+
     if mode == "dry-run":
-        est = estimate_dry_run_cost(len(cases), models_cfg)
-        return {"mode": "dry-run", "dataset_version": config.get("dataset_version"), "split": effective_split, "estimate": est}
+        est = estimate_dry_run_cost(len(cases), models_cfg, ask_mode=effective_ask_mode)
+        return {
+            "mode": "dry-run",
+            "ask_mode": effective_ask_mode,
+            "experiment_id": experiment_id,
+            "dataset_version": config.get("dataset_version"),
+            "split": effective_split,
+            "estimate": est,
+        }
 
     budget = BudgetController(budget_cfg, mode=mode)
     client = client_override or JavaEvalClient(config.get("java_base_url", "http://127.0.0.1:8080"), mode=mode, budget=budget)
@@ -121,6 +173,7 @@ def run_evaluation(
     completed_map, checkpoint_rejected = checkpoint.load_completed(expected_mode=mode) if resume else ({}, 0)
 
     corpus_version = load_corpus_version(repo_root, config)
+    filename_to_doc_id = load_corpus_filename_map(repo_root, config)
     fixture_path = repo_root / config["fixture_path"]
     fixture_runs: dict[str, dict[str, Any]] = {}
     if mode == "offline":
@@ -148,6 +201,8 @@ def run_evaluation(
             "case_id": case.case_id,
             "cache_key": rec["cache_key"],
             "synthetic_fixture": bool(rec.get("synthetic_fixture", False)),
+            "expected_behavior": rec.get("expected_behavior", case.expected_behavior),
+            "has_gold_docs": bool(rec.get("has_gold_docs", bool(case.reference_document_ids))),
             "question": rec.get("question", case.question),
             "answer": rec.get("answer", ""),
             "retrieved_contexts": rec.get("retrieved_contexts") or [],
@@ -178,10 +233,13 @@ def run_evaluation(
             retrieval_config=ret_cfg,
             chunking_config=chunk_cfg,
             metric_version=metric_version,
+            ask_mode=effective_ask_mode,
+            experiment_id=experiment_id,
         )
         if resume and case.case_id in completed_map and completed_map[case.case_id].get("cache_key") == cache_key:
             rec = dict(completed_map[case.case_id])
             rec["from_checkpoint"] = True
+            budget.record_cache_hit("business_checkpoint")
             records.append(rec)
             _collect_judge_input(case, rec)
             continue
@@ -190,6 +248,7 @@ def run_evaluation(
         if cached is not None:
             rec = dict(cached)
             rec["from_cache"] = True
+            budget.record_cache_hit("business_exec")
             records.append(rec)
             checkpoint.append(rec)
             _collect_judge_input(case, rec)
@@ -215,24 +274,42 @@ def run_evaluation(
                     access_role=case.user_context.get("access_role"),
                     department=case.user_context.get("department"),
                 )
-                budget.record_actual(ans_model, est_ret, 0)
+                budget.record_actual(ans_model, est_ret, 0, role="retrieval_debug")
+                if not ret_debug.get("cacheHit"):
+                    budget.record_aux_calls("embedding", 1)
+                    if bool(ret_cfg.get("enable_rerank", True)) and (ret_debug.get("finalTop") or []):
+                        budget.record_aux_calls("rerank", 1)
 
-                est_ask = 2400
+                est_ask = 1400 if effective_ask_mode == "basic" else 2400
                 budget.reserve(ans_model, est_ask)
                 ask_res = client.ask(
                     question=case.question,
-                    mode="deep",
+                    mode=effective_ask_mode,
                     top_k=5,
                     access_role=case.user_context.get("access_role"),
                     department=case.user_context.get("department"),
                 )
                 agentic_info = ask_res.get("agentic") or {}
-                actual_tok = agentic_info.get("actualTokens")
+                usage_info = ask_res.get("usage") or {}
+                in_tok = usage_info.get("promptTokens") or agentic_info.get("actualPromptTokens")
+                out_tok = usage_info.get("completionTokens") or agentic_info.get("actualCompletionTokens")
+                actual_tok = usage_info.get("totalTokens") or agentic_info.get("actualTokens")
+                subcalls = int(usage_info.get("modelCalls") or agentic_info.get("modelCalls") or 1)
                 if actual_tok is not None and int(actual_tok) > 0:
-                    budget.record_actual(ans_model, est_ask, int(actual_tok))
+                    budget.record_actual(
+                        ans_model,
+                        est_ask,
+                        int(actual_tok),
+                        input_tokens=int(in_tok) if in_tok is not None else None,
+                        output_tokens=int(out_tok) if out_tok is not None else None,
+                        role="business_llm",
+                        actual_subcalls=subcalls,
+                    )
                 else:
-                    est_java = agentic_info.get("estimatedTokens")
-                    budget.record_actual(ans_model, est_ask, int(est_java) if est_java else None)
+                    # Never fabricate estimated tokens as actual consumption; keep estimate unreconciled.
+                    budget.record_actual(ans_model, est_ask, None, role="business_llm", actual_subcalls=subcalls)
+                budget.record_aux_calls("embedding", int(usage_info.get("embeddingCalls") or 0))
+                budget.record_aux_calls("rerank", int(usage_info.get("rerankCalls") or 0))
                 is_synth = False
         except BudgetExceededError:
             stopped_due_to_budget = True
@@ -247,37 +324,52 @@ def run_evaluation(
                     rrf_k=int(ret_cfg.get("rrf_k", 60)),
                     linear_bm25_weight=float(ret_cfg.get("linear_bm25_weight", 0.5)),
                 )
+                hits = _canonicalize_hits(hits, filename_to_doc_id)
                 retrieval_scores[scheme] = score_retrieval(hits, case.reference_document_ids, ks=ks)
 
-        agentic_metrics = [m.to_dict() for m in evaluate_agentic_case(case, ask_res)]
+        agentic_metrics = [m.to_dict() for m in evaluate_agentic_case(case, ask_res, ask_mode=effective_ask_mode)]
+        ag_meta = ask_res.get("agentic") or {}
+        usage_meta = ask_res.get("usage") or {}
         tools_called = list(ask_res.get("toolsCalled") or [])
         if not tools_called:
-            ag = ask_res.get("agentic") or {}
-            if ag.get("retrievalsUsed", 0) > 0:
+            if ag_meta.get("retrievalsUsed", 0) > 0:
                 tools_called.append("retrieve")
-            if any(s.get("stage") == "rewrite" for s in (ag.get("stages") or [])):
+            if any(s.get("stage") == "rewrite" for s in (ag_meta.get("stages") or [])):
                 tools_called.append("rewrite")
 
         rec = {
             "case_id": case.case_id,
             "mode": mode,
+            "ask_mode": effective_ask_mode,
             "synthetic_fixture": is_synth,
             "data_source": data_source,
             "corpus_version": corpus_version,
             "split": case.split,
             "category": case.category,
+            "domain_scenario": case.domain_scenario,
+            "style_tags": list(case.style_tags),
+            "unseen_doc_generalization": case.unseen_doc_generalization,
             "expected_behavior": case.expected_behavior,
             "has_gold_docs": bool(case.reference_document_ids),
             "cache_key": cache_key,
             "from_cache": False,
             "question": case.question,
             "answer": ask_res.get("answer", ""),
+            "citations_count": len(ask_res.get("citations") or []),
+            "clarification_triggered": ag_meta.get("terminationReason") == "clarification_needed",
+            "plan_attempts": int(ag_meta.get("planAttempts") or (2 if ag_meta.get("degradedToBasic") else 1)),
             "retrieved_contexts": [h.get("snippet", "") for h in (ret_debug.get("finalTop") or [])[:5]],
             "reference_answer": case.reference_answer,
             "tools_called": tools_called,
             "expected_tools": case.expected_tools,
             "expected_termination": case.expected_termination,
-            "actual_termination": (ask_res.get("agentic") or {}).get("terminationReason", ""),
+            "actual_termination": ag_meta.get("terminationReason", ""),
+            "degraded_to_basic": bool(ag_meta.get("degradedToBasic", False)),
+            "degrade_reason": ag_meta.get("degradeReason"),
+            "degrade_stage": ag_meta.get("degradeStage"),
+            "degrade_error_type": ag_meta.get("degradeErrorType"),
+            "usage": usage_meta,
+            "stage_timings_ms": ask_res.get("timingsMs") or {},
             "retrieval": retrieval_scores,
             "agentic_metrics": agentic_metrics,
         }
@@ -309,6 +401,8 @@ def run_evaluation(
 
     metadata = {
         "mode": mode,
+        "ask_mode": effective_ask_mode,
+        "experiment_id": experiment_id,
         "data_source": data_source,
         "corpus_version": corpus_version,
         "config_version": config.get("config_version"),
@@ -334,6 +428,7 @@ def run_evaluation(
         budget_snapshot=budget.snapshot(),
         ragas_result=ragas_result,
         deepeval_result=deepeval_result,
+        generalization_metrics=compute_generalization_metrics(records),
     )
     paths = write_reports(out_dir, report, ks=ks)
     return {"mode": mode, "run_id": effective_run_id, "paths": paths, "report": report}

@@ -173,6 +173,9 @@ public final class EvidenceViewSelector {
      */
     public static List<EvidenceEntry> selectAnswerSources(AgenticState state, List<DraftClaim> survivingClaims,
                                                           AgenticProperties props) {
+        if (survivingClaims == null || survivingClaims.isEmpty()) {
+            return List.of();
+        }
         var pool = state.evidencePool();
         int cap = Math.max(2, props.answerCiteCap());
         var selected = new LinkedHashMap<String, EvidenceEntry>();
@@ -184,14 +187,19 @@ public final class EvidenceViewSelector {
                 if (e != null) selected.putIfAbsent(eid, e);
             }
         }
-        // 2. Secondary: authorized table chunks directly attached to active slots (up to answerTableCap)
+        if (selected.isEmpty()) {
+            return List.of();
+        }
+        // 2. Secondary: authorized table chunks directly attached to SUPPORTED/CONFLICT slots only (never MISSING/FAILED)
         int tables = (int) selected.values().stream().filter(e -> e.hit().kind() == ChunkKind.TABLE).count();
         if (tables < props.answerTableCap() && selected.size() < cap) {
-            var activeSlotIds = state.slots().stream().map(Slot::slotId).collect(Collectors.toSet());
+            var groundedSlotIds = state.slots().stream()
+                    .filter(s -> s.status() == SlotStatus.SUPPORTED || s.status() == SlotStatus.CONFLICT)
+                    .map(Slot::slotId).collect(Collectors.toSet());
             var ranked = rankPool(pool.values(), state.resolvedQuestion(), state.round());
             for (var e : ranked) {
                 if (selected.size() >= cap || tables >= props.answerTableCap()) break;
-                if (e.hit().kind() == ChunkKind.TABLE && e.slotIds().stream().anyMatch(activeSlotIds::contains)) {
+                if (e.hit().kind() == ChunkKind.TABLE && e.slotIds().stream().anyMatch(groundedSlotIds::contains)) {
                     if (selected.putIfAbsent(e.evidenceId(), e) == null) tables++;
                 }
             }

@@ -1,0 +1,231 @@
+{
+  "corpus_version": "v2.0.0",
+  "synthetic": true,
+  "documents": [
+    {
+      "doc_id": "doc-as-v1",
+      "filename": "after_sales_policy_v1.md",
+      "ext": "md",
+      "synthetic": true,
+      "sha256": "8c0ed490e275154cfde439e853b97a8702c77dfb2d79106510da7939ea7f522c",
+      "bytes": 555,
+      "version": 1,
+      "status": "ARCHIVED",
+      "department": "general",
+      "access_roles": [
+        "all"
+      ],
+      "generalization_holdout_doc": false
+    },
+    {
+      "doc_id": "doc-as-v2",
+      "filename": "after_sales_policy_v2.md",
+      "ext": "md",
+      "synthetic": true,
+      "sha256": "4db6e4e0ee350a1058457e4a54617a7ec07f7ec913baac896117d0a149150a86",
+      "bytes": 1280,
+      "version": 2,
+      "status": "INDEXED",
+      "department": "general",
+      "access_roles": [
+        "all"
+      ],
+      "generalization_holdout_doc": false
+    },
+    {
+      "doc_id": "doc-promo-618",
+      "filename": "promo_rules_2026_618.md",
+      "ext": "md",
+      "synthetic": true,
+      "sha256": "63b9f4cc8c5456115b7aa7ac7734e19d3e23bdd89c05693ddea6d912341314b6",
+      "bytes": 1079,
+      "version": 1,
+      "status": "INDEXED",
+      "department": "general",
+      "access_roles": [
+        "all"
+      ],
+      "generalization_holdout_doc": false
+    },
+    {
+      "doc_id": "doc-scope-res",
+      "filename": "promo_scope_resolution.md",
+      "ext": "md",
+      "synthetic": true,
+      "sha256": "a0a11098989814cc478978072cd40979aa5df494d1b50e919815bba93f771ee4",
+      "bytes": 1117,
+      "version": 1,
+      "status": "INDEXED",
+      "department": "general",
+      "access_roles": [
+        "all"
+      ],
+      "generalization_holdout_doc": false
+    },
+    {
+      "doc_id": "doc-logistics",
+      "filename": "logistics_compensation.md",
+      "ext": "md",
+      "synthetic": true,
+      "sha256": "eb1a55151bf4497f1b9380731b4ec0b62ca77f6ea62a731dd8bfca6fed7c57db",
+      "bytes": 968,
+      "version": 1,
+      "status": "INDEXED",
+      "department": "general",
+      "access_roles": [
+        "all"
+      ],
+      "generalization_holdout_doc": false
+    },
+    {
+      "doc_id": "doc-product-faq",
+      "filename": "product_catalog_faq.md",
+      "ext": "md",
+      "synthetic": true,
+      "sha256": "4ca9438473917be35dc9bbc55d4613d354b95832d9012049e889149b3cd2d38b",
+      "bytes": 848,
+      "version": 1,
+      "status": "INDEXED",
+      "department": "general",
+      "access_roles": [
+        "all"
+      ],
+      "generalization_holdout_doc": false
+    },
+    {
+      "doc_id": "doc-legal-sop",
+      "filename": "internal_legal_sop.md",
+      "ext": "md",
+      "synthetic": true,
+      "sha256": "1971aabcc1ef24588a4a87a1b6df245824987c0fb20d94a288b803f8e50f9d02",
+      "bytes": 542,
+      "version": 1,
+      "status": "INDEXED",
+      "department": "legal",
+      "access_roles": [
+        "admin"
+      ],
+      "generalization_holdout_doc": false
+    },
+    {
+      "doc_id": "doc-price-csv",
+      "filename": "pricing_and_shipping.csv",
+      "ext": "csv",
+      "synthetic": true,
+      "sha256": "75d381a0d87229e79dfc219eb33e6df8ad237eaa35df0dce9a0833d3b03162a7",
+      "bytes": 354,
+      "version": 1,
+      "status": "INDEXED",
+      "department": "general",
+      "access_roles": [
+        "all"
+      ],
+      "generalization_holdout_doc": false
+    },
+    {
+      "doc_id": "doc-price-xlsx",
+      "filename": "pricing_and_shipping.xlsx",
+      "ext": "xlsx",
+      "synthetic": true,
+      "sha256": "7a795788448c23e39b80f6e1d25be766d8805368fa2bfeb7b45c840acc7637a2",
+      "bytes": 2022,
+      "version": 1,
+      "status": "INDEXED",
+      "department": "general",
+      "access_roles": [
+        "all"
+      ],
+      "generalization_holdout_doc": false
+    },
+    {
+      "doc_id": "doc-handbook-pdf",
+      "filename": "after_sales_handbook.pdf",
+      "ext": "pdf",
+      "synthetic": true,
+      "sha256": "19014cefd4eceecbe507a286b9e9d3efe8bd866e04730dd10e5cace6a69b4211",
+      "bytes": 1349,
+      "version": 1,
+      "status": "INDEXED",
+      "department": "general",
+      "access_roles": [
+        "all"
+      ],
+      "generalization_holdout_doc": false
+    },
+    {
+      "doc_id": "doc-vip-rules",
+      "filename": "vip_membership_benefits.md",
+      "ext": "md",
+      "synthetic": true,
+      "sha256": "d430270d2abe62663553b262265b76678cc32cf54427683de19091e688bc0544",
+      "bytes": 1227,
+      "version": 1,
+      "status": "INDEXED",
+      "department": "general",
+      "access_roles": [
+        "all"
+      ],
+      "generalization_holdout_doc": true
+    },
+    {
+      "doc_id": "doc-warranty-repair",
+      "filename": "warranty_and_repair_policy.md",
+      "ext": "md",
+      "synthetic": true,
+      "sha256": "f8997dd0b1a6cab5531fdbb54b293946ac3ae5134749e44cde563d9412e339a6",
+      "bytes": 1175,
+      "version": 1,
+      "status": "INDEXED",
+      "department": "general",
+      "access_roles": [
+        "all"
+      ],
+      "generalization_holdout_doc": true
+    },
+    {
+      "doc_id": "doc-order-payment",
+      "filename": "order_cancel_and_payment.md",
+      "ext": "md",
+      "synthetic": true,
+      "sha256": "545913c26fae16add54b1b478226df655a86b1b5a52be0c3fdde2995a87ed0f0",
+      "bytes": 1119,
+      "version": 1,
+      "status": "INDEXED",
+      "department": "general",
+      "access_roles": [
+        "all"
+      ],
+      "generalization_holdout_doc": true
+    },
+    {
+      "doc_id": "doc-coupon-stacking",
+      "filename": "coupon_and_stacking_rules.md",
+      "ext": "md",
+      "synthetic": true,
+      "sha256": "dbab760c723341fea697da788186de419196524283816ba04fe411a90caa4756",
+      "bytes": 852,
+      "version": 1,
+      "status": "INDEXED",
+      "department": "general",
+      "access_roles": [
+        "all"
+      ],
+      "generalization_holdout_doc": true
+    },
+    {
+      "doc_id": "doc-finance-audit",
+      "filename": "finance_settlement_internal.md",
+      "ext": "md",
+      "synthetic": true,
+      "sha256": "392d51115c0deae709bcf27bd194a1619a2bccd5ac2a9960efe9eaf13b488cd6",
+      "bytes": 560,
+      "version": 1,
+      "status": "INDEXED",
+      "department": "finance",
+      "access_roles": [
+        "admin"
+      ],
+      "generalization_holdout_doc": true
+    }
+  ]
+}

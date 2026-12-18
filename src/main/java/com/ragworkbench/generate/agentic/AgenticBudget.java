@@ -19,6 +19,8 @@ public final class AgenticBudget {
     private final AtomicLong reservedTokens = new AtomicLong();
     private final AtomicLong estimatedTokens = new AtomicLong();
     private final AtomicLong actualTokens = new AtomicLong();
+    private final AtomicLong actualPromptTokens = new AtomicLong();
+    private final AtomicLong actualCompletionTokens = new AtomicLong();
 
     public AgenticBudget(AgenticProperties limits, CancellationToken cancel) {
         this.limits = limits;
@@ -67,7 +69,19 @@ public final class AgenticBudget {
     }
 
     public void reconcileActual(long estimated, long actual) {
+        reconcileActual(estimated, 0L, 0L, actual);
+    }
+
+    public void reconcileActual(long estimated, long promptTokens, long completionTokens) {
+        long safePrompt = Math.max(0L, promptTokens);
+        long safeCompletion = Math.max(0L, completionTokens);
+        reconcileActual(estimated, safePrompt, safeCompletion, safePrompt + safeCompletion);
+    }
+
+    private void reconcileActual(long estimated, long promptTokens, long completionTokens, long actual) {
         if (actual <= 0) return;
+        if (promptTokens > 0) actualPromptTokens.addAndGet(promptTokens);
+        if (completionTokens > 0) actualCompletionTokens.addAndGet(completionTokens);
         actualTokens.addAndGet(actual);
         long delta = actual - estimated;
         if (delta != 0) {
@@ -97,5 +111,7 @@ public final class AgenticBudget {
     public int modelCalls() { return modelCalls.get(); }
     public long estimatedTokens() { return estimatedTokens.get(); }
     public long actualTokens() { return actualTokens.get(); }
+    public long actualPromptTokens() { return actualPromptTokens.get(); }
+    public long actualCompletionTokens() { return actualCompletionTokens.get(); }
     public double elapsedMs() { return (System.nanoTime() - startedNanos) / 1_000_000.0; }
 }

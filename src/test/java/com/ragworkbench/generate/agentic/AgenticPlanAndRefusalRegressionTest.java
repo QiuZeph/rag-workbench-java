@@ -1,0 +1,281 @@
+package com.ragworkbench.generate.agentic;
+
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.ragworkbench.Phase3Fixtures;
+import com.ragworkbench.config.AgenticProperties;
+import com.ragworkbench.config.RagProperties;
+import com.ragworkbench.contract.*;
+import com.ragworkbench.generate.AnswerVerifier;
+import com.ragworkbench.generate.AskRequest;
+import com.ragworkbench.generate.ChatService;
+import com.ragworkbench.provider.*;
+import com.ragworkbench.retrieve.HybridRetrievalService;
+import com.ragworkbench.storage.cache.MockCacheService;
+import com.ragworkbench.storage.cache.MockDistributedLock;
+import com.ragworkbench.storage.cache.RateLimiterService;
+import com.ragworkbench.storage.docstore.IndexedChunk;
+import com.ragworkbench.storage.docstore.MockDocStore;
+import com.ragworkbench.storage.repo.MockRepository;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
+import org.junit.jupiter.api.Test;
+import org.openapitools.jackson.nullable.JsonNullable;
+import org.openapitools.jackson.nullable.JsonNullableModule;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Function;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+class AgenticPlanAndRefusalRegressionTest {
+
+    private static final class Harness {
+        final ObjectMapper json = new ObjectMapper().registerModule(new JsonNullableModule());
+        final SimpleMeterRegistry meters = new SimpleMeterRegistry();
+        final MockRepository repo = new MockRepository(json);
+        final MockDocStore store = new MockDocStore(json);
+        final MockCacheService cache = new MockCacheService(meters);
+        final MockDistributedLock lock = new MockDistributedLock();
+        final RagProperties ragProps = Phase3Fixtures.properties(RagMode.LIVE);
+        final EmbeddingClient embed = texts -> texts.stream().map(t -> EmbeddingClient.mockEmbedding(t, 128)).toList();
+        final RerankClient rerank;
+        final ModelGateway gateway;
+        final HybridRetrievalService retrieval;
+        final AnswerVerifier verifier = new AnswerVerifier(meters);
+        final AgenticRagService agentic;
+        final ChatService chat;
+
+        Harness(AgenticProperties props, Function<ModelBackend.Invocation, ModelBackend.Result> backendFn) {
+            var mockProps = Phase3Fixtures.properties(RagMode.MOCK);
+            RateLimiterService limiter = bucket -> {};
+            this.rerank = new RerankClient(mockProps, req -> {
+                throw new AssertionError("No live HTTP in offline tests");
+            }, meters);
+            ModelBackend backend = (invocation, onDelta, cancel) -> {
+                cancel.throwIfCancelled();
+                var result = backendFn.apply(invocation);
+                if (onDelta != null && result != null && result.text() != null) {
+                    onDelta.accept(result.text());
+                }
+                return result;
+            };
+            this.gateway = new ModelGateway(ragProps, limiter, meters, backend);
+            this.retrieval = new HybridRetrievalService(repo, store, cache, embed, rerank, gateway, ragProps, json, meters);
+            this.agentic = new AgenticRagService(props, ragProps, repo, retrieval, gateway, verifier);
+            this.chat = new ChatService(ragProps, repo, retrieval, gateway, lock, verifier, agentic);
+        }
+
+        void seedDoc(String docId, String name, ChunkKind kind, Map<String, String> chunks) {
+            long now = System.currentTimeMillis();
+            var doc = new DocumentItem(docId, name, "md", 1024, "sha-" + docId, 1,
+                    DocumentStatus.INDEXED, PipelineType.GENERAL_SECTION, "native", "general_section",
+                    1, chunks.size(), 0, null, "general", List.of("all"), now, now);
+            var items = new ArrayList<ChunkItem>();
+            var indexed = new ArrayList<IndexedChunk>();
+            int ordinal = 1;
+            for (var entry : chunks.entrySet()) {
+                var chunk = new ChunkItem(entry.getKey(), docId, name, ordinal++, kind,
+                        entry.getValue(), entry.getValue(), null,
+                        List.of(new ChunkPosition(1, List.of(10d, 200d, 20d, 60d), List.of(595d, 842d))),
+                        List.of("测试文档"), JsonNullable.undefined(), 20, 1, false,
+                        new ChunkMeta("native", PipelineType.GENERAL_SECTION, null, null, null, null, null, null, null, null));
+                items.add(chunk);
+                float[] vec = embed.embed(List.of(entry.getValue())).getFirst();
+                indexed.add(new IndexedChunk(chunk, vec, "general", List.of("all"), true));
+            }
+            repo.insertDocument(doc);
+            repo.saveDocument(doc, items, List.of(), Map.of());
+            store.upsertChunks(indexed, () -> {});
+        }
+    }
+
+    private static AgenticProperties defaultProps() {
+        return new AgenticProperties(true, 3, 2, 2, 8, 60_000L, 32_000, 4_000, 1, 4, 4, 480);
+    }
+
+    @Test
+    void normalizesWrappedSnakeCaseAndMismatchedPlanWithoutDegrading() {
+        var harness = new Harness(defaultProps(), inv -> {
+            String sys = inv.messages().getFirst().content();
+            if (sys.contains("深度检索规划器")) {
+                // Wrapped prose + snake_case keys + mismatched sub_question_id + >maxSubQuestions slots (4 > 3)
+                return new ModelBackend.Result("""
+                        以下是规划结果：
+                        ```json
+                        {
+                          "needs_clarification": false,
+                          "sub_questions": [
+                            {"id": "q1", "question": "普通订单退货期限是多少？"},
+                            {"id": "q2", "question": "活动订单退货期限是多少？"}
+                          ],
+                          "slots": [
+                            {"slot_id": "s1", "sub_question_id": "bad-ref", "fact_question": "普通订单无理由退货期限", "query_hints": ["普通订单 7 天无理由退货"]},
+                            {"slot_id": "s2", "fact_question": "活动订单无理由退货期限", "query_hints": ["618 活动商品 15 天无理由退货"]},
+                            {"slot_id": "s3", "sub_question_id": "q2", "fact_question": "规则适用范围说明", "query_hints": ["退货规则 适用范围"]},
+                            {"slot_id": "s4", "sub_question_id": "q2", "fact_question": "超出上限的第四槽位", "query_hints": ["冗余"]}
+                          ]
+                        }
+                        ```
+                        """, 120, 80);
+            }
+            if (sys.contains("草稿生成器")) {
+                return new ModelBackend.Result("""
+                        {"claims":[
+                          {"claimId":"c1","slotId":"s1","conclusion":"普通订单支持7天无理由退货","evidenceIds":["doc-a:v1:c-normal"],"directEvidence":true},
+                          {"claimId":"c2","slotId":"s2","conclusion":"618活动商品支持15天无理由退货","evidenceIds":["doc-b:v1:c-promo"],"directEvidence":true},
+                          {"claimId":"c3","slotId":"s3","conclusion":"普通订单与618活动商品按订单类型分别适用不同规则","evidenceIds":["doc-b:v1:c-promo"],"directEvidence":true}
+                        ],"gaps":[]}
+                        """, 150, 90);
+            }
+            if (sys.contains("充分性审查器")) {
+                return new ModelBackend.Result("""
+                        {"slots":[
+                          {"slotId":"s1","status":"supported","reason":"已支持","rewriteHint":""},
+                          {"slotId":"s2","status":"supported","reason":"已支持","rewriteHint":""},
+                          {"slotId":"s3","status":"supported","reason":"已支持","rewriteHint":""}
+                        ]}
+                        """, 100, 60);
+            }
+            return new ModelBackend.Result("普通订单支持7天无理由退货[1]，618活动商品支持15天无理由退货[2]。", 200, 50);
+        });
+        harness.seedDoc("doc-a", "after_sales.md", ChunkKind.TEXT, Map.of("c-normal", "普通订单支持7天无理由退货。"));
+        harness.seedDoc("doc-b", "promo_618.md", ChunkKind.TEXT, Map.of("c-promo", "618活动商品支持15天无理由退货，普通订单与618活动商品按订单类型分别适用不同规则。"));
+
+        var res = harness.chat.ask(new AskRequest("普通订单和618活动订单退货期限分别是多少？",
+                false, null, null, null, null, 5, true, ChatMode.DEEP), new CancellationToken());
+
+        assertThat(res.agentic()).isNotNull();
+        assertThat(res.agentic().degradedToBasic()).isFalse();
+        assertThat(res.agentic().totalSlots()).isEqualTo(3);
+        assertThat(res.agentic().terminationReason()).isEqualTo("all_slots_supported");
+        assertThat(res.agentic().actualPromptTokens()).isGreaterThan(0L);
+        assertThat(res.agentic().actualCompletionTokens()).isGreaterThan(0L);
+        assertThat(res.usage()).isNotNull();
+        assertThat(res.usage().promptTokens()).isEqualTo(res.agentic().actualPromptTokens());
+        assertThat(res.usage().completionTokens()).isEqualTo(res.agentic().actualCompletionTokens());
+    }
+
+    @Test
+    void retriesPlanWithSpecificErrorHintAndRecordsDegradeDiagnosticsWhenBothFail() {
+        var planAttempts = new AtomicInteger();
+        var secondPrompt = new AtomicReference<String>("");
+        var harness = new Harness(defaultProps(), inv -> {
+            String sys = inv.messages().getFirst().content();
+            if (sys.contains("深度检索规划器")) {
+                int attempt = planAttempts.incrementAndGet();
+                if (attempt == 2) {
+                    secondPrompt.set(sys);
+                }
+                return new ModelBackend.Result("{ truncated json", 80, 40);
+            }
+            return new ModelBackend.Result("基础模式回答：普通订单7天[1]。", 100, 30);
+        });
+        harness.seedDoc("doc-a", "after_sales.md", ChunkKind.TEXT, Map.of("c-normal", "普通订单支持7天无理由退货。"));
+
+        var res = harness.chat.ask(new AskRequest("普通订单无理由退货期限是多少？",
+                false, null, null, null, null, 5, true, ChatMode.DEEP), new CancellationToken());
+
+        assertThat(planAttempts.get()).isEqualTo(2);
+        assertThat(secondPrompt.get()).contains("plan_invalid_json");
+        assertThat(res.agentic()).isNotNull();
+        assertThat(res.agentic().degradedToBasic()).isTrue();
+        assertThat(res.agentic().terminationReason()).isEqualTo("degraded_to_basic");
+        assertThat(res.agentic().degradeReason()).isEqualTo("plan_invalid_output");
+        assertThat(res.agentic().degradeStage()).isEqualTo("plan");
+        assertThat(res.agentic().degradeErrorType()).isEqualTo("plan_invalid_json");
+        assertThat(res.usage()).isNotNull();
+        assertThat(res.usage().totalTokens()).isGreaterThan(0L);
+    }
+
+    @Test
+    void refusesCleanlyWithoutUnrelatedTableCitationsWhenAllSlotsMissing() {
+        var harness = new Harness(defaultProps(), inv -> {
+            String sys = inv.messages().getFirst().content();
+            if (sys.contains("深度检索规划器")) {
+                return new ModelBackend.Result("""
+                        {"needsClarification":false,"clarificationQuestion":"",
+                         "subQuestions":[{"id":"q1","question":"公司员工年度体检报销标准是多少？","constraints":[]}],
+                         "slots":[{"slotId":"s1","subQuestionId":"q1","factQuestion":"公司员工年度体检报销标准是多少？","required":true,"queryHints":["员工年度体检报销标准"]}]}
+                        """, 90, 60);
+            }
+            if (sys.contains("草稿生成器")) {
+                // Even if Draft erroneously cites an unrelated table chunk, SCA marks s1 as MISSING.
+                return new ModelBackend.Result("""
+                        {"claims":[{"claimId":"c1","slotId":"s1","conclusion":"当前只有商品价格表","evidenceIds":["doc-price:v1:t-price"],"directEvidence":false}],
+                         "gaps":[{"slotId":"s1","reason":"无体检报销证据","kind":"missing","hint":"员工年度体检报销"}]}
+                        """, 100, 60);
+            }
+            if (sys.contains("充分性审查器")) {
+                return new ModelBackend.Result("""
+                        {"slots":[{"slotId":"s1","status":"missing","reason":"可见原文仅为商品价格与运费表，无体检报销标准","rewriteHint":""}]}
+                        """, 80, 40);
+            }
+            if (sys.contains("检索缺口改写器")) {
+                return new ModelBackend.Result("{\"queries\":[]}", 60, 20);
+            }
+            throw new AssertionError("Should not invoke final LLM generation when all required slots are MISSING");
+        });
+        harness.seedDoc("doc-price", "pricing_and_shipping.xlsx", ChunkKind.TABLE,
+                Map.of("t-price", "商品价格与运费表：SKU-MNT04 活动价 1599 元，基础运费 8 元。"));
+
+        var res = harness.chat.ask(new AskRequest("公司员工年度体检报销标准是多少？",
+                false, null, null, null, null, 5, true, ChatMode.DEEP), new CancellationToken());
+
+        assertThat(res.evidenceLevel()).isEqualTo(EvidenceLevel.REFUSED);
+        assertThat(res.citations()).isEmpty();
+        assertThat(res.answer()).contains("未找到");
+        assertThat(res.answer()).doesNotContain("[1]");
+    }
+
+    @Test
+    void partialAnswerCitesOnlyGroundedSlotsAndExcludesMissingSlotTables() {
+        var harness = new Harness(defaultProps(), inv -> {
+            String sys = inv.messages().getFirst().content();
+            if (sys.contains("深度检索规划器")) {
+                return new ModelBackend.Result("""
+                        {"needsClarification":false,"clarificationQuestion":"",
+                         "subQuestions":[
+                           {"id":"q1","question":"普通订单退货期限","constraints":[]},
+                           {"id":"q2","question":"员工体检报销标准","constraints":[]}
+                         ],
+                         "slots":[
+                           {"slotId":"s1","subQuestionId":"q1","factQuestion":"普通订单退货期限","required":true,"queryHints":["普通订单 7 天无理由退货"]},
+                           {"slotId":"s2","subQuestionId":"q2","factQuestion":"员工体检报销标准","required":true,"queryHints":["员工体检报销标准"]}
+                         ]}
+                        """, 100, 70);
+            }
+            if (sys.contains("草稿生成器")) {
+                return new ModelBackend.Result("""
+                        {"claims":[{"claimId":"c1","slotId":"s1","conclusion":"普通订单支持7天无理由退货","evidenceIds":["doc-a:v1:c-normal"],"directEvidence":true}],
+                         "gaps":[{"slotId":"s2","reason":"未找到员工体检报销依据","kind":"missing","hint":""}]}
+                        """, 120, 60);
+            }
+            if (sys.contains("充分性审查器")) {
+                return new ModelBackend.Result("""
+                        {"slots":[
+                          {"slotId":"s1","status":"supported","reason":"已有原文支持","rewriteHint":""},
+                          {"slotId":"s2","status":"missing","reason":"未找到员工体检报销依据","rewriteHint":""}
+                        ]}
+                        """, 90, 50);
+            }
+            if (sys.contains("检索缺口改写器")) {
+                return new ModelBackend.Result("{\"queries\":[]}", 60, 20);
+            }
+            return new ModelBackend.Result("普通订单支持7天无理由退货[1]。", 140, 30);
+        });
+        harness.seedDoc("doc-a", "after_sales.md", ChunkKind.TEXT, Map.of("c-normal", "普通订单支持7天无理由退货。"));
+        harness.seedDoc("doc-price", "pricing_and_shipping.xlsx", ChunkKind.TABLE,
+                Map.of("t-price", "员工体检报销标准无关的价格表：SKU-MNT04 活动价 1599 元。"));
+
+        var res = harness.chat.ask(new AskRequest("普通订单退货期限和员工体检报销标准分别是多少？",
+                false, null, null, null, null, 5, true, ChatMode.DEEP), new CancellationToken());
+
+        assertThat(res.evidenceLevel()).isNotEqualTo(EvidenceLevel.REFUSED);
+        assertThat(res.citations()).hasSize(1);
+        assertThat(res.citations().getFirst().docId()).isEqualTo("doc-a");
+        assertThat(res.answer()).contains("普通订单支持7天无理由退货").contains("未能找到充分依据");
+    }
+}

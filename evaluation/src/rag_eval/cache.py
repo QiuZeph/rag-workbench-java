@@ -38,10 +38,14 @@ def build_cache_key(
     retrieval_config: dict[str, Any],
     chunking_config: dict[str, Any],
     metric_version: str,
+    ask_mode: str = "deep",
+    experiment_id: str = "",
 ) -> str:
-    """Deterministic SHA-256 execution cache key isolating mode, data source, corpus, sample & config."""
+    """Deterministic SHA-256 execution cache key isolating mode, ask_mode, data source, corpus, sample & config."""
     payload = {
         "mode": mode,
+        "ask_mode": ask_mode,
+        "experiment_id": experiment_id,
         "data_source": data_source,
         "corpus_version": corpus_version,
         "sample_hash": sample_hash,

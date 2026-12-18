@@ -29,6 +29,7 @@ import java.util.function.Consumer;
 
 public final class ModelGateway implements LlmTextClient {
     private static final Logger LOG = LoggerFactory.getLogger(ModelGateway.class);
+    private static final ThreadLocal<ModelBackend.Result> LAST_RESULT = new ThreadLocal<>();
     private final RagProperties properties;
     private final RateLimiterService limiter;
     private final MeterRegistry meters;
@@ -50,6 +51,12 @@ public final class ModelGateway implements LlmTextClient {
         return execute(request, null, cancel).text();
     }
 
+    public static ModelBackend.Result takeLastResult() {
+        var result = LAST_RESULT.get();
+        LAST_RESULT.remove();
+        return result;
+    }
+
     public ModelBackend.Result completeDetailed(GatewayRequest request, CancellationToken cancel) {
         return execute(request, null, cancel);
     }
@@ -59,6 +66,7 @@ public final class ModelGateway implements LlmTextClient {
     }
 
     private ModelBackend.Result execute(GatewayRequest request, Consumer<String> sink, CancellationToken cancel) {
+        LAST_RESULT.remove();
         cancel.throwIfCancelled();
         boolean mock = properties.mode() == RagMode.MOCK;
         if (!mock) ProviderHttp.requireKey(properties.llm().key(), "LLM_KEY_MISSING", "未配置语言模型 API Key。");
@@ -110,6 +118,7 @@ public final class ModelGateway implements LlmTextClient {
                 String inputPreview = request.messages().isEmpty() ? "" : request.messages().getLast().content();
                 LangfuseTracer.active().recordGeneration("llm." + tierTag, model, tierTag,
                         result.promptTokens(), result.completionTokens(), genMs, fallback, null, inputPreview, result.text());
+                LAST_RESULT.set(result);
                 return result;
             } catch (TimeoutException e) {
                 LOG.warn("Model invocation timed out tier={} model={} timeoutMs={}", tierTag, model,

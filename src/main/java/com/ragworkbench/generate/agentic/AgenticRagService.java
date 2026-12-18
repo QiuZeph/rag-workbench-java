@@ -235,14 +235,19 @@ public class AgenticRagService {
         }
     }
 
+    private record PlanParseResult(boolean valid, String errorType, String repairHint) {
+        static PlanParseResult ok() { return new PlanParseResult(true, null, null); }
+        static PlanParseResult fail(String errorType, String repairHint) { return new PlanParseResult(false, errorType, repairHint); }
+    }
+
     private boolean runPlanAndSlots(AgenticState state, AgenticBudget budget, boolean online, CancellationToken cancel) {
         String systemPrompt = """
                 你是电商知识库深度检索规划器。请将用户问题拆解为 1 至 %d 个子问题与对应需要核实的事实槽位（slots）。
                 规则：
                 1. 简单单事实问题保留 1 个子问题与 1 个槽位即可；复合问题按独立事实点拆解为 2 至 %d 个槽位，不得为了凑数拆分，不得预设结论。
                 2. 保留原问题中的商品、日期、金额、数量、否定条件、版本和范围约束。
-                3. 若缺少影响回答的关键前提（如具体订单类型/地区/时间且知识库无法唯一确定），设置 needsClarification=true 并给出简洁 clarificationQuestion。
-                4. 严格返回 JSON：{
+                3. 仅在完全无法确定检索对象（例如孤立的“这个呢”）时设置 needsClarification=true、missingSubject=true 并给出 clarificationQuestion。其他问题先检索，不得猜测缺少年份或支付方式等条件，检索后再根据证据决定是否澄清。
+                4. 严格返回单个 JSON 对象（不要输出额外解释文字）：{
                   "needsClarification": false,
                   "clarificationQuestion": "",
                   "subQuestions": [{"id": "q1", "question": "...", "constraints": ["..."]}],
@@ -254,97 +259,189 @@ public class AgenticRagService {
                 new Message("user", ProviderHttp.json(Map.of("question", state.resolvedQuestion()))));
         String mockJson = buildMockPlanJson(state.resolvedQuestion());
 
+        String lastErrorType = "plan_invalid_output";
+        String lastRepairHint = "请确保输出单个合法 JSON 对象，并包含非空的 subQuestions 与 slots 数组。";
         for (int attempt = 0; attempt < 2; attempt++) {
             List<Message> callMessages = attempt == 0 ? messages : List.of(
-                    new Message("system", systemPrompt + "\n上一次输出不符合 JSON 规范，请严格修正字段名、数组非空与引用关系。"),
-                    new Message("user", ProviderHttp.json(Map.of("question", state.resolvedQuestion(), "repair", true))));
+                    new Message("system", systemPrompt + "\n上一次输出校验失败（" + lastErrorType + "）：" + lastRepairHint + " 请仅输出修正后的单个 JSON 对象。"),
+                    new Message("user", ProviderHttp.json(Map.of("question", state.resolvedQuestion(), "repair", true, "previousError", lastErrorType))));
             try {
-                String raw = invokeJsonModel(Tier.BALANCED, callMessages, 700, mockJson, budget, online, false, cancel);
+                String raw = invokeJsonModel(Tier.BALANCED, callMessages, 1200, mockJson, budget, online, false, cancel);
                 if (raw == null) {
-                    state.markDegraded("plan_budget_exhausted");
+                    LOG.warn("Agentic plan degraded to basic mode: stage=plan reason=plan_budget_exhausted");
+                    state.markDegraded("plan_budget_exhausted", "plan", "BudgetExhausted");
                     return false;
                 }
-                if (parseAndValidatePlan(raw, state)) {
+                var parsed = parseAndValidatePlan(raw, state);
+                if (parsed.valid()) {
                     return true;
                 }
+                lastErrorType = parsed.errorType();
+                lastRepairHint = parsed.repairHint();
+                LOG.warn("Agentic plan validation failed on attempt {}: errorType={} hint={}", attempt + 1, lastErrorType, lastRepairHint);
             } catch (RuntimeException error) {
                 rethrowNonDegradable(error, cancel);
+                lastErrorType = error.getClass().getSimpleName();
+                lastRepairHint = "上一次模型调用异常，请重新输出精简合法的 JSON 规划。";
                 if (attempt == 1) {
-                    LOG.warn("Agentic plan failed and degraded to basic mode: {}", error.getClass().getSimpleName());
-                    state.markDegraded("plan_failed");
+                    LOG.warn("Agentic plan failed and degraded to basic mode: stage=plan errorType={}", lastErrorType);
+                    state.markDegraded("plan_failed", "plan", lastErrorType);
                     return false;
                 }
             }
         }
-        state.markDegraded("plan_invalid_output");
+        LOG.warn("Agentic plan degraded to basic mode after retries: stage=plan reason=plan_invalid_output errorType={}", lastErrorType);
+        state.markDegraded("plan_invalid_output", "plan", lastErrorType);
         return false;
     }
 
-    private boolean parseAndValidatePlan(String raw, AgenticState state) {
+    private PlanParseResult parseAndValidatePlan(String raw, AgenticState state) {
         try {
             JsonNode root = parseJsonLenient(raw);
-            if (root == null || !root.isObject()) return false;
-            boolean clarify = root.path("needsClarification").asBoolean(false);
-            String clarifyPrompt = root.path("clarificationQuestion").asText("").strip();
+            if (root == null || !root.isObject()) {
+                return PlanParseResult.fail("plan_not_json_object", "根元素必须是单个 JSON 对象");
+            }
+            boolean clarify = boolField(root, "needsClarification", "needs_clarification");
+            String clarifyPrompt = textField(root, "clarificationQuestion", "clarification_question");
+            if (clarify && !boolField(root, "missingSubject", "missing_subject")) {
+                // Verify scope against evidence before asking for extra conditions.
+                String query = state.resolvedQuestion();
+                state.subQuestions().clear();
+                state.slots().clear();
+                state.subQuestions().add(new SubQuestion("q1", query, List.of()));
+                state.slots().add(new Slot("s1", "q1", query, true, List.of(query)));
+                return PlanParseResult.ok();
+            }
             if (clarify) {
-                if (clarifyPrompt.isBlank() || clarifyPrompt.length() > 600) return false;
+                if (clarifyPrompt.isBlank() || clarifyPrompt.length() > 600) {
+                    return PlanParseResult.fail("plan_invalid_clarification", "clarificationQuestion 必须非空且不超过 600 字");
+                }
                 state.clarification(clarifyPrompt);
                 state.terminationReason("clarification_needed");
-                return true;
+                return PlanParseResult.ok();
             }
-            JsonNode subsNode = root.path("subQuestions");
-            JsonNode slotsNode = root.path("slots");
-            if (!subsNode.isArray() || subsNode.isEmpty() || subsNode.size() > properties.maxSubQuestions()) return false;
-            if (!slotsNode.isArray() || slotsNode.isEmpty() || slotsNode.size() > properties.maxSubQuestions()) return false;
+
+            JsonNode subsNode = arrayField(root, "subQuestions", "sub_questions");
+            JsonNode slotsNode = arrayField(root, "slots", "factSlots", "fact_slots");
+            int maxItems = properties.maxSubQuestions();
 
             var subs = new ArrayList<SubQuestion>();
-            var subIds = new HashSet<String>();
-            for (JsonNode node : subsNode) {
-                if (!node.isObject()) return false;
-                String id = node.path("id").asText("").strip();
-                String question = node.path("question").asText("").strip();
-                if (id.isEmpty() || id.length() > 32 || !subIds.add(id)) return false;
-                if (question.isEmpty() || question.length() > 500) return false;
-                var constraints = new ArrayList<String>();
-                if (node.path("constraints").isArray()) {
-                    for (JsonNode c : node.path("constraints")) {
-                        String text = c.asText("").strip();
-                        if (!text.isEmpty() && text.length() <= 120) constraints.add(text);
+            var subIds = new LinkedHashSet<String>();
+            if (subsNode != null && subsNode.isArray()) {
+                int idx = 1;
+                for (JsonNode node : subsNode) {
+                    if (subs.size() >= maxItems) break;
+                    if (!node.isObject()) continue;
+                    String question = clip(textField(node, "question", "factQuestion", "text"), 500);
+                    if (question.isEmpty()) continue;
+                    String id = clip(textField(node, "id", "subQuestionId", "sub_question_id"), 32);
+                    if (id.isEmpty() || !subIds.add(id)) {
+                        do {
+                            id = "q" + (idx++);
+                        } while (!subIds.add(id));
+                    } else {
+                        idx++;
                     }
+                    var constraints = new ArrayList<String>();
+                    JsonNode cNode = arrayField(node, "constraints");
+                    if (cNode != null && cNode.isArray()) {
+                        for (JsonNode c : cNode) {
+                            String text = clip(c.asText("").strip(), 120);
+                            if (!text.isEmpty()) constraints.add(text);
+                        }
+                    }
+                    subs.add(new SubQuestion(id, question, constraints));
                 }
-                subs.add(new SubQuestion(id, question, constraints));
             }
 
             var slots = new ArrayList<Slot>();
-            var slotIds = new HashSet<String>();
-            for (JsonNode node : slotsNode) {
-                if (!node.isObject()) return false;
-                String slotId = node.path("slotId").asText("").strip();
-                String subId = node.path("subQuestionId").asText("").strip();
-                String fact = node.path("factQuestion").asText("").strip();
-                boolean required = !node.has("required") || node.path("required").asBoolean(true);
-                if (slotId.isEmpty() || slotId.length() > 32 || !slotIds.add(slotId)) return false;
-                if (subId.isEmpty() || !subIds.contains(subId)) return false;
-                if (fact.isEmpty() || fact.length() > 500) return false;
-                var hints = new ArrayList<String>();
-                if (node.path("queryHints").isArray()) {
-                    for (JsonNode h : node.path("queryHints")) {
-                        String q = h.asText("").strip();
-                        if (!q.isEmpty() && q.length() <= 300) hints.add(q);
+            var slotIds = new LinkedHashSet<String>();
+            if (slotsNode != null && slotsNode.isArray()) {
+                int idx = 1;
+                for (JsonNode node : slotsNode) {
+                    if (slots.size() >= maxItems) break;
+                    if (!node.isObject()) continue;
+                    String fact = clip(textField(node, "factQuestion", "fact_question", "question"), 500);
+                    if (fact.isEmpty()) continue;
+                    String slotId = clip(textField(node, "slotId", "slot_id", "id"), 32);
+                    if (slotId.isEmpty() || !slotIds.add(slotId)) {
+                        do {
+                            slotId = "s" + (idx++);
+                        } while (!slotIds.add(slotId));
+                    } else {
+                        idx++;
                     }
+                    String subId = clip(textField(node, "subQuestionId", "sub_question_id", "questionId"), 32);
+                    if (subs.isEmpty()) {
+                        String synthesizedId = subId.isEmpty() ? "q" + (subs.size() + 1) : subId;
+                        if (subIds.add(synthesizedId)) {
+                            subs.add(new SubQuestion(synthesizedId, fact, List.of()));
+                        }
+                        subId = synthesizedId;
+                    } else if (subId.isEmpty() || !subIds.contains(subId)) {
+                        // Align slot to positional subQuestion or fallback to first valid subQuestion.
+                        int targetIdx = Math.min(slots.size(), subs.size() - 1);
+                        subId = subs.get(targetIdx).id();
+                    }
+                    boolean required = !node.has("required") || node.path("required").asBoolean(true);
+                    var hints = new ArrayList<String>();
+                    JsonNode hNode = arrayField(node, "queryHints", "query_hints", "queries");
+                    if (hNode != null && hNode.isArray()) {
+                        for (JsonNode h : hNode) {
+                            String q = clip(h.asText("").strip(), 300);
+                            if (!q.isEmpty() && !hints.contains(q)) hints.add(q);
+                        }
+                    }
+                    if (hints.isEmpty()) hints.add(fact);
+                    slots.add(new Slot(slotId, subId, fact, required, hints));
                 }
-                if (hints.isEmpty()) hints.add(fact);
-                slots.add(new Slot(slotId, subId, fact, required, hints));
+            }
+
+            // Synthesize 1:1 slots when valid subQuestions exist but slots array was omitted/empty.
+            if (slots.isEmpty() && !subs.isEmpty()) {
+                for (int i = 0; i < subs.size(); i++) {
+                    var sub = subs.get(i);
+                    slots.add(new Slot("s" + (i + 1), sub.id(), sub.question(), true, List.of(sub.question())));
+                }
+            }
+
+            if (subs.isEmpty() || slots.isEmpty()) {
+                return PlanParseResult.fail("plan_empty_slots", "subQuestions 和 slots 至少需包含 1 个有效问题与事实槽位");
             }
 
             state.subQuestions().clear();
             state.subQuestions().addAll(subs);
             state.slots().clear();
             state.slots().addAll(slots);
-            return true;
+            return PlanParseResult.ok();
         } catch (IOException e) {
-            return false;
+            return PlanParseResult.fail("plan_invalid_json", "JSON 解析失败（可能被截断或包含非法语法），请缩短文本并输出完整 JSON");
         }
+    }
+
+    private static boolean boolField(JsonNode node, String... names) {
+        for (String name : names) {
+            if (node.has(name)) return node.path(name).asBoolean(false);
+        }
+        return false;
+    }
+
+    private static String textField(JsonNode node, String... names) {
+        for (String name : names) {
+            if (node.has(name) && !node.path(name).isNull()) {
+                String value = node.path(name).asText("").strip();
+                if (!value.isEmpty()) return value;
+            }
+        }
+        return "";
+    }
+
+    private static JsonNode arrayField(JsonNode node, String... names) {
+        for (String name : names) {
+            JsonNode candidate = node.path(name);
+            if (candidate.isArray()) return candidate;
+        }
+        return null;
     }
 
     private void runPrefetch(AgenticState state, AgenticBudget budget, Boolean bypassCache, boolean online, CancellationToken cancel) {
@@ -791,14 +888,21 @@ public class AgenticRagService {
         purgeUnauthorizedEvidence(state, cancel);
         verifyDependenciesAuthorized(state, cancel);
 
-        // Select ONLY surviving authorized evidence prioritized by claim-cited -> conflict -> supporting table chunks.
+        // Distinguish candidate retrieval evidence from evidence actually grounding SUPPORTED/CONFLICT slots.
+        var groundedSlotIds = state.slots().stream()
+                .filter(s -> s.status() == SlotStatus.SUPPORTED || s.status() == SlotStatus.CONFLICT)
+                .map(Slot::slotId)
+                .collect(Collectors.toSet());
         var survivingClaims = state.claims().stream()
+                .filter(c -> groundedSlotIds.contains(c.slotId()))
                 .filter(c -> !c.evidenceIds().isEmpty() && c.evidenceIds().stream().allMatch(state.evidencePool()::containsKey))
                 .toList();
 
-        var selectedEntries = EvidenceViewSelector.selectAnswerSources(state, survivingClaims, properties);
-        if (selectedEntries.isEmpty()) {
-            // If no claim survived validation, refuse cleanly rather than fabricating from unverified pool.
+        var selectedEntries = survivingClaims.isEmpty()
+                ? List.<EvidenceEntry>of()
+                : EvidenceViewSelector.selectAnswerSources(state, survivingClaims, properties);
+        if (groundedSlotIds.isEmpty() || selectedEntries.isEmpty()) {
+            // No slot passed SCA grounding (neither SUPPORTED nor CONFLICT): refuse cleanly with zero unrelated citations.
             var gates = new Verification.Gates(GateResult.FAIL, GateResult.SKIPPED, GateResult.SKIPPED, GateResult.SKIPPED);
             String notice = state.failedSlots() > 0
                     ? "部分检索环节出现异常且未获得可核实证据，无法给出可靠结论。"
@@ -843,7 +947,7 @@ public class AgenticRagService {
             try {
                 var result = gateway.completeDetailed(new GatewayRequest(Tier.PREMIUM, messages, false, 900,
                         mockAnswer, null, online, budget.boundedTimeoutMs(25_000)), cancel);
-                budget.reconcileActual(est, result.promptTokens() + result.completionTokens());
+                budget.reconcileActual(est, result.promptTokens(), result.completionTokens());
                 if (result.text() != null && !result.text().isBlank()) {
                     rawAnswer = result.text();
                 }
@@ -1243,7 +1347,7 @@ public class AgenticRagService {
         var req = new GatewayRequest(tier, messages, true, maxOutputTokens, mockResponse, null, online,
                 budget.boundedTimeoutMs(20_000));
         var result = gateway.completeDetailed(req, cancel);
-        budget.reconcileActual(estimated, result.promptTokens() + result.completionTokens());
+        budget.reconcileActual(estimated, result.promptTokens(), result.completionTokens());
         return result.text();
     }
 
@@ -1541,7 +1645,11 @@ public class AgenticRagService {
                 state.degradeReason(),
                 List.copyOf(state.traces()),
                 state.compressionStats(),
-                state.attemptedQueries().isEmpty() ? null : List.copyOf(state.attemptedQueries()));
+                state.attemptedQueries().isEmpty() ? null : List.copyOf(state.attemptedQueries()),
+                state.degradeStage(),
+                state.degradeErrorType(),
+                budget.actualPromptTokens() > 0 ? budget.actualPromptTokens() : null,
+                budget.actualCompletionTokens() > 0 ? budget.actualCompletionTokens() : null);
     }
 
     private static boolean isDuplicateOrNearDuplicateQuery(String normCandidate, Set<String> executedQueries) {
@@ -1588,7 +1696,45 @@ public class AgenticRagService {
         String trimmed = raw.strip();
         var matcher = CODE_FENCE.matcher(trimmed);
         if (matcher.matches()) trimmed = matcher.group(1).strip();
-        return ProviderHttp.read(trimmed);
+        try {
+            return ProviderHttp.read(trimmed);
+        } catch (IOException primary) {
+            String extracted = extractFirstJsonObject(trimmed);
+            if (extracted != null && !extracted.equals(trimmed)) {
+                return ProviderHttp.read(extracted);
+            }
+            throw primary;
+        }
+    }
+
+    private static String extractFirstJsonObject(String text) {
+        int start = text.indexOf('{');
+        if (start < 0) return null;
+        int depth = 0;
+        boolean inString = false;
+        boolean escaped = false;
+        for (int i = start; i < text.length(); i++) {
+            char ch = text.charAt(i);
+            if (inString) {
+                if (escaped) {
+                    escaped = false;
+                } else if (ch == '\\') {
+                    escaped = true;
+                } else if (ch == '"') {
+                    inString = false;
+                }
+            } else if (ch == '"') {
+                inString = true;
+            } else if (ch == '{') {
+                depth++;
+            } else if (ch == '}') {
+                depth--;
+                if (depth == 0) {
+                    return text.substring(start, i + 1);
+                }
+            }
+        }
+        return null;
     }
 
     public static String canonicalEvidenceId(String docId, int docVersion, String chunkId) {

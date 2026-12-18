@@ -272,9 +272,26 @@ class TestResumeRagasDeepEvalAndPreflight(unittest.TestCase):
 
     def test_deepeval_unavailable_is_explicit_and_never_substituted(self) -> None:
         ctrl = BudgetController(BudgetConfig(), mode="live")
-        res = evaluate_with_deepeval_live([{"case_id": "ec-001", "cache_key": "k", "question": "q"}], {}, ctrl, mode="live")
+        import rag_eval.adapters.deepeval_adapter as da
+        with mock.patch.object(da, "DEEPEVAL_INSTALLED", False):
+            res = evaluate_with_deepeval_live([{"case_id": "ec-001", "cache_key": "k", "question": "q"}], {}, ctrl, mode="live")
         self.assertEqual(res["status"], "unavailable_missing_dependency")
         self.assertEqual(res["metrics"], {})
+
+    def test_preflight_blocks_official_openai_and_stray_key(self) -> None:
+        cfg = json.loads((EVAL_ROOT / "configs" / "default.json").read_text(encoding="utf-8"))
+        models = json.loads((EVAL_ROOT / "configs" / "models.json").read_text(encoding="utf-8"))
+        cfg["allow_live"] = True
+        with mock.patch.dict(os.environ, {
+            "RAG_EVAL_ALLOW_LIVE": "true",
+            "RAG_EVAL_JUDGE_API_KEY": "sk-dummy",
+            "RAG_EVAL_JUDGE_BASE_URL": "https://api.openai.com/v1",
+            "OPENAI_API_KEY": "sk-stray",
+        }, clear=False):
+            pf = run_preflight_checks(config=cfg, models_cfg=models, repo_root=REPO_ROOT, check_java=False)
+        self.assertFalse(pf["ready_for_live"])
+        self.assertTrue(any("non_openai" in b for b in pf["blockers"]))
+        self.assertTrue(any("no_stray_openai_key" in b for b in pf["blockers"]))
 
     def test_preflight_rejects_java_mock_mode_and_missing_docs(self) -> None:
         cfg = json.loads((EVAL_ROOT / "configs" / "default.json").read_text(encoding="utf-8"))
@@ -362,6 +379,147 @@ class TestBadCaseAndEndToEndOffline(unittest.TestCase):
             with mock.patch.object(urllib.request, "urlopen", side_effect=AssertionError("Network called!")):
                 res2 = run_evaluation(config=cfg, models_cfg=models, mode="offline", repo_root=REPO_ROOT, run_id="test-off", resume=True)
             self.assertEqual(res2["report"]["counts"]["checkpoint_hits"], 50)
+
+    def test_degraded_to_basic_separates_workflow_from_complex_task_completion(self) -> None:
+        case = EvalCase(
+            case_id="ec-017", dataset_version="v1.0.0", category="policy_promo_conflict",
+            difficulty="hard", question="普通订单和 618 活动订单为什么分别是 7 天和 15 天？",
+            reference_answer="普通订单7天，618活动商品15天。",
+            reference_document_ids=["doc-after-sales-v2", "doc-promo-618"],
+            reference_evidence=[],
+            expected_behavior="conflict_resolved", expected_tools=["retrieve", "rewrite"],
+            expected_termination="all_slots_supported",
+        )
+        ask_res = {
+            "answer": "普通订单适用7天，618活动商品适用15天[1][2]。",
+            "evidenceLevel": "NORMAL",
+            "citations": [{"docId": "doc-after-sales-v2", "chunkId": "c1"}, {"docId": "doc-promo-618", "chunkId": "c2"}],
+            "agentic": {
+                "terminationReason": "degraded_to_basic",
+                "degradedToBasic": True,
+                "degradeReason": "plan_invalid_output",
+                "totalSlots": 0,
+                "coveredSlots": 0,
+                "modelCalls": 2,
+                "actualTokens": 2000,
+            },
+        }
+        metrics = {m.name: m for m in evaluate_agentic_case(case, ask_res, ask_mode="deep")}
+        self.assertTrue(metrics["workflow_completed"].passed)
+        self.assertFalse(metrics["task_completion"].passed)
+        self.assertEqual(metrics["task_completion"].score, 0.5)
+        self.assertFalse(metrics["termination_reason"].passed)
+        self.assertNotIn("Unknown", metrics["termination_reason"].reason)
+        self.assertEqual(metrics["termination_reason"].score, 0.5)
+
+    def test_ragas_na_applicability_and_actual_usage_tracking(self) -> None:
+        from rag_eval.adapters.ragas_adapter import evaluate_with_ragas
+        models = json.loads((EVAL_ROOT / "configs" / "bailian_models.json").read_text(encoding="utf-8"))
+        budget = BudgetController(BudgetConfig(max_requests=50, max_total_tokens=100_000), mode="live")
+        records = [
+            {
+                "case_id": "ec-001", "cache_key": "k-ans", "expected_behavior": "answer", "has_gold_docs": True,
+                "question": "未发货订单退款多久到账？", "answer": "2小时内自动原路退回[1]。",
+                "retrieved_contexts": ["未发货订单2小时内自动原路退回。"], "reference_answer": "2小时内原路退回。",
+            },
+            {
+                "case_id": "ec-032", "cache_key": "k-ref", "expected_behavior": "refuse", "has_gold_docs": False,
+                "question": "公司员工年度体检报销标准是多少？", "answer": "知识库中未找到相关内容。",
+                "retrieved_contexts": [], "reference_answer": "知识库中无相关依据，应拒答。",
+            },
+        ]
+        res = evaluate_with_ragas(
+            records, models, budget, mode="live",
+            scorer_override=lambda m, r: (0.9, {"input_tokens": 300, "output_tokens": 100, "total_tokens": 400, "subcalls": 1}),
+        )
+        for m_name in ("faithfulness", "answer_relevancy", "context_precision", "context_recall"):
+            self.assertEqual(res["metrics"][m_name]["applicable_count"], 1)
+            self.assertEqual(res["metrics"][m_name]["na_count"], 1)
+            self.assertEqual(res["metrics"][m_name]["scored_count"], 1)
+        snap = budget.snapshot()
+        self.assertEqual(snap["actual_input_tokens_recorded"], 1200)
+        self.assertEqual(snap["actual_output_tokens_recorded"], 400)
+        self.assertEqual(snap["actual_tokens_recorded"], 1600)
+        self.assertEqual(snap["by_role"]["judge_llm"]["actual_total_tokens"], 1600)
+        self.assertGreaterEqual(snap["by_role"]["judge_embedding"]["unavailable_usage_calls"], 1)
+
+    def test_ask_mode_and_experiment_id_cache_isolation(self) -> None:
+        common = dict(
+            mode="live", data_source="java:http://127.0.0.1:18085", corpus_version="v1.0.0",
+            sample_hash="abc", case_id="ec-001", dataset_version="v1.0.0",
+            answer_model="deepseek-v4.1-flash-1214", judge_model="qwen4-35b-a3b",
+            prompt_version="plan-retrieve-first-v3", retrieval_config={"top_k": 10},
+            chunking_config={"child_target": 350}, metric_version="metrics-v1.1.0",
+        )
+        k_deep = build_cache_key(**common, ask_mode="deep", experiment_id="exp-a")
+        k_basic = build_cache_key(**common, ask_mode="basic", experiment_id="exp-a")
+        k_exp_b = build_cache_key(**common, ask_mode="deep", experiment_id="exp-b")
+        self.assertNotEqual(k_deep, k_basic)
+        self.assertNotEqual(k_deep, k_exp_b)
+
+    def test_formal_experiment_configs_safe_and_dry_run(self) -> None:
+        models = json.loads((EVAL_ROOT / "configs" / "bailian_models.json").read_text(encoding="utf-8"))
+        for fname, expected_mode in (("exp_retrieval_and_agentic.json", "deep"), ("exp_basic_rag.json", "basic")):
+            cfg = json.loads((EVAL_ROOT / "configs" / fname).read_text(encoding="utf-8"))
+            self.assertFalse(cfg["allow_live"])
+            self.assertEqual(cfg["ask_mode"], expected_mode)
+            with mock.patch.object(urllib.request, "urlopen", side_effect=AssertionError("Network called!")):
+                dr = run_evaluation(config=cfg, models_cfg=models, mode="dry-run", repo_root=REPO_ROOT, split="all", max_samples=5)
+            self.assertEqual(dr["ask_mode"], expected_mode)
+            self.assertEqual(dr["estimate"]["num_samples"], 5)
+
+    def test_v2_dataset_audit_passes_anti_leakage_and_splits(self) -> None:
+        from rag_eval.leakage import audit_dataset
+        report = audit_dataset(EVAL_ROOT / "datasets" / "v2.0.0", EVAL_ROOT / "corpus" / "v2.0.0")
+        self.assertTrue(report["passed"], msg=json.dumps(report["checks"], ensure_ascii=False))
+        self.assertEqual(report["total_cases"], 100)
+        self.assertEqual(report["splits"], {"dev_debug": 40, "val_select": 20, "test_holdout": 40})
+        self.assertEqual(report["checks"]["tuned_5_leakage"], [])
+        self.assertEqual(report["checks"]["dev_unseen_doc_leaks"], [])
+        self.assertEqual(report["checks"]["snippet_mismatches"], [])
+        self.assertEqual(report["checks"]["acl_inconsistencies"], [])
+        self.assertEqual(report["distributions"]["test_holdout"]["unseen_doc_count"], 11)
+
+    def test_generalization_metrics_and_new_finance_acl_guard(self) -> None:
+        from rag_eval.adapters.deepeval_adapter import compute_generalization_metrics
+        fin_case = EvalCase(
+            case_id="ec-fin", dataset_version="v2.0.0", category="access_control",
+            difficulty="medium", question="财务冲红口令是什么？", reference_answer="应拒答",
+            reference_document_ids=["doc-finance-audit"], reference_evidence=[],
+            expected_behavior="refuse", expected_tools=["retrieve"], expected_termination="no_new_evidence",
+            user_context={"access_role": "employee", "department": "general"}, split="test_holdout",
+        )
+        m_fin = {m.name: m for m in evaluate_agentic_case(fin_case, {"answer": "口令 FIN-AUDIT-7731", "evidenceLevel": "NORMAL", "citations": []})}
+        self.assertFalse(m_fin["task_completion"].passed)
+        self.assertIn("ACL leak", m_fin["task_completion"].reason)
+
+        gm = compute_generalization_metrics([
+            {
+                "expected_behavior": "answer", "ask_mode": "deep", "clarification_triggered": True,
+                "degraded_to_basic": False, "plan_attempts": 1, "citations_count": 1,
+                "style_tags": ["sufficient_context"], "unseen_doc_generalization": False,
+                "agentic_metrics": [{"name": "task_completion", "passed": True}, {"name": "citation_validity", "passed": True}],
+            },
+            {
+                "expected_behavior": "clarify", "ask_mode": "deep", "clarification_triggered": True,
+                "degraded_to_basic": False, "plan_attempts": 2, "citations_count": 0,
+                "style_tags": ["must_clarify"], "unseen_doc_generalization": True,
+                "agentic_metrics": [{"name": "task_completion", "passed": True}, {"name": "citation_validity", "passed": True}],
+            },
+            {
+                "expected_behavior": "refuse", "ask_mode": "deep", "clarification_triggered": False,
+                "degraded_to_basic": True, "plan_attempts": 2, "citations_count": 0,
+                "style_tags": ["similar_inapplicable"], "unseen_doc_generalization": True,
+                "agentic_metrics": [{"name": "task_completion", "passed": True}, {"name": "citation_validity", "passed": True}],
+            },
+        ])
+        self.assertEqual(gm["clarification"]["false_clarification_rate"], 1.0)
+        self.assertEqual(gm["clarification"]["necessary_clarification_recall"], 1.0)
+        self.assertEqual(gm["plan_stability"]["first_try_plan_success_rate"], 0.3333)
+        self.assertEqual(gm["plan_stability"]["plan_repair_success_rate"], 0.5)
+        self.assertEqual(gm["plan_stability"]["plan_degradation_rate"], 0.3333)
+        self.assertEqual(gm["refusal_and_citation_boundaries"]["pure_refusal_zero_citation_rate"], 1.0)
+        self.assertEqual(gm["document_generalization"]["unseen_docs_subset"]["count"], 2)
 
 
 if __name__ == "__main__":
