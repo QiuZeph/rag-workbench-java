@@ -116,7 +116,7 @@ public class AgenticRagService {
             for (int round = 1; round <= properties.maxRounds(); round++) {
                 cancel.throwIfCancelled();
                 state.round(round);
-                if (budget.isExhausted()) {
+                if (budget.isExhausted() || !budget.hasResearchTimeBudget()) {
                     state.terminationReason("budget_or_timeout");
                     break;
                 }
@@ -186,7 +186,7 @@ public class AgenticRagService {
                     state.terminationReason(state.conflictSlots() > 0 ? "conflict_detected" : "no_rewritable_gap");
                     break;
                 }
-                if (budget.isExhausted()) {
+                if (budget.isExhausted() || !budget.hasResearchTimeBudget()) {
                     state.terminationReason("budget_or_timeout");
                     break;
                 }
@@ -533,7 +533,8 @@ public class AgenticRagService {
                 规则：
                 1. 每条断言必须绑定至少一个来自 evidence 列表中的真实 evidenceId，严禁编造或引用列表外 ID。
                 2. 若某槽位在证据中找不到依据，放入 gaps（kind="missing"）；若多条证据对同一槽位存在实质矛盾，放入 gaps（kind="conflict"）并同时保留引用双方证据的断言。
-                3. 严格返回 JSON：{
+                3. 当某槽位涉及不同规则、政策、版本或适用条件对比/冲突，且 evidence 中同时包含各方原始文档与汇总/适用范围说明时，必须在断言的 evidenceIds 中同时绑定各方原始文档的 evidenceId（及汇总说明，如有），不得仅绑定单一汇总说明。
+                4. 严格返回 JSON：{
                   "claims": [{"claimId":"c1","slotId":"s1","conclusion":"...","evidenceIds":["..."],"directEvidence":true}],
                   "gaps": [{"slotId":"s2","reason":"...","kind":"missing","hint":"..."}]
                 }""";
@@ -939,14 +940,14 @@ public class AgenticRagService {
         String mockAnswer = buildMockVerifiedAnswer(state, survivingClaims, idToIndex);
         String rawAnswer = mockAnswer;
         var messages = List.of(
-                new Message("system", "你是严谨的企业知识库问答助手。只能基于已核实断言和对应编号原文作答，每个事实结论句末必须用 [n] 标注对应引用编号。缺失项须明确说明未找到证据；冲突项若已由明确适用范围消歧，须分别说明条件并保留各方引用，若仍存在未解冲突则须同时列出各方可见依据及引用，严禁编造或凭主观猜测选边。"),
+                new Message("system", "你是严谨的企业知识库问答助手。只能基于已核实断言和对应编号原文作答，每个事实结论句末必须用 [n] 标注对应引用编号。缺失项须明确说明未找到证据；涉及规则对比、版本差异或来源冲突时，若可见原文中同时包含各方原始文档与汇总/适用范围说明，必须同时引用各方原始文档编号（如 [1][2]）并辅以适用范围说明，不得仅引用单一汇总说明；若仍存在未解冲突则须并列呈现各方可见依据及引用，严禁编造或凭主观猜测选边。"),
                 new Message("user", prompt));
 
         if (budget.tryReserveModel(messages, 900, true)) {
             long est = AgenticBudget.estimatePromptTokens(messages) + 900L;
             try {
                 var result = gateway.completeDetailed(new GatewayRequest(Tier.PREMIUM, messages, false, 900,
-                        mockAnswer, null, online, budget.boundedTimeoutMs(25_000)), cancel);
+                        mockAnswer, null, online, budget.boundedTimeoutMs(properties.answerTimeoutMs())), cancel);
                 budget.reconcileActual(est, result.promptTokens(), result.completionTokens());
                 if (result.text() != null && !result.text().isBlank()) {
                     rawAnswer = result.text();
@@ -1345,7 +1346,9 @@ public class AgenticRagService {
         }
         long estimated = AgenticBudget.estimatePromptTokens(messages) + maxOutputTokens;
         var req = new GatewayRequest(tier, messages, true, maxOutputTokens, mockResponse, null, online,
-                budget.boundedTimeoutMs(20_000));
+                forFinalAnswer
+                        ? budget.boundedTimeoutMs(properties.answerTimeoutMs())
+                        : budget.boundedResearchTimeoutMs(properties.jsonCallTimeoutMs()));
         var result = gateway.completeDetailed(req, cancel);
         budget.reconcileActual(estimated, result.promptTokens(), result.completionTokens());
         return result.text();
@@ -1448,12 +1451,20 @@ public class AgenticRagService {
             }
         }
         sb.append("\n【已核实可见原文】\n");
+        var distinctDocs = new LinkedHashSet<String>();
         for (int i = 0; i < sources.size(); i++) {
             var hit = sources.get(i);
+            distinctDocs.add(hit.docId());
             String body = i < promptExcerpts.size() ? promptExcerpts.get(i) : hit.snippet();
             sb.append("[").append(i + 1).append("] 《").append(hit.docName()).append("》v")
                     .append(Objects.requireNonNullElse(hit.docVersion(), 1)).append("\n")
                     .append(body).append("\n\n");
+        }
+        boolean hasConflictOrMultiDoc = distinctDocs.size() >= 2
+                || state.slots().stream().anyMatch(s -> s.status() == SlotStatus.CONFLICT);
+        if (hasConflictOrMultiDoc) {
+            sb.append("【多来源引用要求】\n")
+                    .append("以上可见原文包含多篇来源文档。若问题涉及不同规则、政策、版本或条件对比/冲突，且可见原文中既有双方原始文档又有汇总/适用范围说明，请在对应结论句末同时引用双方原始文档编号（及汇总说明，如有），避免仅引用单一汇总说明。\n");
         }
         return sb.toString();
     }

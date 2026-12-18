@@ -172,6 +172,9 @@ rag:
     compression-window-radius: ${RAG_AGENTIC_COMPRESSION_WINDOW_RADIUS:2}
     compression-max-chars-per-entry: ${RAG_AGENTIC_COMPRESSION_MAX_CHARS:900}
     max-no-progress-rounds: ${RAG_AGENTIC_MAX_NO_PROGRESS_ROUNDS:2}
+    json-call-timeout-ms: ${RAG_AGENTIC_JSON_TIMEOUT_MS:20000}
+    answer-timeout-ms: ${RAG_AGENTIC_ANSWER_TIMEOUT_MS:35000}
+    answer-reserve-ms: ${RAG_AGENTIC_ANSWER_RESERVE_MS:12000}
   review:
     default-mode: ${RAG_REVIEW_DEFAULT_MODE:on_risk}
     forced-manual-departments: ${RAG_REVIEW_FORCED_MANUAL_DEPARTMENTS:finance,legal}

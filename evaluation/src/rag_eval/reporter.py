@@ -207,12 +207,19 @@ def write_reports(out_dir: Path, report: dict[str, Any], ks: list[int]) -> dict[
     rg = report.get("ragas") or {}
     lines.extend(["", f"## 4. RAGAS 框架指标（状态：`{rg.get('status')}`）"])
     if rg.get("metrics"):
-        lines.extend(["| 指标 | 适用样本数 | N/A 数 | 评分样本数 | 缓存命中 | 失败数 | 均值 |", "| :--- | :---: | :---: | :---: | :---: | :---: | :---: |"])
+        lines.extend([
+            "| 指标 | 适用样本数 | N/A 数 | 有效评分样本数 | 评分覆盖率 | 解析失败 | 运行失败 | JSON修复 | 缓存命中 | 均值（仅有效样本） |",
+            "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
+        ])
         for m_name, mv in rg["metrics"].items():
             ms = "N/A" if mv.get("mean_score") is None else f"{mv['mean_score']:.4f}"
+            cov = mv.get("scored_coverage")
+            cov_s = "N/A" if cov is None else f"{cov:.1%}"
             lines.append(
                 f"| `{m_name}` | {mv.get('applicable_count', mv.get('scored_count', 0))} | {mv.get('na_count', 0)} "
-                f"| {mv.get('scored_count', 0)} | {mv.get('cached_count', 0)} | {mv.get('failed_count', 0)} | {ms} |"
+                f"| {mv.get('scored_count', 0)} | {cov_s} | {mv.get('parse_failed_count', 0)} "
+                f"| {mv.get('runtime_failed_count', 0)} | {mv.get('json_repaired_count', 0)} "
+                f"| {mv.get('cached_count', 0)} | {ms} |"
             )
     elif rg.get("reason"):
         lines.append(f"> {rg['reason']}")

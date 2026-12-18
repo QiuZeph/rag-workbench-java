@@ -75,13 +75,33 @@ public final class ModelGateway implements LlmTextClient {
             case BALANCED -> List.of(Tier.BALANCED, Tier.FAST);
             case PREMIUM -> List.of(Tier.PREMIUM, Tier.BALANCED, Tier.FAST);
         };
+        record Attempt(Tier tier, String model) {}
+        var attempts = new java.util.ArrayList<Attempt>(chain.size());
         var tried = new HashSet<String>();
+        for (Tier tier : chain) {
+            String model = model(tier);
+            if (tried.add(model)) attempts.add(new Attempt(tier, model));
+        }
+        long overallTimeoutMs = request.timeoutMs() == null ? 60_000L : Math.max(1L, request.timeoutMs());
+        long overallDeadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(overallTimeoutMs);
         RuntimeException failure = null;
         Tier priorTier = null;
         String priorModel = null;
-        for (Tier tier : chain) {
-            String model = model(tier);
-            if (!tried.add(model)) continue;
+        for (int idx = 0; idx < attempts.size(); idx++) {
+            var attempt = attempts.get(idx);
+            Tier tier = attempt.tier();
+            String model = attempt.model();
+            long remainingMs = Math.max(0L, TimeUnit.NANOSECONDS.toMillis(overallDeadlineNanos - System.nanoTime()));
+            if (!mock && remainingMs <= 0L) {
+                LOG.warn("Model fallback skipped because overall call timeout was exhausted tier={} model={} overallTimeoutMs={}",
+                        label(tier), model, overallTimeoutMs);
+                if (failure == null) {
+                    failure = ProviderHttp.error("LLM_TIMEOUT", "语言模型请求超时。", HttpStatus.GATEWAY_TIMEOUT, true);
+                }
+                break;
+            }
+            int remainingAttempts = attempts.size() - idx;
+            long attemptTimeoutMs = computeAttemptTimeoutMs(remainingMs, remainingAttempts);
             try {
                 cancel.throwIfCancelled();
                 if (request.rateLimited()) limiter.acquire(RateLimiterService.Bucket.CHAT_LLM);
@@ -104,7 +124,7 @@ public final class ModelGateway implements LlmTextClient {
                 if (mock) {
                     result = mock(request, delivery, cancel);
                 } else {
-                    var invocation = invocation(request, tier, model);
+                    var invocation = invocation(request, tier, model, attemptTimeoutMs);
                     result = delivery == null ? completeLive(invocation, cancel) : streamLive(invocation, delivery, cancel);
                 }
                 cancel.throwIfCancelled();
@@ -121,8 +141,8 @@ public final class ModelGateway implements LlmTextClient {
                 LAST_RESULT.set(result);
                 return result;
             } catch (TimeoutException e) {
-                LOG.warn("Model invocation timed out tier={} model={} timeoutMs={}", tierTag, model,
-                        request.timeoutMs() == null ? 60_000 : request.timeoutMs());
+                LOG.warn("Model invocation timed out tier={} model={} attemptTimeoutMs={} overallTimeoutMs={}",
+                        tierTag, model, attemptTimeoutMs, overallTimeoutMs);
                 failure = ProviderHttp.error("LLM_TIMEOUT", "语言模型请求超时。", HttpStatus.GATEWAY_TIMEOUT, true);
                 LangfuseTracer.active().recordGeneration("llm." + tierTag, model, tierTag,
                         0, 0, (System.nanoTime() - begin) / 1_000_000.0, fallback, "LLM_TIMEOUT", "", "");
@@ -147,7 +167,7 @@ public final class ModelGateway implements LlmTextClient {
             priorTier = tier;
             priorModel = model;
         }
-        count(label(priorTier), priorModel, "error");
+        if (priorModel != null) count(label(priorTier), priorModel, "error");
         throw failure;
     }
 
@@ -207,13 +227,24 @@ public final class ModelGateway implements LlmTextClient {
         channel.finish(terminal);
     }
 
+    static long computeAttemptTimeoutMs(long remainingMs, int remainingAttempts) {
+        if (remainingMs <= 0L) return 1L;
+        if (remainingAttempts <= 1) return remainingMs;
+        long fallbackReserve = Math.min(8_000L, Math.max(1L, remainingMs / 4L));
+        return Math.max(1L, remainingMs - fallbackReserve);
+    }
+
     ModelBackend.Invocation invocation(GatewayRequest request, Tier tier, String model) {
+        return invocation(request, tier, model, request.timeoutMs() == null ? 60_000L : request.timeoutMs());
+    }
+
+    ModelBackend.Invocation invocation(GatewayRequest request, Tier tier, String model, long timeoutMs) {
         String host = URI.create(properties.llm().url()).getHost();
         boolean disable = isBailian(host) && tier == Tier.FAST && model.toLowerCase(Locale.ROOT).startsWith("qwen");
         return new ModelBackend.Invocation(tier, model, request.messages(), 0.0,
                 request.maxTokens() == null ? 1500 : request.maxTokens(), request.json(),
                 disable ? Map.of("enable_thinking", false) : Map.of(),
-                request.timeoutMs() == null ? 60_000 : request.timeoutMs());
+                (int) Math.min(Integer.MAX_VALUE, Math.max(1L, timeoutMs)));
     }
 
     static boolean isBailian(String host) {

@@ -521,6 +521,92 @@ class TestBadCaseAndEndToEndOffline(unittest.TestCase):
         self.assertEqual(gm["refusal_and_citation_boundaries"]["pure_refusal_zero_citation_rate"], 1.0)
         self.assertEqual(gm["document_generalization"]["unseen_docs_subset"]["count"], 2)
 
+    def test_ragas_json_repair_and_parse_vs_runtime_failure_separation(self) -> None:
+        from rag_eval.adapters.ragas_adapter import (
+            classify_ragas_exception,
+            evaluate_with_ragas,
+            repair_malformed_judge_json,
+        )
+
+        # Exact malformed JSON pattern observed from qwen4-35b-a3b on ec-017 context_recall
+        malformed = (
+            '{\n'
+            '  "classifications": [\n'
+            '    {\n'
+            '      "statement": "《售后政策 v2》规定普通订单为 7 天无理由退货",\n'
+            '      "reason": "上下文明确提到"普通订单（非 618 活动商品且非 VIP 会员）适用《售后政策 v2》，为 7 天无理由退货"，与该陈述完全一致。",\n'
+            '      "attributed": 1\n'
+            '    }\n'
+            '  ]\n'
+            '}'
+        )
+        repaired, changed = repair_malformed_judge_json(malformed)
+        self.assertTrue(changed)
+        parsed = json.loads(repaired)
+        self.assertEqual(parsed["classifications"][0]["attributed"], 1)
+        self.assertIn("普通订单", parsed["classifications"][0]["reason"])
+
+        # Valid JSON must remain untouched; unrepairable text must remain untouched
+        valid_json = '{"classifications": [{"statement": "a", "reason": "ok", "attributed": 0}]}'
+        out_valid, changed_valid = repair_malformed_judge_json(valid_json)
+        self.assertFalse(changed_valid)
+        self.assertEqual(out_valid, valid_json)
+
+        garbage = '{"classifications": [truncated'
+        out_garbage, changed_garbage = repair_malformed_judge_json(garbage)
+        self.assertFalse(changed_garbage)
+        self.assertEqual(out_garbage, garbage)
+
+        # Exception classification
+        class OutputParserException(Exception):
+            pass
+
+        self.assertEqual(classify_ragas_exception(OutputParserException("Invalid json output")), "parse_failure")
+        self.assertEqual(classify_ragas_exception(TimeoutError("read timed out")), "runtime_failure")
+
+        # Separate parse failure & runtime failure from real low scores (never coerce failures to 0.0)
+        budget = BudgetController(BudgetConfig(max_requests=50, max_total_tokens=100_000), mode="live")
+        models = {
+            "judge_model": {"name": "qwen4-35b-a3b"},
+            "embedding_model": {"name": "qwen3.7-text-embedding-flash"},
+        }
+        records = [
+            {
+                "case_id": "ec-low", "cache_key": "k1", "expected_behavior": "answer", "has_gold_docs": True,
+                "question": "Q1", "answer": "A1", "retrieved_contexts": ["C1"], "reference_answer": "R1",
+            },
+            {
+                "case_id": "ec-parse-err", "cache_key": "k2", "expected_behavior": "answer", "has_gold_docs": True,
+                "question": "Q2", "answer": "A2", "retrieved_contexts": ["C2"], "reference_answer": "R2",
+            },
+            {
+                "case_id": "ec-net-err", "cache_key": "k3", "expected_behavior": "answer", "has_gold_docs": True,
+                "question": "Q3", "answer": "A3", "retrieved_contexts": ["C3"], "reference_answer": "R3",
+            },
+        ]
+
+        def _fake_scorer(metric_name: str, rec: dict) -> tuple[float, dict]:
+            if rec["case_id"] == "ec-parse-err":
+                raise OutputParserException("Invalid json output: broken")
+            if rec["case_id"] == "ec-net-err":
+                raise TimeoutError("upstream timeout")
+            return 0.25, {"input_tokens": 100, "output_tokens": 20, "total_tokens": 120, "subcalls": 1, "json_repairs": 1}
+
+        res = evaluate_with_ragas(records, models, budget, mode="live", scorer_override=_fake_scorer)
+        cr = res["metrics"]["context_recall"]
+        self.assertEqual(cr["applicable_count"], 3)
+        self.assertEqual(cr["scored_count"], 1)
+        self.assertAlmostEqual(cr["mean_score"], 0.25, places=4)
+        self.assertAlmostEqual(cr["scored_coverage"], 0.3333, places=4)
+        self.assertEqual(cr["parse_failed_count"], 1)
+        self.assertEqual(cr["runtime_failed_count"], 1)
+        self.assertEqual(cr["failed_count"], 2)
+        self.assertEqual(cr["json_repaired_count"], 1)
+        self.assertEqual({f["case_id"]: f["failure_type"] for f in cr["failed_cases"]}, {
+            "ec-parse-err": "parse_failure",
+            "ec-net-err": "runtime_failure",
+        })
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

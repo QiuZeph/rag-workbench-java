@@ -278,4 +278,84 @@ class AgenticPlanAndRefusalRegressionTest {
         assertThat(res.citations().getFirst().docId()).isEqualTo("doc-a");
         assertThat(res.answer()).contains("普通订单支持7天无理由退货").contains("未能找到充分依据");
     }
+
+    @Test
+    void reservesFinalAnswerTimeAndBoundsFallbackTimeoutWithinOverallCallBudget() {
+        var props = new AgenticProperties(true, 6, 3, 3, 12, 60_000L, 32_000, 4_000, 1, 6, 5, 480);
+        var budget = new AgenticBudget(props, new CancellationToken());
+        assertThat(budget.hasResearchTimeBudget()).isTrue();
+        // Research timeout must stay within jsonCallTimeoutMs and preserve answerReserveMs.
+        assertThat(budget.boundedResearchTimeoutMs(props.jsonCallTimeoutMs())).isLessThanOrEqualTo(props.jsonCallTimeoutMs());
+        assertThat(budget.boundedTimeoutMs(props.answerTimeoutMs())).isLessThanOrEqualTo(props.answerTimeoutMs());
+
+        // When total task timeout is tight (<= 2 * answerReserveMs), research reserve is capped proportionally.
+        var tightProps = new AgenticProperties(true, 6, 3, 3, 12, 10_000L, 32_000, 4_000, 1, 6, 5, 480,
+                48, 16, 20, 12, 4, true, 500, 2, 900, 2, 20_000, 35_000, 8_000);
+        var tightBudget = new AgenticBudget(tightProps, new CancellationToken());
+        assertThat(tightBudget.boundedResearchTimeoutMs(20_000)).isLessThanOrEqualTo(5_000);
+
+        // Verify ModelGateway allocates fallback slice inside overall timeout (never 2x timeout).
+        var invokedTimeouts = new java.util.ArrayList<Integer>();
+        var gatewayProps = Phase3Fixtures.properties(RagMode.LIVE);
+        var backend = (ModelBackend) (inv, sink, cancel) -> {
+            invokedTimeouts.add(inv.timeoutMs());
+            if (inv.tier() == com.ragworkbench.provider.LlmCompletionRequest.Tier.PREMIUM) {
+                throw new RuntimeException(new java.io.IOException("simulated transient failure"));
+            }
+            return new ModelBackend.Result("fallback ok", 10, 5);
+        };
+        var gw = new com.ragworkbench.provider.ModelGateway(gatewayProps, bucket -> {},
+                new io.micrometer.core.instrument.simple.SimpleMeterRegistry(), backend);
+        var res = gw.completeDetailed(new com.ragworkbench.provider.GatewayRequest(
+                com.ragworkbench.provider.LlmCompletionRequest.Tier.PREMIUM,
+                List.of(new com.ragworkbench.provider.LlmCompletionRequest.Message("user", "hi")),
+                false, 100, "mock", null, false, 35_000), new CancellationToken());
+        assertThat(res.text()).isEqualTo("fallback ok");
+        assertThat(invokedTimeouts).hasSize(2);
+        // Primary leaves a fallback slice (~8s) out of 35s, and fallback never exceeds remaining overall budget.
+        assertThat(invokedTimeouts.get(0)).isBetween(26_000, 27_500);
+        assertThat(invokedTimeouts.get(1)).isLessThanOrEqualTo(35_000);
+    }
+
+    @Test
+    void multiDocConflictPromptsInstructCitingOriginalSourceDocumentsNotOnlySummary() {
+        var draftPrompt = new AtomicReference<String>("");
+        var answerSysPrompt = new AtomicReference<String>("");
+        var answerUserPrompt = new AtomicReference<String>("");
+        var harness = new Harness(defaultProps(), inv -> {
+            String sys = inv.messages().getFirst().content();
+            if (sys.contains("深度检索规划器")) {
+                return new ModelBackend.Result("""
+                        {"needsClarification":false,"clarificationQuestion":"",
+                         "subQuestions":[{"id":"q1","question":"普通订单和618活动订单退货期限差异","constraints":[]}],
+                         "slots":[{"slotId":"s1","subQuestionId":"q1","factQuestion":"普通订单和618活动订单退货期限","required":true,"queryHints":["退货期限"]}]}
+                        """, 100, 60);
+            }
+            if (sys.contains("草稿生成器")) {
+                draftPrompt.set(sys);
+                return new ModelBackend.Result("""
+                        {"claims":[{"claimId":"c1","slotId":"s1","conclusion":"普通订单7天、618活动订单15天",
+                          "evidenceIds":["doc-a:v1:c-normal","doc-b:v1:c-promo"],"directEvidence":true}],"gaps":[]}
+                        """, 120, 60);
+            }
+            if (sys.contains("充分性审查器")) {
+                return new ModelBackend.Result("""
+                        {"slots":[{"slotId":"s1","status":"supported","reason":"双方原文均已覆盖","rewriteHint":"","scopeResolved":true}]}
+                        """, 90, 40);
+            }
+            answerSysPrompt.set(sys);
+            answerUserPrompt.set(inv.messages().getLast().content());
+            return new ModelBackend.Result("普通订单支持7天无理由退货[1]。618活动订单支持15天无理由退货[2]。", 180, 40);
+        });
+        harness.seedDoc("doc-a", "after_sales.md", ChunkKind.TEXT, Map.of("c-normal", "普通订单支持7天无理由退货。"));
+        harness.seedDoc("doc-b", "promo_618.md", ChunkKind.TEXT, Map.of("c-promo", "618活动商品支持15天无理由退货。"));
+
+        var res = harness.chat.ask(new AskRequest("普通订单和618活动订单退货期限分别是多少？",
+                false, null, null, null, null, 5, true, ChatMode.DEEP), new CancellationToken());
+
+        assertThat(draftPrompt.get()).contains("原始文档").contains("汇总");
+        assertThat(answerSysPrompt.get()).contains("各方原始文档").contains("汇总");
+        assertThat(answerUserPrompt.get()).contains("【多来源引用要求】");
+        assertThat(res.citations()).hasSize(2);
+    }
 }

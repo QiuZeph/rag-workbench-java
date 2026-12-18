@@ -107,6 +107,20 @@ public final class AgenticBudget {
         return (int) Math.max(1L, Math.min(preferredMs, remaining));
     }
 
+    public boolean hasResearchTimeBudget() {
+        if (cancel.isCancelled()) return false;
+        long reserve = Math.min(limits.answerReserveMs(), Math.max(0L, limits.timeoutMs() / 2L));
+        return remainingMs() > reserve;
+    }
+
+    public int boundedResearchTimeoutMs(int preferredMs) {
+        long remaining = remainingMs();
+        if (remaining <= 0) return 1;
+        long reserve = Math.min(limits.answerReserveMs(), Math.max(0L, limits.timeoutMs() / 2L));
+        long usable = remaining > reserve ? remaining - reserve : remaining;
+        return (int) Math.max(1L, Math.min(preferredMs, usable));
+    }
+
     public int retrievalsUsed() { return retrievalsUsed.get(); }
     public int modelCalls() { return modelCalls.get(); }
     public long estimatedTokens() { return estimatedTokens.get(); }

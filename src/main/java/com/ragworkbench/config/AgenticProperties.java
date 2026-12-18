@@ -32,7 +32,10 @@ public record AgenticProperties(
         @DefaultValue("500") @Min(100) @Max(10000) int compressionMinChars,
         @DefaultValue("2") @Min(0) @Max(5) int compressionWindowRadius,
         @DefaultValue("900") @Min(160) @Max(10000) int compressionMaxCharsPerEntry,
-        @DefaultValue("2") @Min(1) @Max(5) int maxNoProgressRounds
+        @DefaultValue("2") @Min(1) @Max(5) int maxNoProgressRounds,
+        @DefaultValue("20000") @Min(1000) @Max(120000) int jsonCallTimeoutMs,
+        @DefaultValue("35000") @Min(1000) @Max(180000) int answerTimeoutMs,
+        @DefaultValue("12000") @Min(0) @Max(60000) int answerReserveMs
 ) {
     @ConstructorBinding
     public AgenticProperties {}
@@ -43,7 +46,22 @@ public record AgenticProperties(
             int maxTransientRetries, int prefetchTopK, int researchTopK, int snippetFullLoadThreshold) {
         this(enabled, maxSubQuestions, maxRounds, maxConcurrency, maxRetrievals, timeoutMs,
                 maxTotalTokens, reservedAnswerTokens, maxTransientRetries, prefetchTopK, researchTopK,
-                snippetFullLoadThreshold, 48, 16, 20, 12, 4, true, 500, 2, 900, 2);
+                snippetFullLoadThreshold, 48, 16, 20, 12, 4, true, 500, 2, 900, 2,
+                20_000, 35_000, 12_000);
+    }
+
+    public AgenticProperties(
+            boolean enabled, int maxSubQuestions, int maxRounds, int maxConcurrency,
+            int maxRetrievals, long timeoutMs, int maxTotalTokens, int reservedAnswerTokens,
+            int maxTransientRetries, int prefetchTopK, int researchTopK, int snippetFullLoadThreshold,
+            int maxEvidencePoolSize, int draftViewCap, int scaViewCap, int answerCiteCap,
+            int answerTableCap, boolean compressionEnabled, int compressionMinChars,
+            int compressionWindowRadius, int compressionMaxCharsPerEntry, int maxNoProgressRounds) {
+        this(enabled, maxSubQuestions, maxRounds, maxConcurrency, maxRetrievals, timeoutMs,
+                maxTotalTokens, reservedAnswerTokens, maxTransientRetries, prefetchTopK, researchTopK,
+                snippetFullLoadThreshold, maxEvidencePoolSize, draftViewCap, scaViewCap, answerCiteCap,
+                answerTableCap, compressionEnabled, compressionMinChars, compressionWindowRadius,
+                compressionMaxCharsPerEntry, maxNoProgressRounds, 20_000, 35_000, 12_000);
     }
 
     public static AgenticProperties defaults() {
@@ -53,5 +71,10 @@ public record AgenticProperties(
     @AssertTrue(message = "reservedAnswerTokens must be strictly less than maxTotalTokens")
     public boolean isTokenReservationValid() {
         return reservedAnswerTokens < maxTotalTokens;
+    }
+
+    @AssertTrue(message = "answerReserveMs must be strictly less than timeoutMs")
+    public boolean isTimeoutReservationValid() {
+        return answerReserveMs < timeoutMs;
     }
 }
