@@ -255,8 +255,8 @@ def evaluate_efficiency_stats(ask_res: dict[str, Any]) -> MetricResult:
                         })
 
 
-def evaluate_agentic_case(case: EvalCase, ask_res: dict[str, Any], *, ask_mode: str = "deep") -> list[MetricResult]:
-    """Run deterministic Python rule metrics on a single case (separating workflow completion vs task completion)."""
+def evaluate_auxiliary_rules(case: EvalCase, ask_res: dict[str, Any], *, ask_mode: str = "deep") -> list[MetricResult]:
+    """Run non-DeepEval-managed auxiliary Python rules (used in formal live mode to avoid duplicate scoring)."""
     tool_res = (
         MetricResult("tool_correctness", 1.0, True, 1.0, "N/A for basic RAG mode", "python_rule", details={"applicable": False})
         if ask_mode == "basic"
@@ -270,14 +270,208 @@ def evaluate_agentic_case(case: EvalCase, ask_res: dict[str, Any], *, ask_mode: 
     return [
         evaluate_workflow_completed(case, ask_res),
         tool_res,
+        ineff_res,
+        evaluate_efficiency_stats(ask_res),
+    ]
+
+
+def evaluate_agentic_case(case: EvalCase, ask_res: dict[str, Any], *, ask_mode: str = "deep") -> list[MetricResult]:
+    """Run all deterministic Python rule metrics on a single case (standalone offline-capable path)."""
+    aux = evaluate_auxiliary_rules(case, ask_res, ask_mode=ask_mode)
+    # Preserve canonical ordering: workflow_completed, tool_correctness, task_completion, termination_reason,
+    # slot_coverage, citation_validity, ineffective_retrieval_efficiency, conflict_and_clarification, efficiency_stats
+    return [
+        aux[0],
+        aux[1],
         evaluate_task_completion(case, ask_res, ask_mode=ask_mode),
         evaluate_termination_reason(case, ask_res, ask_mode=ask_mode),
         evaluate_slot_coverage(case, ask_res, ask_mode=ask_mode),
         evaluate_citation_validity(case, ask_res),
-        ineff_res,
+        aux[2],
         evaluate_conflict_and_clarification(case, ask_res),
-        evaluate_efficiency_stats(ask_res),
+        aux[3],
     ]
+
+
+DEEPEVAL_CUSTOM_BUSINESS_SPECS: list[dict[str, Any]] = [
+    {
+        "name": "task_completion_custom",
+        "class_name": "TaskCompletionMetric",
+        "canonical_metric": "task_completion",
+        "tier": "deepeval_custom",
+        "uses_llm": False,
+        "est_tokens": 0,
+    },
+    {
+        "name": "slot_coverage_custom",
+        "class_name": "SlotCoverageMetric",
+        "canonical_metric": "slot_coverage",
+        "tier": "deepeval_custom",
+        "uses_llm": False,
+        "est_tokens": 0,
+    },
+    {
+        "name": "citation_validity_custom",
+        "class_name": "CitationValidityMetric",
+        "canonical_metric": "citation_validity",
+        "tier": "deepeval_custom",
+        "uses_llm": False,
+        "est_tokens": 0,
+    },
+    {
+        "name": "conflict_and_clarification_custom",
+        "class_name": "ConflictAndClarificationMetric",
+        "canonical_metric": "conflict_and_clarification",
+        "tier": "deepeval_custom",
+        "uses_llm": False,
+        "est_tokens": 0,
+    },
+    {
+        "name": "termination_rationality_custom",
+        "class_name": "TerminationRationalityMetric",
+        "canonical_metric": "termination_reason",
+        "tier": "deepeval_custom",
+        "uses_llm": False,
+        "est_tokens": 0,
+    },
+]
+
+DEEPEVAL_CANONICAL_BUSINESS_METRICS: set[str] = {
+    s["canonical_metric"] for s in DEEPEVAL_CUSTOM_BUSINESS_SPECS
+}
+
+
+def _evaluate_custom_business_rule(
+    metric_name: str,
+    case: EvalCase,
+    ask_res: dict[str, Any],
+    *,
+    ask_mode: str = "deep",
+) -> MetricResult:
+    """Single source of truth: delegate directly to the existing standalone Python scoring function."""
+    if metric_name == "task_completion_custom":
+        return evaluate_task_completion(case, ask_res, ask_mode=ask_mode)
+    if metric_name == "slot_coverage_custom":
+        return evaluate_slot_coverage(case, ask_res, ask_mode=ask_mode)
+    if metric_name == "citation_validity_custom":
+        return evaluate_citation_validity(case, ask_res)
+    if metric_name == "conflict_and_clarification_custom":
+        return evaluate_conflict_and_clarification(case, ask_res)
+    if metric_name == "termination_rationality_custom":
+        return evaluate_termination_reason(case, ask_res, ask_mode=ask_mode)
+    raise ValueError(f"Unsupported DeepEval custom business metric: {metric_name}")
+
+
+def reconstruct_eval_inputs_from_record(rec: dict[str, Any]) -> tuple[EvalCase, dict[str, Any], str]:
+    """Reconstruct `(EvalCase, ask_res, ask_mode)` from a record / judge_input dict (including resumed checkpoints)."""
+    ask_mode = str(rec.get("ask_mode") or "deep").strip().lower()
+    if isinstance(rec.get("eval_case"), EvalCase):
+        case = rec["eval_case"]
+    else:
+        case = EvalCase(
+            case_id=str(rec.get("case_id", "")),
+            dataset_version=str(rec.get("dataset_version", "v1.0.0")),
+            question=str(rec.get("question", "")),
+            category=str(rec.get("category", "")),
+            difficulty=str(rec.get("difficulty", "medium")),
+            reference_answer=str(rec.get("reference_answer", "")),
+            reference_document_ids=list(rec.get("reference_document_ids") or []),
+            reference_evidence=[],
+            expected_behavior=str(rec.get("expected_behavior", "answer")),
+            expected_tools=list(rec.get("expected_tools") or []),
+            expected_termination=str(rec.get("expected_termination", "all_slots_supported")),
+            user_context=dict(rec.get("user_context") or {}),
+            split=str(rec.get("split", "dev_debug")),
+        )
+
+    if isinstance(rec.get("eval_ask_res"), dict):
+        ask_res = rec["eval_ask_res"]
+    else:
+        agentic_meta = dict(rec.get("agentic_summary") or {})
+        if "terminationReason" not in agentic_meta and rec.get("actual_termination"):
+            agentic_meta["terminationReason"] = rec.get("actual_termination")
+        if "degradedToBasic" not in agentic_meta and "degraded_to_basic" in rec:
+            agentic_meta["degradedToBasic"] = bool(rec.get("degraded_to_basic"))
+        if "degradeReason" not in agentic_meta and rec.get("degrade_reason") is not None:
+            agentic_meta["degradeReason"] = rec.get("degrade_reason")
+        citations = rec.get("citations")
+        if citations is None:
+            citations = [{"docId": f"synthetic-{i}", "chunkId": f"c-{i}"} for i in range(int(rec.get("citations_count") or 0))]
+        ask_res = {
+            "answer": rec.get("answer", ""),
+            "evidenceLevel": rec.get("evidence_level") or ("REFUSED" if rec.get("expected_behavior") == "refuse" and int(rec.get("citations_count") or 0) == 0 and any(m in (rec.get("answer") or "") for m in REFUSAL_MARKERS) else "NORMAL"),
+            "citations": citations,
+            "toolsCalled": list(rec.get("tools_called") or []),
+            "agentic": agentic_meta,
+        }
+    return case, ask_res, ask_mode
+
+
+def build_deepeval_custom_metric(
+    metric_name: str,
+    case: EvalCase,
+    ask_res: dict[str, Any],
+    *,
+    ask_mode: str = "deep",
+) -> Any:
+    """Instantiate an official `deepeval.metrics.BaseMetric` subclass backed by the existing Python scoring function."""
+    if not DEEPEVAL_INSTALLED:
+        raise ImportError("Optional package 'deepeval' is not installed.")
+    from deepeval.metrics import BaseMetric  # type: ignore
+
+    spec = next((s for s in DEEPEVAL_CUSTOM_BUSINESS_SPECS if s["name"] == metric_name), None)
+    if spec is None:
+        raise ValueError(f"Unknown DeepEval custom metric: {metric_name}")
+
+    class _RuleBackedDeepEvalMetric(BaseMetric):  # type: ignore
+        def __init__(self) -> None:
+            self.metric_key = metric_name
+            self.canonical_metric_name = spec["canonical_metric"]
+            self._class_name = spec["class_name"]
+            self.threshold = 1.0
+            self.score = 0.0
+            self.success = False
+            self.reason = ""
+            self.applicable = True
+            self.details: dict[str, Any] = {}
+            self._result: MetricResult | None = None
+
+        def measure(self, test_case: Any) -> float:
+            res = _evaluate_custom_business_rule(metric_name, case, ask_res, ask_mode=ask_mode)
+            self._result = res
+            self.score = float(res.score)
+            self.threshold = float(res.threshold)
+            self.success = bool(res.passed)
+            self.reason = res.reason
+            self.details = dict(res.details or {})
+            self.applicable = self.details.get("applicable", True) is not False
+            return self.score
+
+        async def a_measure(self, test_case: Any) -> float:
+            return self.measure(test_case)
+
+        def is_successful(self) -> bool:
+            return bool(self.success)
+
+        def to_metric_result(self) -> MetricResult:
+            if self._result is None:
+                self.measure(None)
+            assert self._result is not None
+            return MetricResult(
+                name=self.canonical_metric_name,
+                score=self.score,
+                passed=self.success,
+                threshold=self.threshold,
+                reason=self.reason,
+                framework="deepeval_custom",
+                details=dict(self.details),
+            )
+
+        @property
+        def __name__(self) -> str:
+            return self._class_name
+
+    return _RuleBackedDeepEvalMetric()
 
 
 def evaluate_with_deepeval_live(
@@ -288,9 +482,9 @@ def evaluate_with_deepeval_live(
     mode: str = "offline",
     judge_cache: EvalCache | None = None,
     metric_version: str = "metrics-v1.0.0",
-    scorer_override: Callable[[str, dict[str, Any]], tuple[float, int | None]] | None = None,
+    scorer_override: Callable[[str, dict[str, Any]], Any] | None = None,
 ) -> dict[str, Any]:
-    """Run DeepEval built-in & custom metrics in LIVE mode with per-metric judge cache.
+    """Run DeepEval built-in & custom business metrics in LIVE mode with per-metric cache and N/A parity.
 
     Explicitly returns `unavailable_missing_dependency` when `deepeval` is not installed
     (NEVER silently substitutes `python_rule` scores).
@@ -304,50 +498,21 @@ def evaluate_with_deepeval_live(
             "framework": "deepeval",
             "reason": "Optional package 'deepeval' is not installed. See evaluation/requirements-optional.txt. Plain python_rule scores are NOT substituted.",
             "metrics": {},
+            "per_case_results": {},
             "total_candidate_samples": len(records),
         }
 
     judge_name = models_cfg.get("judge_model", {}).get("name", "judge_model")
-    metric_specs = [
-        {"name": "tool_correctness_builtin", "tier": "deepeval_builtin", "uses_llm": False, "est_tokens": 0},
-        {"name": "termination_rationality_custom", "tier": "deepeval_custom", "uses_llm": False, "est_tokens": 0},
+    metric_specs: list[dict[str, Any]] = [
+        {"name": "tool_correctness_builtin", "canonical_metric": "tool_correctness", "tier": "deepeval_builtin", "uses_llm": False, "est_tokens": 0},
+        *DEEPEVAL_CUSTOM_BUSINESS_SPECS,
     ]
 
     if scorer_override is None:
-        from deepeval.metrics import BaseMetric, ToolCorrectnessMetric  # type: ignore
+        from deepeval.metrics import ToolCorrectnessMetric  # type: ignore
         from deepeval.test_case import LLMTestCase, ToolCall  # type: ignore
 
-        class TerminationRationalityMetric(BaseMetric):  # type: ignore
-            def __init__(self, expected_term: str, actual_term: str) -> None:
-                self.threshold = 1.0
-                self.expected_term = expected_term
-                self.actual_term = actual_term
-                self.score = 0.0
-                self.reason = ""
-
-            def measure(self, test_case: Any) -> float:
-                if self.actual_term == "degraded_to_basic" and self.expected_term != "degraded_to_basic":
-                    self.score = 0.5
-                    self.reason = f"valid fallback but missed expected={self.expected_term}"
-                    self.success = False
-                    return self.score
-                ok = self.actual_term == self.expected_term and self.actual_term in VALID_TERMINATIONS
-                self.score = 1.0 if ok else 0.0
-                self.reason = f"actual={self.actual_term}, expected={self.expected_term}"
-                self.success = ok
-                return self.score
-
-            async def a_measure(self, test_case: Any) -> float:
-                return self.measure(test_case)
-
-            def is_successful(self) -> bool:
-                return self.score >= self.threshold
-
-            @property
-            def __name__(self) -> str:
-                return "TerminationRationalityMetric"
-
-        def _real_score(metric_name: str, rec: dict[str, Any]) -> tuple[float, int | None]:
+        def _real_score(metric_name: str, rec: dict[str, Any]) -> tuple[dict[str, Any], int | None]:
             tc = LLMTestCase(
                 input=rec["question"],
                 actual_output=rec.get("answer", ""),
@@ -355,23 +520,58 @@ def evaluate_with_deepeval_live(
                 expected_tools=[ToolCall(name=t) for t in (rec.get("expected_tools") or [])],
             )
             if metric_name == "tool_correctness_builtin":
+                ask_mode = str(rec.get("ask_mode") or "deep").strip().lower()
+                if ask_mode == "basic":
+                    return {
+                        "score": 1.0,
+                        "passed": True,
+                        "threshold": 0.8,
+                        "reason": "N/A for basic RAG mode",
+                        "applicable": False,
+                        "details": {"applicable": False},
+                    }, 0
                 m = ToolCorrectnessMetric(threshold=0.8)
                 m.measure(tc)
-                return float(m.score or 0.0), 0
-            m = TerminationRationalityMetric(rec.get("expected_termination", ""), rec.get("actual_termination", ""))
-            m.measure(tc)
-            return float(m.score or 0.0), 0
+                score = float(m.score or 0.0)
+                return {
+                    "score": score,
+                    "passed": bool(m.is_successful()),
+                    "threshold": float(getattr(m, "threshold", 0.8)),
+                    "reason": str(getattr(m, "reason", "") or ""),
+                    "applicable": True,
+                    "details": {},
+                }, 0
+
+            case, ask_res, ask_mode = reconstruct_eval_inputs_from_record(rec)
+            metric_obj = build_deepeval_custom_metric(metric_name, case, ask_res, ask_mode=ask_mode)
+            metric_obj.measure(tc)
+            mr = metric_obj.to_metric_result()
+            return {
+                "score": mr.score,
+                "passed": mr.passed,
+                "threshold": mr.threshold,
+                "reason": mr.reason,
+                "applicable": metric_obj.applicable,
+                "details": mr.details,
+                "canonical_metric": mr.name,
+            }, 0
 
         scorer = _real_score
     else:
         scorer = scorer_override
 
     summary: dict[str, dict[str, Any]] = {}
+    per_case_results: dict[str, list[dict[str, Any]]] = {}
     stopped_due_to_budget = False
     for spec in metric_specs:
         m_name = spec["name"]
+        canonical_name = spec["canonical_metric"]
         est_tok = int(spec["est_tokens"])
         scores: list[float] = []
+        passes: list[float] = []
+        applicable_count = 0
+        na_count = 0
+        na_cases: list[dict[str, str]] = []
         cached_count = 0
         failed_cases: list[dict[str, str]] = []
         for rec in records:
@@ -386,8 +586,25 @@ def evaluate_with_deepeval_live(
             if judge_cache is not None:
                 hit = judge_cache.get(j_key, expected_mode=mode)
                 if hit is not None and hit.get("status") == "ok" and hit.get("score") is not None:
-                    scores.append(float(hit["score"]))
+                    applicable = hit.get("applicable", True) is not False
+                    if not applicable:
+                        na_count += 1
+                        na_cases.append({"case_id": rec["case_id"], "reason": str(hit.get("reason", "N/A"))})
+                    else:
+                        applicable_count += 1
+                        scores.append(float(hit["score"]))
+                        passes.append(1.0 if hit.get("passed", float(hit["score"]) >= float(hit.get("threshold", 1.0))) else 0.0)
                     cached_count += 1
+                    if spec["tier"] == "deepeval_custom":
+                        per_case_results.setdefault(rec["case_id"], []).append({
+                            "name": canonical_name,
+                            "score": round(float(hit["score"]), 6),
+                            "passed": bool(hit.get("passed", True)),
+                            "threshold": float(hit.get("threshold", 1.0)),
+                            "reason": str(hit.get("reason", "")),
+                            "framework": "deepeval_custom",
+                            "details": dict(hit.get("details") or ({} if applicable else {"applicable": False})),
+                        })
                     continue
             if spec["uses_llm"]:
                 try:
@@ -396,18 +613,57 @@ def evaluate_with_deepeval_live(
                     stopped_due_to_budget = True
                     break
             try:
-                val, actual_tok = scorer(m_name, rec)
+                raw_out, actual_tok = scorer(m_name, rec)
                 if spec["uses_llm"]:
                     budget.record_actual(judge_name, est_tok, actual_tok)
-                scores.append(val)
+                if isinstance(raw_out, dict):
+                    val = float(raw_out["score"])
+                    passed = bool(raw_out.get("passed", val >= float(raw_out.get("threshold", 1.0))))
+                    threshold = float(raw_out.get("threshold", 1.0))
+                    reason = str(raw_out.get("reason", ""))
+                    applicable = raw_out.get("applicable", True) is not False
+                    details = dict(raw_out.get("details") or {})
+                else:
+                    val = float(raw_out)
+                    threshold = 0.8 if m_name == "tool_correctness_builtin" else 1.0
+                    passed = val >= threshold
+                    reason = ""
+                    applicable = True
+                    details = {}
+
+                if not applicable:
+                    na_count += 1
+                    na_cases.append({"case_id": rec["case_id"], "reason": reason or "N/A"})
+                else:
+                    applicable_count += 1
+                    scores.append(val)
+                    passes.append(1.0 if passed else 0.0)
+
+                if spec["tier"] == "deepeval_custom":
+                    per_case_results.setdefault(rec["case_id"], []).append({
+                        "name": canonical_name,
+                        "score": round(val, 6),
+                        "passed": passed,
+                        "threshold": threshold,
+                        "reason": reason,
+                        "framework": "deepeval_custom",
+                        "details": details,
+                    })
+
                 if judge_cache is not None:
                     judge_cache.put(j_key, {
                         "mode": mode,
                         "synthetic_fixture": bool(rec.get("synthetic_fixture", False)),
                         "case_id": rec["case_id"],
                         "metric": m_name,
+                        "canonical_metric": canonical_name,
                         "status": "ok",
                         "score": round(val, 6),
+                        "passed": passed,
+                        "threshold": threshold,
+                        "reason": reason,
+                        "applicable": applicable,
+                        "details": details,
                     })
             except Exception as exc:
                 if spec["uses_llm"]:
@@ -415,7 +671,12 @@ def evaluate_with_deepeval_live(
                 failed_cases.append({"case_id": rec["case_id"], "error": f"{type(exc).__name__}: {exc}"})
         summary[m_name] = {
             "tier": spec["tier"],
+            "canonical_metric": canonical_name,
+            "applicable_count": applicable_count,
+            "na_count": na_count,
+            "na_cases": na_cases,
             "mean_score": round(sum(scores) / len(scores), 6) if scores else None,
+            "pass_rate": round(sum(passes) / len(passes), 6) if passes else None,
             "scored_count": len(scores),
             "cached_count": cached_count,
             "failed_count": len(failed_cases),
@@ -426,6 +687,7 @@ def evaluate_with_deepeval_live(
         "framework": "deepeval",
         "total_candidate_samples": len(records),
         "metrics": summary,
+        "per_case_results": per_case_results,
     }
 
 

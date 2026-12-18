@@ -7,7 +7,14 @@ import subprocess
 from pathlib import Path
 from typing import Any, Callable
 
-from .adapters.deepeval_adapter import compute_generalization_metrics, evaluate_agentic_case, evaluate_with_deepeval_live
+from .adapters.deepeval_adapter import (
+    DEEPEVAL_CANONICAL_BUSINESS_METRICS,
+    compute_generalization_metrics,
+    evaluate_agentic_case,
+    evaluate_auxiliary_rules,
+    evaluate_with_deepeval_live,
+    is_deepeval_installed,
+)
 from .adapters.ragas_adapter import evaluate_with_ragas
 from .badcase import append_badcases, classify_badcase
 from .budget import BudgetConfig, BudgetController, BudgetExceededError, estimate_dry_run_cost
@@ -194,23 +201,38 @@ def run_evaluation(
     records: list[dict[str, Any]] = []
     judge_inputs: list[dict[str, Any]] = []
     stopped_due_to_budget = False
+    use_deepeval_for_business = mode == "live" and is_deepeval_installed() and deepeval_scorer_override is None
 
     def _collect_judge_input(case: EvalCase, rec: dict[str, Any]) -> None:
         """ALWAYS collect judge inputs even for cached/checkpointed execution records!"""
         judge_inputs.append({
             "case_id": case.case_id,
+            "dataset_version": case.dataset_version,
+            "split": case.split,
+            "category": case.category,
+            "difficulty": case.difficulty,
+            "ask_mode": rec.get("ask_mode", effective_ask_mode),
             "cache_key": rec["cache_key"],
             "synthetic_fixture": bool(rec.get("synthetic_fixture", False)),
             "expected_behavior": rec.get("expected_behavior", case.expected_behavior),
             "has_gold_docs": bool(rec.get("has_gold_docs", bool(case.reference_document_ids))),
+            "reference_document_ids": list(rec.get("reference_document_ids", case.reference_document_ids)),
+            "user_context": dict(rec.get("user_context", case.user_context)),
             "question": rec.get("question", case.question),
             "answer": rec.get("answer", ""),
+            "evidence_level": rec.get("evidence_level", ""),
+            "citations": rec.get("citations"),
+            "citations_count": int(rec.get("citations_count") or 0),
+            "agentic_summary": dict(rec.get("agentic_summary") or {}),
             "retrieved_contexts": rec.get("retrieved_contexts") or [],
             "reference_answer": rec.get("reference_answer", case.reference_answer),
             "tools_called": rec.get("tools_called") or [],
             "expected_tools": rec.get("expected_tools", case.expected_tools),
             "expected_termination": rec.get("expected_termination", case.expected_termination),
             "actual_termination": rec.get("actual_termination", ""),
+            "degraded_to_basic": bool(rec.get("degraded_to_basic", False)),
+            "degrade_reason": rec.get("degrade_reason"),
+            "eval_case": case,
         })
 
     for case in cases:
@@ -327,9 +349,24 @@ def run_evaluation(
                 hits = _canonicalize_hits(hits, filename_to_doc_id)
                 retrieval_scores[scheme] = score_retrieval(hits, case.reference_document_ids, ks=ks)
 
-        agentic_metrics = [m.to_dict() for m in evaluate_agentic_case(case, ask_res, ask_mode=effective_ask_mode)]
+        if use_deepeval_for_business:
+            # Avoid duplicate scoring: formal live runs evaluate the 5 business metrics once via DeepEval custom BaseMetric.
+            agentic_metrics = [m.to_dict() for m in evaluate_auxiliary_rules(case, ask_res, ask_mode=effective_ask_mode)]
+        else:
+            agentic_metrics = [m.to_dict() for m in evaluate_agentic_case(case, ask_res, ask_mode=effective_ask_mode)]
         ag_meta = ask_res.get("agentic") or {}
         usage_meta = ask_res.get("usage") or {}
+        compact_citations = [
+            {"docId": c.get("docId"), "chunkId": c.get("chunkId"), "snippet": c.get("snippet")}
+            for c in (ask_res.get("citations") or [])
+        ]
+        compact_agentic = {
+            "terminationReason": ag_meta.get("terminationReason", ""),
+            "degradedToBasic": bool(ag_meta.get("degradedToBasic", False)),
+            "degradeReason": ag_meta.get("degradeReason"),
+            "totalSlots": int(ag_meta.get("totalSlots") or 0),
+            "coveredSlots": int(ag_meta.get("coveredSlots") or 0),
+        }
         tools_called = list(ask_res.get("toolsCalled") or [])
         if not tools_called:
             if ag_meta.get("retrievalsUsed", 0) > 0:
@@ -351,11 +388,16 @@ def run_evaluation(
             "unseen_doc_generalization": case.unseen_doc_generalization,
             "expected_behavior": case.expected_behavior,
             "has_gold_docs": bool(case.reference_document_ids),
+            "reference_document_ids": list(case.reference_document_ids),
+            "user_context": dict(case.user_context),
             "cache_key": cache_key,
             "from_cache": False,
             "question": case.question,
             "answer": ask_res.get("answer", ""),
-            "citations_count": len(ask_res.get("citations") or []),
+            "evidence_level": ask_res.get("evidenceLevel", ""),
+            "citations": compact_citations,
+            "citations_count": len(compact_citations),
+            "agentic_summary": compact_agentic,
             "clarification_triggered": ag_meta.get("terminationReason") == "clarification_needed",
             "plan_attempts": int(ag_meta.get("planAttempts") or (2 if ag_meta.get("degradedToBasic") else 1)),
             "retrieved_contexts": [h.get("snippet", "") for h in (ret_debug.get("finalTop") or [])[:5]],
@@ -391,6 +433,15 @@ def run_evaluation(
             mode="live", judge_cache=judge_cache, metric_version=metric_version,
             scorer_override=deepeval_scorer_override,
         )
+        per_case_de = deepeval_result.pop("per_case_results", None) or {}
+        if use_deepeval_for_business and deepeval_result.get("status") == "completed":
+            for rec in records:
+                cid = rec["case_id"]
+                de_metrics = per_case_de.get(cid) or []
+                if de_metrics:
+                    # Replace any pre-existing business metrics (e.g. from resumed checkpoint) with DeepEval single-source results.
+                    kept = [m for m in rec.get("agentic_metrics", []) if m.get("name") not in DEEPEVAL_CANONICAL_BUSINESS_METRICS]
+                    rec["agentic_metrics"] = kept + de_metrics
     elif mode != "live":
         ragas_result = {"status": "skipped_in_non_live_mode", "framework": "ragas", "total_candidate_samples": len(judge_inputs), "metrics": {}}
         deepeval_result = {"status": "skipped_in_non_live_mode", "framework": "deepeval", "total_candidate_samples": len(judge_inputs), "metrics": {}}
@@ -402,6 +453,7 @@ def run_evaluation(
     metadata = {
         "mode": mode,
         "ask_mode": effective_ask_mode,
+        "business_metrics_manager": "deepeval" if (use_deepeval_for_business and (deepeval_result or {}).get("status") == "completed") else "python_rule",
         "experiment_id": experiment_id,
         "data_source": data_source,
         "corpus_version": corpus_version,

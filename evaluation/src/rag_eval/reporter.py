@@ -225,12 +225,20 @@ def write_reports(out_dir: Path, report: dict[str, Any], ks: list[int]) -> dict[
         lines.append(f"> {rg['reason']}")
 
     de = report.get("deepeval") or {}
-    lines.extend(["", f"## 5. DeepEval 框架指标（状态：`{de.get('status')}`）"])
+    lines.extend(["", f"## 5. DeepEval 框架指标（状态：`{de.get('status')}`，业务指标管理：`{meta.get('business_metrics_manager', 'python_rule')}`）"])
     if de.get("metrics"):
-        lines.extend(["| 指标 | 层级 | 评分样本数 | 缓存命中 | 失败数 | 均值 |", "| :--- | :---: | :---: | :---: | :---: | :---: |"])
+        lines.extend([
+            "| 指标 | 对应业务指标 | 层级 | 适用样本数 | N/A 数 | 评分样本数 | 通过率 | 缓存命中 | 失败数 | 均值 |",
+            "| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
+        ])
         for m_name, mv in de["metrics"].items():
             ms = "N/A" if mv.get("mean_score") is None else f"{mv['mean_score']:.4f}"
-            lines.append(f"| `{m_name}` | `{mv.get('tier', '')}` | {mv.get('scored_count', 0)} | {mv.get('cached_count', 0)} | {mv.get('failed_count', 0)} | {ms} |")
+            pr = "N/A" if mv.get("pass_rate") is None else f"{mv['pass_rate']:.2%}"
+            lines.append(
+                f"| `{m_name}` | `{mv.get('canonical_metric', '')}` | `{mv.get('tier', '')}` "
+                f"| {mv.get('applicable_count', mv.get('scored_count', 0))} | {mv.get('na_count', 0)} "
+                f"| {mv.get('scored_count', 0)} | {pr} | {mv.get('cached_count', 0)} | {mv.get('failed_count', 0)} | {ms} |"
+            )
     elif de.get("reason"):
         lines.append(f"> {de['reason']}")
 

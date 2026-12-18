@@ -607,6 +607,227 @@ class TestBadCaseAndEndToEndOffline(unittest.TestCase):
             "ec-net-err": "runtime_failure",
         })
 
+    def test_deepeval_custom_business_metrics_parity_and_no_duplicate_scoring(self) -> None:
+        import rag_eval.adapters.deepeval_adapter as da
+        from rag_eval.adapters.deepeval_adapter import (
+            DEEPEVAL_CUSTOM_BUSINESS_SPECS,
+            build_deepeval_custom_metric,
+            evaluate_agentic_case,
+            evaluate_with_deepeval_live,
+            is_deepeval_installed,
+        )
+        self.assertTrue(is_deepeval_installed(), "deepeval must be installed in evaluation/.venv for parity tests")
+
+        # 5 diverse scenarios: normal answer, conflict dual-cite, refuse (N/A slot_coverage), clarify (N/A), degraded_to_basic
+        scenarios = [
+            (
+                EvalCase(
+                    case_id="ec-ans", dataset_version="v2.0.0", question="未发货退款多久？", category="single_doc_fact",
+                    difficulty="easy", reference_answer="2小时内", reference_document_ids=["doc-a"], reference_evidence=[],
+                    expected_behavior="answer", expected_tools=["retrieve"], expected_termination="all_slots_supported",
+                ),
+                {
+                    "answer": "2小时内原路退回[1]。", "evidenceLevel": "NORMAL",
+                    "citations": [{"docId": "doc-a", "chunkId": "c1", "snippet": "2小时内"}],
+                    "toolsCalled": ["retrieve"],
+                    "agentic": {"terminationReason": "all_slots_supported", "degradedToBasic": False, "totalSlots": 1, "coveredSlots": 1},
+                },
+            ),
+            (
+                EvalCase(
+                    case_id="ec-conf", dataset_version="v2.0.0", question="普通与618退货期限？", category="policy_promo_conflict",
+                    difficulty="hard", reference_answer="7天/15天", reference_document_ids=["doc-a", "doc-b"], reference_evidence=[],
+                    expected_behavior="conflict_resolved", expected_tools=["retrieve", "rewrite"], expected_termination="all_slots_supported",
+                ),
+                {
+                    "answer": "普通7天[1]，618为15天[2]。", "evidenceLevel": "NORMAL",
+                    "citations": [{"docId": "doc-a", "chunkId": "c1", "snippet": "7天"}, {"docId": "doc-b", "chunkId": "c2", "snippet": "15天"}],
+                    "toolsCalled": ["retrieve", "rewrite"],
+                    "agentic": {"terminationReason": "all_slots_supported", "degradedToBasic": False, "totalSlots": 2, "coveredSlots": 2},
+                },
+            ),
+            (
+                EvalCase(
+                    case_id="ec-ref", dataset_version="v2.0.0", question="体检报销标准？", category="insufficient_evidence_refusal",
+                    difficulty="medium", reference_answer="应拒答", reference_document_ids=[], reference_evidence=[],
+                    expected_behavior="refuse", expected_tools=["retrieve"], expected_termination="no_new_evidence",
+                ),
+                {
+                    "answer": "知识库中未找到相关内容。", "evidenceLevel": "REFUSED",
+                    "citations": [], "toolsCalled": ["retrieve"],
+                    "agentic": {"terminationReason": "no_new_evidence", "degradedToBasic": False, "totalSlots": 1, "coveredSlots": 0},
+                },
+            ),
+            (
+                EvalCase(
+                    case_id="ec-clar", dataset_version="v2.0.0", question="我的退货期限几天？", category="clarification",
+                    difficulty="medium", reference_answer="请澄清订单类型", reference_document_ids=["doc-a"], reference_evidence=[],
+                    expected_behavior="clarify", expected_tools=["retrieve"], expected_termination="clarification_needed",
+                ),
+                {
+                    "answer": "请问您的订单是普通订单还是618活动订单？", "evidenceLevel": "NORMAL",
+                    "citations": [], "toolsCalled": ["retrieve"],
+                    "agentic": {"terminationReason": "clarification_needed", "degradedToBasic": False, "totalSlots": 1, "coveredSlots": 0},
+                },
+            ),
+            (
+                EvalCase(
+                    case_id="ec-deg", dataset_version="v2.0.0", question="多文档复杂问题", category="multi_doc_synthesis",
+                    difficulty="hard", reference_answer="参考答案", reference_document_ids=["doc-a", "doc-b"], reference_evidence=[],
+                    expected_behavior="answer", expected_tools=["retrieve"], expected_termination="all_slots_supported",
+                ),
+                {
+                    "answer": "降级回答[1]。", "evidenceLevel": "NORMAL",
+                    "citations": [{"docId": "doc-a", "chunkId": "c1", "snippet": "原文"}],
+                    "toolsCalled": ["retrieve"],
+                    "agentic": {"terminationReason": "degraded_to_basic", "degradedToBasic": True, "degradeReason": "plan_invalid_output", "totalSlots": 0, "coveredSlots": 0},
+                },
+            ),
+        ]
+
+        # 1) Exact per-case parity between standalone Python functions and DeepEval custom BaseMetric subclasses
+        for case, ask_res in scenarios:
+            py_map = {m.name: m for m in evaluate_agentic_case(case, ask_res, ask_mode="deep")}
+            for spec in DEEPEVAL_CUSTOM_BUSINESS_SPECS:
+                m_obj = build_deepeval_custom_metric(spec["name"], case, ask_res, ask_mode="deep")
+                m_obj.measure(None)
+                de_mr = m_obj.to_metric_result()
+                py_mr = py_map[spec["canonical_metric"]]
+                self.assertEqual(de_mr.score, py_mr.score, f"score mismatch on {case.case_id}:{spec['name']}")
+                self.assertEqual(de_mr.passed, py_mr.passed, f"passed mismatch on {case.case_id}:{spec['name']}")
+                self.assertEqual(de_mr.threshold, py_mr.threshold)
+                self.assertEqual(de_mr.reason, py_mr.reason)
+                self.assertEqual(de_mr.details.get("applicable", True), py_mr.details.get("applicable", True))
+                self.assertEqual(de_mr.framework, "deepeval_custom")
+
+        # 2) Formal live run manages the 5 business metrics via DeepEval ONCE (zero duplicate scoring!)
+        cfg = json.loads((EVAL_ROOT / "configs" / "default.json").read_text(encoding="utf-8"))
+        models = json.loads((EVAL_ROOT / "configs" / "bailian_models.json").read_text(encoding="utf-8"))
+        cfg["allow_live"] = True
+
+        class _FakeLiveClient:
+            def retrieve_debug(self, **kwargs):
+                return {"bm25Top": [{"docId": "doc-after-sales-v2", "snippet": "2小时"}], "vectorTop": [], "finalTop": [{"docId": "doc-after-sales-v2", "snippet": "2小时"}], "cacheHit": False}
+
+            def ask(self, **kwargs):
+                return {
+                    "answer": "未发货订单2小时内自动原路退回[1]。",
+                    "evidenceLevel": "NORMAL",
+                    "citations": [{"docId": "doc-after-sales-v2", "chunkId": "c1", "snippet": "2小时内"}],
+                    "toolsCalled": ["retrieve"],
+                    "agentic": {"terminationReason": "all_slots_supported", "degradedToBasic": False, "totalSlots": 1, "coveredSlots": 1, "retrievalsUsed": 1, "modelCalls": 2, "actualTokens": 500},
+                    "usage": {"promptTokens": 300, "completionTokens": 200, "totalTokens": 500, "modelCalls": 2},
+                    "timingsMs": {"retrieve": 100, "generate": 200, "verify": 10, "total": 310},
+                }
+
+        with tempfile.TemporaryDirectory() as td:
+            cfg["output_dir"] = str(Path(td) / "runs")
+            cfg["cache_dir"] = str(Path(td) / "cache")
+            with mock.patch.dict(os.environ, {"RAG_EVAL_ALLOW_LIVE": "true"}), \
+                 mock.patch.object(da, "evaluate_task_completion", wraps=da.evaluate_task_completion) as spy_tc, \
+                 mock.patch.object(da, "evaluate_slot_coverage", wraps=da.evaluate_slot_coverage) as spy_sc, \
+                 mock.patch.object(da, "evaluate_citation_validity", wraps=da.evaluate_citation_validity) as spy_cv, \
+                 mock.patch.object(da, "evaluate_conflict_and_clarification", wraps=da.evaluate_conflict_and_clarification) as spy_cc:
+                res = run_evaluation(
+                    config=cfg, models_cfg=models, mode="live", repo_root=REPO_ROOT,
+                    split="dev_debug", max_samples=2, run_id="de-unified", allow_live_flag=True,
+                    skip_preflight=True, client_override=_FakeLiveClient(),
+                    ragas_scorer_override=lambda m, r: (0.9, 100),
+                )
+            # Each business metric must be called EXACTLY once per sample (2 samples -> 2 calls, NOT 4!)
+            self.assertEqual(spy_tc.call_count, 2)
+            self.assertEqual(spy_sc.call_count, 2)
+            self.assertEqual(spy_cv.call_count, 2)
+            self.assertEqual(spy_cc.call_count, 2)
+
+            report = res["report"]
+            self.assertEqual(report["metadata"]["business_metrics_manager"], "deepeval")
+            self.assertEqual(report["deepeval"]["status"], "completed")
+            for k in ("tool_correctness_builtin", "task_completion_custom", "slot_coverage_custom",
+                      "citation_validity_custom", "conflict_and_clarification_custom", "termination_rationality_custom"):
+                self.assertIn(k, report["deepeval"]["metrics"])
+            # Records carry framework="deepeval_custom" for those 5 business metrics
+            rec0_fw = {m["name"]: m["framework"] for m in report["records"][0]["agentic_metrics"]}
+            self.assertEqual(rec0_fw["task_completion"], "deepeval_custom")
+            self.assertEqual(rec0_fw["slot_coverage"], "deepeval_custom")
+            self.assertEqual(rec0_fw["citation_validity"], "deepeval_custom")
+            self.assertEqual(rec0_fw["conflict_and_clarification"], "deepeval_custom")
+            self.assertEqual(rec0_fw["termination_reason"], "deepeval_custom")
+
+    def test_deepeval_exception_isolation_and_missing_dependency_compat(self) -> None:
+        import rag_eval.adapters.deepeval_adapter as da
+        import rag_eval.runner as runner_mod
+        from rag_eval.adapters.deepeval_adapter import build_deepeval_custom_metric, evaluate_with_deepeval_live
+
+        # 1) Exception isolation inside DeepEval does not abort other samples/metrics
+        budget = BudgetController(BudgetConfig(max_requests=50, max_total_tokens=100_000), mode="live")
+        recs = [
+            {"case_id": "ec-ok", "cache_key": "k-ok", "question": "Q1", "answer": "A1"},
+            {"case_id": "ec-boom", "cache_key": "k-boom", "question": "Q2", "answer": "A2"},
+        ]
+        def _flaky_de(metric_name: str, rec: dict):
+            if metric_name == "task_completion_custom" and rec["case_id"] == "ec-boom":
+                raise ValueError("simulated custom metric crash")
+            return 1.0, 0
+
+        res = evaluate_with_deepeval_live(recs, {}, budget, mode="live", scorer_override=_flaky_de)
+        self.assertEqual(res["status"], "completed")
+        tc_m = res["metrics"]["task_completion_custom"]
+        self.assertEqual(tc_m["scored_count"], 1)
+        self.assertEqual(tc_m["failed_count"], 1)
+        self.assertEqual(tc_m["failed_cases"][0]["case_id"], "ec-boom")
+        self.assertEqual(res["metrics"]["citation_validity_custom"]["scored_count"], 2)
+
+        # 2) When deepeval is NOT installed: build raises ImportError, live run falls back cleanly to python_rule
+        cfg = json.loads((EVAL_ROOT / "configs" / "default.json").read_text(encoding="utf-8"))
+        models = json.loads((EVAL_ROOT / "configs" / "bailian_models.json").read_text(encoding="utf-8"))
+        cfg["allow_live"] = True
+
+        class _FakeClient:
+            def retrieve_debug(self, **kwargs):
+                return {"bm25Top": [], "vectorTop": [], "finalTop": [], "cacheHit": False}
+
+            def ask(self, **kwargs):
+                return {
+                    "answer": "测试回答[1]。", "evidenceLevel": "NORMAL",
+                    "citations": [{"docId": "doc-a", "chunkId": "c1", "snippet": "测试"}],
+                    "toolsCalled": ["retrieve"],
+                    "agentic": {"terminationReason": "all_slots_supported", "totalSlots": 1, "coveredSlots": 1, "retrievalsUsed": 1, "modelCalls": 1, "actualTokens": 100},
+                    "usage": {"promptTokens": 60, "completionTokens": 40, "totalTokens": 100, "modelCalls": 1},
+                    "timingsMs": {"retrieve": 50, "generate": 50, "verify": 5, "total": 105},
+                }
+
+        with tempfile.TemporaryDirectory() as td:
+            cfg["output_dir"] = str(Path(td) / "runs")
+            cfg["cache_dir"] = str(Path(td) / "cache")
+            with mock.patch.object(da, "DEEPEVAL_INSTALLED", False), \
+                 mock.patch.object(runner_mod, "is_deepeval_installed", return_value=False), \
+                 mock.patch.dict(os.environ, {"RAG_EVAL_ALLOW_LIVE": "true"}):
+                with self.assertRaises(ImportError):
+                    build_deepeval_custom_metric(
+                        "task_completion_custom",
+                        EvalCase("c1", "v1", "q", "cat", "easy", "r", [], [], "answer", [], "all_slots_supported"),
+                        {"answer": "a"},
+                    )
+                live_no_de = run_evaluation(
+                    config=cfg, models_cfg=models, mode="live", repo_root=REPO_ROOT,
+                    split="dev_debug", max_samples=1, run_id="no-de-live", allow_live_flag=True,
+                    skip_preflight=True, client_override=_FakeClient(),
+                    ragas_scorer_override=lambda m, r: (0.8, 100),
+                )
+                self.assertEqual(live_no_de["report"]["metadata"]["business_metrics_manager"], "python_rule")
+                self.assertEqual(live_no_de["report"]["deepeval"]["status"], "unavailable_missing_dependency")
+                self.assertEqual(live_no_de["report"]["python_rule_metrics"]["task_completion"]["scored_count"], 1)
+
+                # Offline mode continues working 100% with zero deepeval dependency
+                off_no_de = run_evaluation(
+                    config=cfg, models_cfg=models, mode="offline", repo_root=REPO_ROOT,
+                    split="dev_debug", max_samples=3, run_id="no-de-off",
+                )
+                self.assertEqual(off_no_de["report"]["metadata"]["business_metrics_manager"], "python_rule")
+                self.assertEqual(off_no_de["report"]["deepeval"]["status"], "skipped_in_non_live_mode")
+                self.assertEqual(off_no_de["report"]["counts"]["total_evaluated"], 3)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
