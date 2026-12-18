@@ -43,12 +43,19 @@ public class DocumentsController {
     @GetMapping
     Map<String, List<DocumentItem>> list(@RequestParam(required = false) String status,
                                         @RequestParam(required = false) String pipelineType,
+                                        @RequestParam(required = false) String reviewMode,
+                                        @RequestParam(required = false) String qualityStatus,
                                         @RequestParam(required = false) String q) {
         var state = ApiInput.optionalEnum(status, DocumentStatus::fromValue);
         var pipeline = ApiInput.optionalEnum(pipelineType, PipelineType::fromValue);
+        var mode = ApiInput.optionalEnum(reviewMode, ReviewMode::fromValue);
+        String qStatus = qualityStatus == null || qualityStatus.isBlank() ? null : qualityStatus.strip();
         String query = q == null ? "" : q.toLowerCase(Locale.ROOT);
         var items = repository.documents().stream().filter(doc -> (state == null || doc.status() == state)
-                && (pipeline == null || doc.pipelineType() == pipeline) && doc.name().toLowerCase(Locale.ROOT).contains(query))
+                && (pipeline == null || doc.pipelineType() == pipeline)
+                && (mode == null || doc.reviewMode() == mode)
+                && (qStatus == null || qStatus.equals(doc.qualityStatus()))
+                && doc.name().toLowerCase(Locale.ROOT).contains(query))
                 .sorted(Comparator.comparingLong(DocumentItem::createdAt).thenComparingInt(DocumentItem::version).reversed()).toList();
         return Map.of("items", items);
     }
@@ -58,12 +65,14 @@ public class DocumentsController {
     DocumentWorkbenchService.UploadResult upload(@RequestParam MultipartFile file,
                                                  @RequestParam(required = false) String pipelineType,
                                                  @RequestParam(required = false) String department,
-                                                 @RequestParam(required = false) String accessRoles) throws IOException {
+                                                 @RequestParam(required = false) String accessRoles,
+                                                 @RequestParam(required = false) String reviewMode) throws IOException {
         var pipeline = ApiInput.optionalEnum(pipelineType, PipelineType::fromValue);
+        var mode = ApiInput.optionalEnum(reviewMode, ReviewMode::fromValue);
         var access = new DocumentAccess(ApiInput.department(department), formRoles(accessRoles));
         try (var input = file.getInputStream()) {
             return documents.upload(file.getOriginalFilename() == null ? "" : file.getOriginalFilename(), input,
-                    file.getSize(), pipeline, access);
+                    file.getSize(), pipeline, access, mode);
         }
     }
 
@@ -89,7 +98,8 @@ public class DocumentsController {
     @PatchMapping("/{id}")
     DocumentWorkbenchService.AccessResult patch(@PathVariable String id, @RequestBody(required = false) JsonNode body) {
         var input = new ApiInput(body);
-        return documents.patchDocAccess(id, new DocumentAccess(input.department(), input.roles()));
+        var reviewMode = input.enumeration("reviewMode", ReviewMode::fromValue);
+        return documents.patchDocMetadata(id, new DocumentAccess(input.department(), input.roles()), reviewMode);
     }
 
     @DeleteMapping("/{id}")
@@ -124,8 +134,43 @@ public class DocumentsController {
     @PostMapping("/{id}/approve")
     @ResponseStatus(HttpStatus.ACCEPTED)
     Approval approve(@PathVariable String id, @RequestBody(required = false) JsonNode body) {
-        var approval = ingest.approve(id, !Boolean.FALSE.equals(new ApiInput(body).bool("autoIndex")));
+        var input = new ApiInput(body);
+        var approval = ingest.approve(id, !Boolean.FALSE.equals(input.bool("autoIndex")),
+                input.integer("expectedVersion", 1, Integer.MAX_VALUE), input.text("operator"));
         return new Approval(approval.document(), approval.jobId());
+    }
+
+    @PostMapping("/{id}/rechunk")
+    IngestPipelineService.RechunkResult rechunk(@PathVariable String id, @RequestBody(required = false) JsonNode body) {
+        var input = new ApiInput(body);
+        Integer parent = input.integer("parentTarget", 1, 10_000);
+        Integer child = input.integer("childTarget", 1, 3_000);
+        if (parent != null && child != null && child > parent) throw ApiInput.invalid();
+        var options = new ParseRequest(input.enumeration("pipelineType", PipelineType::fromValue),
+                null, null, parent, child, input.number("overlap", 0, .9));
+        return ingest.rechunk(id, options, Boolean.TRUE.equals(input.bool("forceOverwrite")));
+    }
+
+    @GetMapping("/{id}/layout")
+    Map<String, Object> layout(@PathVariable String id) throws IOException {
+        return Map.of("layout", ingest.layoutSnapshot(id));
+    }
+
+    @GetMapping("/{id}/quality")
+    Map<String, Object> quality(@PathVariable String id) {
+        return Map.of("quality", ingest.qualityReport(id));
+    }
+
+    @PostMapping("/{id}/quality/recheck")
+    Map<String, Object> recheckQuality(@PathVariable String id) {
+        return Map.of("quality", ingest.recheckQuality(id));
+    }
+
+    @PostMapping("/{id}/quality/issues/{issueId}/ack")
+    Map<String, Object> acknowledgeIssue(@PathVariable String id, @PathVariable String issueId,
+                                         @RequestBody(required = false) JsonNode body) {
+        var input = new ApiInput(body);
+        return Map.of("quality", ingest.acknowledgeIssue(id, issueId, input.text("operator")));
     }
 
     @PostMapping("/{id}/reindex")

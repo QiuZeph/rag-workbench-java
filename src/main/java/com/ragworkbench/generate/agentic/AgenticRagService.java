@@ -1,0 +1,1385 @@
+package com.ragworkbench.generate.agentic;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import com.ragworkbench.config.AgenticProperties;
+import com.ragworkbench.config.RagProperties;
+import com.ragworkbench.contract.*;
+import com.ragworkbench.error.RagException;
+import com.ragworkbench.generate.AnswerVerifier;
+import com.ragworkbench.generate.ChatService;
+import com.ragworkbench.generate.CitationParser;
+import com.ragworkbench.generate.agentic.AgenticModels.*;
+import com.ragworkbench.provider.*;
+import com.ragworkbench.provider.LlmCompletionRequest.Message;
+import com.ragworkbench.provider.LlmCompletionRequest.Tier;
+import com.ragworkbench.retrieve.HybridRetrievalService;
+import com.ragworkbench.retrieve.QueryRouter;
+import com.ragworkbench.retrieve.RetrievalOptions;
+import com.ragworkbench.shared.AccessPolicy;
+import com.ragworkbench.shared.TextUtils;
+import com.ragworkbench.storage.repo.Repository;
+import com.ragworkbench.storage.repo.SessionRecord.SourceDependency;
+import org.openapitools.jackson.nullable.JsonNullable;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.http.HttpStatus;
+import org.springframework.stereotype.Service;
+
+import java.io.IOException;
+import java.text.Normalizer;
+import java.util.*;
+import java.util.concurrent.*;
+import java.util.function.Consumer;
+import java.util.regex.Pattern;
+import java.util.stream.Collectors;
+
+@Service
+public class AgenticRagService {
+    private static final Logger LOG = LoggerFactory.getLogger(AgenticRagService.class);
+    private static final Pattern CLAUSE_SPLIT = Pattern.compile("[？?；;。]|(?<=\\S)(?:以及|并且|同时|另外)(?=\\S)|[，,](?=[^，,]{4,})");
+    private static final Pattern CODE_FENCE = Pattern.compile("(?s)^```(?:json)?\\s*(.*?)\\s*```$");
+    private static final Pattern NUMBER_PATTERN = Pattern.compile("\\d+(?:\\.\\d+)?%?");
+
+    private final AgenticProperties properties;
+    private final RagProperties ragProperties;
+    private final Repository repository;
+    private final HybridRetrievalService retrieval;
+    private final ModelGateway gateway;
+    private final AnswerVerifier verifier;
+
+    public AgenticRagService(AgenticProperties properties, RagProperties ragProperties, Repository repository,
+                             HybridRetrievalService retrieval, ModelGateway gateway, AnswerVerifier verifier) {
+        this.properties = properties;
+        this.ragProperties = ragProperties;
+        this.repository = repository;
+        this.gateway = gateway;
+        this.retrieval = retrieval;
+        this.verifier = verifier;
+    }
+
+    public AgenticProperties properties() {
+        return properties;
+    }
+
+    public AgenticOutcome execute(String originalQuestion, String resolvedQuestion, RetrievalFilters effectiveFilters,
+                                  List<String> explicitDocIds, List<SourceDependency> retainedDependencies,
+                                  Boolean bypassCache, Boolean enableSemanticVerify, String historySummary,
+                                  boolean online, Consumer<ChatEvent> progressSink, CancellationToken outerCancel) {
+        long startNanos = System.nanoTime();
+        var cancel = new CancellationToken();
+        try (var link = outerCancel.onCancel(cancel::cancel); var interrupt = cancel.interruptCurrentThread()) {
+            var budget = new AgenticBudget(properties, cancel);
+            var state = new AgenticState(originalQuestion, resolvedQuestion, effectiveFilters, explicitDocIds, retainedDependencies);
+            var ruleRoute = QueryRouter.ruleRoute(resolvedQuestion);
+            var route = ruleRoute != null ? ruleRoute
+                    : new RouteDecision(RouteIntent.CONCEPT, false, ModelComplexity.PREMIUM, "深度思考模式");
+            state.route(route);
+            if (route.intent() == RouteIntent.CHITCHAT) {
+                var gates = new Verification.Gates(GateResult.SKIPPED, GateResult.SKIPPED, GateResult.SKIPPED, GateResult.SKIPPED);
+                var verification = new Verification(DegradeLevel.NORMAL, gates, null);
+                var summary = summary(state, budget);
+                var timings = new ChatEvent.TimingsMs(0, 0, 0, elapsedMs(startNanos));
+                return new AgenticOutcome(false, null, route, List.of(), EvidenceLevel.NORMAL, false, 0, 0, 0,
+                        List.of(), "你好！可以向我提问知识库中的资料。", List.of(), verification, summary, timings);
+            }
+
+            // Verify retained session dependencies upfront before doing any work.
+            verifyDependenciesAuthorized(state, cancel);
+
+            // Stage 1 & 2: Plan + Slot table
+            long planStart = System.nanoTime();
+            if (!runPlanAndSlots(state, budget, online, cancel)) {
+                emitStage(progressSink, state, "degraded", 0, "规划阶段不可用，已安全降级为基础检索模式。",
+                        state.degradeReason(), true);
+                state.traces().add(new StageTrace("degraded", 0, 0, 0, 0, elapsedMs(planStart), state.degradeReason()));
+                return new AgenticOutcome(true, state.degradeReason(), route, List.of(), EvidenceLevel.REFUSED, false,
+                        0, 0, 0, List.of(), "", List.of(), null, summary(state, budget),
+                        new ChatEvent.TimingsMs(0, 0, 0, elapsedMs(startNanos)));
+            }
+            recordStage(progressSink, state, "plan", 0, elapsedMs(planStart),
+                    state.clarificationNeeded() ? "需要补充澄清信息" : "已完成问题拆解与槽位规划",
+                    state.clarificationNeeded() ? "clarification_needed" : null);
+
+            if (state.clarificationNeeded()) {
+                return buildClarificationOutcome(state, budget, startNanos);
+            }
+
+            // Stage 3: Prefetch
+            long retrieveStart = System.nanoTime();
+            long prefetchStart = System.nanoTime();
+            runPrefetch(state, budget, bypassCache, online, cancel);
+            recordStage(progressSink, state, "prefetch", 0, elapsedMs(prefetchStart),
+                    "已完成首轮有界混合预检索", null);
+
+            // Iterative Research -> Draft -> SCA -> conditional Rewrite loop
+            for (int round = 1; round <= properties.maxRounds(); round++) {
+                cancel.throwIfCancelled();
+                state.round(round);
+                if (budget.isExhausted()) {
+                    state.terminationReason("budget_or_timeout");
+                    break;
+                }
+
+                // Stage 4: Research
+                long researchStart = System.nanoTime();
+                runResearchRound(state, budget, bypassCache, online, cancel);
+                recordStage(progressSink, state, "research", round, elapsedMs(researchStart),
+                        "已完成第 " + round + " 轮槽位调研与证据核验", null);
+
+                // Stage 5: Draft
+                long draftStart = System.nanoTime();
+                runDraft(state, budget, online, cancel);
+                recordStage(progressSink, state, "draft", round, elapsedMs(draftStart),
+                        "已生成内部结构化断言并校验授权证据", null);
+
+                // Stage 6: SCA
+                long scaStart = System.nanoTime();
+                runSca(state, budget, online, cancel);
+                boolean allCovered = allRequiredSupported(state);
+                recordStage(progressSink, state, "sca", round, elapsedMs(scaStart),
+                        allCovered ? "全部必需槽位已获充分支持" : "已评估槽位覆盖与证据冲突",
+                        allCovered ? "all_slots_supported" : null);
+
+                if (allCovered) {
+                    state.terminationReason("all_slots_supported");
+                    break;
+                }
+                if (round >= properties.maxRounds()) {
+                    state.terminationReason("max_rounds_reached");
+                    break;
+                }
+                if (!hasRewritableGap(state)) {
+                    state.terminationReason(state.conflictSlots() > 0 ? "conflict_detected" : "no_rewritable_gap");
+                    break;
+                }
+                if (budget.isExhausted()) {
+                    state.terminationReason("budget_or_timeout");
+                    break;
+                }
+
+                // Stage 7: Conditional Rewrite
+                long rewriteStart = System.nanoTime();
+                boolean added = runRewrite(state, budget, bypassCache, online, cancel);
+                recordStage(progressSink, state, "rewrite", round, elapsedMs(rewriteStart),
+                        added ? "已针对缺口改写查询并补充新证据" : "改写未获得新增有效证据，停止迭代",
+                        added ? null : state.terminationReason());
+                if (!added) {
+                    break;
+                }
+            }
+            double retrieveTotalMs = elapsedMs(retrieveStart);
+
+            // Stage 8: Final Verified Answer
+            return runFinalAnswer(state, budget, enableSemanticVerify, historySummary, online,
+                    progressSink, cancel, startNanos, retrieveTotalMs);
+        } finally {
+            cancel.cancel();
+        }
+    }
+
+    private boolean runPlanAndSlots(AgenticState state, AgenticBudget budget, boolean online, CancellationToken cancel) {
+        String systemPrompt = """
+                你是电商知识库深度检索规划器。请将用户问题拆解为 1 至 %d 个子问题与对应需要核实的事实槽位（slots）。
+                规则：
+                1. 简单问题保留 1 个子问题与 1 个槽位即可；复合问题按独立事实点拆解，不得预设结论。
+                2. 保留原问题中的商品、日期、金额、数量、否定条件、版本和范围约束。
+                3. 若缺少影响回答的关键前提（如具体订单类型/地区/时间且知识库无法唯一确定），设置 needsClarification=true 并给出简洁 clarificationQuestion。
+                4. 严格返回 JSON：{
+                  "needsClarification": false,
+                  "clarificationQuestion": "",
+                  "subQuestions": [{"id": "q1", "question": "...", "constraints": ["..."]}],
+                  "slots": [{"slotId": "s1", "subQuestionId": "q1", "factQuestion": "...", "required": true, "queryHints": ["..."]}]
+                }""".formatted(properties.maxSubQuestions());
+
+        var messages = List.of(
+                new Message("system", systemPrompt),
+                new Message("user", ProviderHttp.json(Map.of("question", state.resolvedQuestion()))));
+        String mockJson = buildMockPlanJson(state.resolvedQuestion());
+
+        for (int attempt = 0; attempt < 2; attempt++) {
+            List<Message> callMessages = attempt == 0 ? messages : List.of(
+                    new Message("system", systemPrompt + "\n上一次输出不符合 JSON 规范，请严格修正字段名、数组非空与引用关系。"),
+                    new Message("user", ProviderHttp.json(Map.of("question", state.resolvedQuestion(), "repair", true))));
+            try {
+                String raw = invokeJsonModel(Tier.BALANCED, callMessages, 700, mockJson, budget, online, false, cancel);
+                if (raw == null) {
+                    state.markDegraded("plan_budget_exhausted");
+                    return false;
+                }
+                if (parseAndValidatePlan(raw, state)) {
+                    return true;
+                }
+            } catch (RuntimeException error) {
+                rethrowNonDegradable(error, cancel);
+                if (attempt == 1) {
+                    LOG.warn("Agentic plan failed and degraded to basic mode: {}", error.getClass().getSimpleName());
+                    state.markDegraded("plan_failed");
+                    return false;
+                }
+            }
+        }
+        state.markDegraded("plan_invalid_output");
+        return false;
+    }
+
+    private boolean parseAndValidatePlan(String raw, AgenticState state) {
+        try {
+            JsonNode root = parseJsonLenient(raw);
+            if (root == null || !root.isObject()) return false;
+            boolean clarify = root.path("needsClarification").asBoolean(false);
+            String clarifyPrompt = root.path("clarificationQuestion").asText("").strip();
+            if (clarify) {
+                if (clarifyPrompt.isBlank() || clarifyPrompt.length() > 600) return false;
+                state.clarification(clarifyPrompt);
+                state.terminationReason("clarification_needed");
+                return true;
+            }
+            JsonNode subsNode = root.path("subQuestions");
+            JsonNode slotsNode = root.path("slots");
+            if (!subsNode.isArray() || subsNode.isEmpty() || subsNode.size() > properties.maxSubQuestions()) return false;
+            if (!slotsNode.isArray() || slotsNode.isEmpty() || slotsNode.size() > properties.maxSubQuestions()) return false;
+
+            var subs = new ArrayList<SubQuestion>();
+            var subIds = new HashSet<String>();
+            for (JsonNode node : subsNode) {
+                if (!node.isObject()) return false;
+                String id = node.path("id").asText("").strip();
+                String question = node.path("question").asText("").strip();
+                if (id.isEmpty() || id.length() > 32 || !subIds.add(id)) return false;
+                if (question.isEmpty() || question.length() > 500) return false;
+                var constraints = new ArrayList<String>();
+                if (node.path("constraints").isArray()) {
+                    for (JsonNode c : node.path("constraints")) {
+                        String text = c.asText("").strip();
+                        if (!text.isEmpty() && text.length() <= 120) constraints.add(text);
+                    }
+                }
+                subs.add(new SubQuestion(id, question, constraints));
+            }
+
+            var slots = new ArrayList<Slot>();
+            var slotIds = new HashSet<String>();
+            for (JsonNode node : slotsNode) {
+                if (!node.isObject()) return false;
+                String slotId = node.path("slotId").asText("").strip();
+                String subId = node.path("subQuestionId").asText("").strip();
+                String fact = node.path("factQuestion").asText("").strip();
+                boolean required = !node.has("required") || node.path("required").asBoolean(true);
+                if (slotId.isEmpty() || slotId.length() > 32 || !slotIds.add(slotId)) return false;
+                if (subId.isEmpty() || !subIds.contains(subId)) return false;
+                if (fact.isEmpty() || fact.length() > 500) return false;
+                var hints = new ArrayList<String>();
+                if (node.path("queryHints").isArray()) {
+                    for (JsonNode h : node.path("queryHints")) {
+                        String q = h.asText("").strip();
+                        if (!q.isEmpty() && q.length() <= 300) hints.add(q);
+                    }
+                }
+                if (hints.isEmpty()) hints.add(fact);
+                slots.add(new Slot(slotId, subId, fact, required, hints));
+            }
+
+            state.subQuestions().clear();
+            state.subQuestions().addAll(subs);
+            state.slots().clear();
+            state.slots().addAll(slots);
+            return true;
+        } catch (IOException e) {
+            return false;
+        }
+    }
+
+    private void runPrefetch(AgenticState state, AgenticBudget budget, Boolean bypassCache, boolean online, CancellationToken cancel) {
+        var planned = new LinkedHashMap<String, List<String>>(); // query -> slotIds
+        for (var slot : state.slots()) {
+            List<String> hints = slot.queryHints();
+            String first = hints.isEmpty() ? state.resolvedQuestion() : hints.getFirst();
+            planned.computeIfAbsent(first, k -> new ArrayList<>()).add(slot.slotId());
+        }
+        if (planned.isEmpty()) {
+            planned.put(state.resolvedQuestion(), List.of());
+        }
+
+        var tasks = new ArrayList<QueryTask>();
+        for (var entry : planned.entrySet()) {
+            tasks.add(new QueryTask(entry.getKey(), entry.getValue(), properties.prefetchTopK()));
+        }
+        var batch = executeRetrievalBatch(state, tasks, budget, bypassCache, online, cancel);
+        int perSlotQuota = Math.max(2, (int) Math.ceil((double) properties.prefetchTopK() / Math.max(1, state.slots().size())));
+        mergeBatchIntoPool(state, batch, perSlotQuota, cancel);
+    }
+
+    private void runResearchRound(AgenticState state, AgenticBudget budget, Boolean bypassCache, boolean online, CancellationToken cancel) {
+        // Re-verify existing evidence pool and purge any revoked/upgraded documents.
+        purgeUnauthorizedEvidence(state, cancel);
+        // First map already pooled authorized hits to slots so we reuse prefetch/previous round hits.
+        mapPooledEvidenceToSlots(state);
+
+        // Identify slots that still need targeted retrieval.
+        var tasks = new ArrayList<QueryTask>();
+        for (var slot : state.slots()) {
+            if (slot.status() == SlotStatus.SUPPORTED || slot.status() == SlotStatus.CONFLICT) continue;
+            if (!slot.evidenceIds().isEmpty() && state.round() == 1) continue;
+            for (String hint : slot.queryHints()) {
+                String norm = normalizeQuery(hint);
+                if (!norm.isEmpty() && !state.executedQueries().contains(norm)) {
+                    tasks.add(new QueryTask(hint, List.of(slot.slotId()), properties.researchTopK()));
+                    break;
+                }
+            }
+        }
+        if (tasks.isEmpty()) return;
+
+        var batch = executeRetrievalBatch(state, tasks, budget, bypassCache, online, cancel);
+        mergeBatchIntoPool(state, batch, properties.researchTopK(), cancel);
+        mapPooledEvidenceToSlots(state);
+    }
+
+    private void runDraft(AgenticState state, AgenticBudget budget, boolean online, CancellationToken cancel) {
+        purgeUnauthorizedEvidence(state, cancel);
+        state.claims().clear();
+        state.gaps().clear();
+        if (state.evidencePool().isEmpty()) {
+            for (var slot : state.slots()) {
+                if (slot.status() != SlotStatus.FAILED) {
+                    slot.status(SlotStatus.MISSING);
+                    state.gaps().add(new SlotGap(slot.slotId(), "当前授权证据池中未检索到与该槽位相关的原文。",
+                            GapKind.MISSING, slot.factQuestion()));
+                }
+            }
+            return;
+        }
+
+        var slotViews = state.slots().stream().map(s -> Map.of(
+                "slotId", s.slotId(),
+                "factQuestion", s.factQuestion(),
+                "required", s.required(),
+                "candidateEvidenceIds", List.copyOf(s.evidenceIds())
+        )).toList();
+        var evidenceViews = state.evidencePool().values().stream().map(e -> Map.of(
+                "evidenceId", e.evidenceId(),
+                "docId", e.hit().docId(),
+                "docName", e.hit().docName(),
+                "docVersion", Objects.requireNonNullElse(e.hit().docVersion(), 1),
+                "headingPath", e.hit().headingPath(),
+                "content", clip(e.content(), 700)
+        )).toList();
+
+        String systemPrompt = """
+                你是证据核验草稿生成器。请仅根据提供的授权证据为每个槽位生成内部结构化断言。
+                规则：
+                1. 每条断言必须绑定至少一个来自 evidence 列表中的真实 evidenceId，严禁编造或引用列表外 ID。
+                2. 若某槽位在证据中找不到依据，放入 gaps（kind="missing"）；若多条证据对同一槽位存在实质矛盾，放入 gaps（kind="conflict"）并同时保留引用双方证据的断言。
+                3. 严格返回 JSON：{
+                  "claims": [{"claimId":"c1","slotId":"s1","conclusion":"...","evidenceIds":["..."],"directEvidence":true}],
+                  "gaps": [{"slotId":"s2","reason":"...","kind":"missing","hint":"..."}]
+                }""";
+        var messages = List.of(
+                new Message("system", systemPrompt),
+                new Message("user", ProviderHttp.json(Map.of(
+                        "question", state.resolvedQuestion(),
+                        "slots", slotViews,
+                        "evidence", evidenceViews))));
+        String mockJson = buildMockDraftJson(state);
+
+        String raw = null;
+        try {
+            raw = invokeJsonModel(Tier.BALANCED, messages, 900, mockJson, budget, online, false, cancel);
+        } catch (RuntimeException error) {
+            rethrowNonDegradable(error, cancel);
+            LOG.warn("Agentic draft model call failed, falling back to deterministic claim extraction: {}", error.getClass().getSimpleName());
+        }
+
+        if (raw == null || !parseAndValidateDraft(raw, state)) {
+            parseAndValidateDraft(mockJson, state);
+        }
+    }
+
+    private boolean parseAndValidateDraft(String raw, AgenticState state) {
+        try {
+            JsonNode root = parseJsonLenient(raw);
+            if (root == null || !root.isObject()) return false;
+            var validSlotIds = state.slots().stream().map(Slot::slotId).collect(Collectors.toSet());
+            var authorizedIds = state.evidencePool().keySet();
+
+            var validatedClaims = new ArrayList<DraftClaim>();
+            var validatedGaps = new ArrayList<SlotGap>();
+            if (root.path("claims").isArray()) {
+                int idx = 1;
+                for (JsonNode node : root.path("claims")) {
+                    if (!node.isObject()) continue;
+                    String slotId = node.path("slotId").asText("").strip();
+                    String conclusion = node.path("conclusion").asText("").strip();
+                    if (!validSlotIds.contains(slotId) || conclusion.isEmpty()) continue;
+                    var validEvs = new ArrayList<String>();
+                    if (node.path("evidenceIds").isArray()) {
+                        for (JsonNode idNode : node.path("evidenceIds")) {
+                            String eid = idNode.asText("").strip();
+                            if (authorizedIds.contains(eid) && !validEvs.contains(eid)) {
+                                validEvs.add(eid);
+                            }
+                        }
+                    }
+                    if (validEvs.isEmpty()) {
+                        // Reject forged/unauthorized evidence references and record as gap.
+                        validatedGaps.add(new SlotGap(slotId, "模型引用的证据不在当前授权证据池中，已拒绝采信。",
+                                GapKind.MISSING, conclusion));
+                        continue;
+                    }
+                    String claimId = node.path("claimId").asText("").strip();
+                    if (claimId.isEmpty()) claimId = "c" + idx;
+                    idx++;
+                    boolean direct = !node.has("directEvidence") || node.path("directEvidence").asBoolean(true);
+                    validatedClaims.add(new DraftClaim(claimId, slotId, conclusion, validEvs, direct));
+                }
+            }
+
+            if (root.path("gaps").isArray()) {
+                for (JsonNode node : root.path("gaps")) {
+                    if (!node.isObject()) continue;
+                    String slotId = node.path("slotId").asText("").strip();
+                    if (!validSlotIds.contains(slotId)) continue;
+                    String reason = node.path("reason").asText("缺少充分证据。").strip();
+                    String kindText = node.path("kind").asText("missing").strip().toLowerCase(Locale.ROOT);
+                    GapKind kind = switch (kindText) {
+                        case "conflict" -> GapKind.CONFLICT;
+                        case "need_clarification", "clarification" -> GapKind.NEED_CLARIFICATION;
+                        case "failed" -> GapKind.FAILED;
+                        default -> GapKind.MISSING;
+                    };
+                    String hint = node.path("hint").asText("").strip();
+                    validatedGaps.add(new SlotGap(slotId, reason, kind, hint));
+                }
+            }
+
+            state.claims().clear();
+            state.claims().addAll(validatedClaims);
+            state.gaps().clear();
+            state.gaps().addAll(validatedGaps);
+            return true;
+        } catch (IOException e) {
+            return false;
+        }
+    }
+
+    private void runSca(AgenticState state, AgenticBudget budget, boolean online, CancellationToken cancel) {
+        purgeUnauthorizedEvidence(state, cancel);
+
+        // 1. Deterministic SCA per slot (never trust model self-reported sufficiency blindly).
+        var deterministic = new LinkedHashMap<String, SlotStatus>();
+        var slotReasons = new LinkedHashMap<String, String>();
+        var conflictSlotIds = state.gaps().stream()
+                .filter(g -> g.kind() == GapKind.CONFLICT)
+                .map(SlotGap::slotId)
+                .collect(Collectors.toSet());
+
+        for (var slot : state.slots()) {
+            var slotClaims = state.claims().stream()
+                    .filter(c -> c.slotId().equals(slot.slotId()))
+                    .filter(c -> !c.evidenceIds().isEmpty() && c.evidenceIds().stream().allMatch(state.evidencePool()::containsKey))
+                    .toList();
+
+            if (slotClaims.isEmpty()) {
+                deterministic.put(slot.slotId(), slot.status() == SlotStatus.FAILED ? SlotStatus.FAILED : SlotStatus.MISSING);
+                slotReasons.put(slot.slotId(), slot.status() == SlotStatus.FAILED ? "该槽位检索异常，未能确认证据。" : "尚无授权证据支持该槽位。");
+                continue;
+            }
+
+            // Verify actual lexical/n-gram support between claims and their cited authorized evidence.
+            var groundedClaims = slotClaims.stream()
+                    .filter(c -> c.evidenceIds().stream().anyMatch(eid -> isClaimSupportedByEvidence(c.conclusion(), state.evidencePool().get(eid))))
+                    .toList();
+
+            if (groundedClaims.isEmpty()) {
+                deterministic.put(slot.slotId(), SlotStatus.MISSING);
+                slotReasons.put(slot.slotId(), "草稿断言未通过原文证据支撑度校验。");
+                continue;
+            }
+
+            if (conflictSlotIds.contains(slot.slotId()) || hasDeterministicConflict(groundedClaims)) {
+                deterministic.put(slot.slotId(), SlotStatus.CONFLICT);
+                slotReasons.put(slot.slotId(), "不同授权来源对该槽位存在冲突表述。");
+            } else {
+                deterministic.put(slot.slotId(), SlotStatus.SUPPORTED);
+                slotReasons.put(slot.slotId(), "已获授权证据支持。");
+            }
+        }
+
+        // 2. Optional semantic SCA check via LLM when budget permits and there are claims to verify.
+        var semantic = new LinkedHashMap<String, SlotStatus>();
+        var semanticHints = new LinkedHashMap<String, String>();
+        if (!state.claims().isEmpty() && !budget.isExhausted()) {
+            var scaInput = Map.of(
+                    "question", state.resolvedQuestion(),
+                    "slots", state.slots().stream().map(s -> Map.of(
+                            "slotId", s.slotId(), "factQuestion", s.factQuestion(), "deterministic", deterministic.get(s.slotId()).name())).toList(),
+                    "claims", state.claims(),
+                    "evidence", state.evidencePool().values().stream().map(e -> Map.of(
+                            "evidenceId", e.evidenceId(), "docName", e.hit().docName(), "content", clip(e.content(), 500))).toList());
+            String systemPrompt = """
+                    你是充分性审查器（SCA）。请逐个槽位核验草稿断言是否被授权证据充分支持、是否满足原问题的所有条件约束、是否存在多来源冲突。
+                    严格返回 JSON：{"slots":[{"slotId":"s1","status":"supported|missing|conflict","reason":"...","rewriteHint":"..."}]}""";
+            String mockSca = buildMockScaJson(state, deterministic, slotReasons);
+            try {
+                String raw = invokeJsonModel(Tier.BALANCED, List.of(
+                        new Message("system", systemPrompt),
+                        new Message("user", ProviderHttp.json(scaInput))), 500, mockSca, budget, online, false, cancel);
+                if (raw != null) {
+                    JsonNode root = parseJsonLenient(raw);
+                    if (root != null && root.path("slots").isArray()) {
+                        for (JsonNode node : root.path("slots")) {
+                            String sid = node.path("slotId").asText("").strip();
+                            String st = node.path("status").asText("").strip().toLowerCase(Locale.ROOT);
+                            SlotStatus parsed = switch (st) {
+                                case "supported" -> SlotStatus.SUPPORTED;
+                                case "conflict" -> SlotStatus.CONFLICT;
+                                default -> SlotStatus.MISSING;
+                            };
+                            semantic.put(sid, parsed);
+                            String reason = node.path("reason").asText("").strip();
+                            if (!reason.isEmpty()) slotReasons.put(sid, reason);
+                            String hint = node.path("rewriteHint").asText("").strip();
+                            if (!hint.isEmpty()) semanticHints.put(sid, hint);
+                        }
+                    }
+                }
+            } catch (RuntimeException | IOException error) {
+                if (error instanceof RuntimeException re) rethrowNonDegradable(re, cancel);
+            }
+        }
+
+        // 3. Conservative combination: deterministic failure cannot be overridden by model self-report.
+        var nextGaps = new ArrayList<SlotGap>();
+        for (var slot : state.slots()) {
+            SlotStatus det = deterministic.getOrDefault(slot.slotId(), SlotStatus.MISSING);
+            SlotStatus sem = semantic.get(slot.slotId());
+            SlotStatus finalStatus;
+            if (det == SlotStatus.FAILED) {
+                finalStatus = SlotStatus.FAILED;
+            } else if (det == SlotStatus.CONFLICT || sem == SlotStatus.CONFLICT) {
+                finalStatus = SlotStatus.CONFLICT;
+            } else if (det == SlotStatus.SUPPORTED && (sem == null || sem == SlotStatus.SUPPORTED)) {
+                finalStatus = SlotStatus.SUPPORTED;
+            } else {
+                finalStatus = SlotStatus.MISSING;
+            }
+            slot.status(finalStatus);
+            slot.note(slotReasons.get(slot.slotId()));
+            if (finalStatus == SlotStatus.MISSING || finalStatus == SlotStatus.CONFLICT || finalStatus == SlotStatus.FAILED) {
+                GapKind kind = switch (finalStatus) {
+                    case CONFLICT -> GapKind.CONFLICT;
+                    case FAILED -> GapKind.FAILED;
+                    default -> GapKind.MISSING;
+                };
+                String hint = semanticHints.getOrDefault(slot.slotId(), slot.factQuestion());
+                nextGaps.add(new SlotGap(slot.slotId(), slotReasons.getOrDefault(slot.slotId(), "证据不足"), kind, hint));
+            }
+        }
+        state.gaps().clear();
+        state.gaps().addAll(nextGaps);
+    }
+
+    private boolean runRewrite(AgenticState state, AgenticBudget budget, Boolean bypassCache, boolean online, CancellationToken cancel) {
+        var missingGaps = state.gaps().stream()
+                .filter(g -> g.kind() == GapKind.MISSING || g.kind() == GapKind.FAILED)
+                .toList();
+        if (missingGaps.isEmpty()) {
+            state.terminationReason("no_rewritable_gap");
+            return false;
+        }
+
+        String systemPrompt = """
+                你是检索缺口改写器。针对仍缺证的槽位生成新的检索查询，必须保留原问题中的商品、日期、金额、否定等约束，避免重复已执行的查询。
+                严格返回 JSON：{"queries":[{"slotId":"s1","query":"..."}]}""";
+        var payload = Map.of(
+                "question", state.resolvedQuestion(),
+                "gaps", missingGaps,
+                "executedQueries", List.copyOf(state.executedQueries()),
+                "poolHeads", state.evidencePool().values().stream().limit(8).map(e -> clip(e.content(), 120)).toList());
+        String mockRewrite = buildMockRewriteJson(state, missingGaps);
+
+        var rewriteTasks = new ArrayList<QueryTask>();
+        try {
+            String raw = invokeJsonModel(Tier.FAST, List.of(
+                    new Message("system", systemPrompt),
+                    new Message("user", ProviderHttp.json(payload))), 400, mockRewrite, budget, online, false, cancel);
+            if (raw != null) {
+                JsonNode root = parseJsonLenient(raw);
+                if (root != null && root.path("queries").isArray()) {
+                    var validSlots = state.slots().stream().collect(Collectors.toMap(Slot::slotId, s -> s));
+                    var seenNew = new HashSet<String>();
+                    for (JsonNode node : root.path("queries")) {
+                        String sid = node.path("slotId").asText("").strip();
+                        String query = node.path("query").asText("").strip();
+                        String norm = normalizeQuery(query);
+                        if (!validSlots.containsKey(sid) || norm.isEmpty()
+                                || state.executedQueries().contains(norm) || !seenNew.add(norm)) {
+                            continue;
+                        }
+                        validSlots.get(sid).addQueryHint(query);
+                        rewriteTasks.add(new QueryTask(query, List.of(sid), properties.researchTopK()));
+                    }
+                }
+            }
+        } catch (RuntimeException | IOException error) {
+            if (error instanceof RuntimeException re) rethrowNonDegradable(re, cancel);
+        }
+
+        if (rewriteTasks.isEmpty()) {
+            state.terminationReason("duplicate_queries");
+            return false;
+        }
+
+        int beforePoolSize = state.evidencePool().size();
+        var batch = executeRetrievalBatch(state, rewriteTasks, budget, bypassCache, online, cancel);
+        int added = mergeBatchIntoPool(state, batch, properties.researchTopK(), cancel);
+        if (added == 0 && state.evidencePool().size() <= beforePoolSize) {
+            state.terminationReason("no_new_evidence");
+            return false;
+        }
+        return true;
+    }
+
+    private AgenticOutcome runFinalAnswer(AgenticState state, AgenticBudget budget, Boolean enableSemanticVerify,
+                                          String historySummary, boolean online, Consumer<ChatEvent> progressSink,
+                                          CancellationToken cancel, long startNanos, double retrieveTotalMs) {
+        long genStart = System.nanoTime();
+        purgeUnauthorizedEvidence(state, cancel);
+        verifyDependenciesAuthorized(state, cancel);
+
+        // Select ONLY surviving authorized evidence referenced by validated claims (or conflict claims).
+        var survivingClaims = state.claims().stream()
+                .filter(c -> !c.evidenceIds().isEmpty() && c.evidenceIds().stream().allMatch(state.evidencePool()::containsKey))
+                .toList();
+
+        var orderedSourceIds = new LinkedHashSet<String>();
+        for (var claim : survivingClaims) {
+            orderedSourceIds.addAll(claim.evidenceIds());
+        }
+        if (orderedSourceIds.isEmpty()) {
+            // If no claim survived validation, refuse cleanly rather than fabricating from unverified pool.
+            var gates = new Verification.Gates(GateResult.FAIL, GateResult.SKIPPED, GateResult.SKIPPED, GateResult.SKIPPED);
+            String notice = state.failedSlots() > 0
+                    ? "部分检索环节出现异常且未获得可核实证据，无法给出可靠结论。"
+                    : AnswerVerifier.REFUSAL;
+            var verification = new Verification(DegradeLevel.REFUSED, gates, notice);
+            recordStage(progressSink, state, "answer", state.round(), elapsedMs(genStart),
+                    "无充分授权证据，已执行拒答", state.terminationReason());
+            return new AgenticOutcome(false, null, state.route(), List.copyOf(state.termHits()),
+                    EvidenceLevel.REFUSED, state.relaxPass(), state.bm25Count(), state.vectorCount(), state.hydeCount(),
+                    List.of(), AnswerVerifier.REFUSAL, List.of(), verification, summary(state, budget),
+                    new ChatEvent.TimingsMs(retrieveTotalMs, 0, elapsedMs(genStart), elapsedMs(startNanos)));
+        }
+
+        var finalSources = new ArrayList<RetrieveHit>();
+        var idToIndex = new LinkedHashMap<String, Integer>();
+        int idx = 1;
+        for (String eid : orderedSourceIds) {
+            var entry = state.evidencePool().get(eid);
+            if (entry == null) continue;
+            var hit = entry.hit();
+            var fullHit = entry.content().equals(hit.snippet()) ? hit
+                    : new RetrieveHit(hit.chunkId(), hit.docId(), hit.docName(), hit.docVersion(),
+                    hit.kind(), entry.content(), hit.parentContent(), hit.positions(), hit.headingPath(), hit.scores());
+            finalSources.add(fullHit);
+            idToIndex.put(eid, idx++);
+        }
+
+        // Compose final answer consuming ONLY verified claims + their indexed visible sources.
+        String prompt = buildVerifiedAnswerPrompt(state, survivingClaims, finalSources, idToIndex, historySummary);
+        String mockAnswer = buildMockVerifiedAnswer(state, survivingClaims, idToIndex);
+        String rawAnswer = mockAnswer;
+        var messages = List.of(
+                new Message("system", "你是严谨的企业知识库问答助手。只能基于已核实断言和对应编号原文作答，每个事实结论句末必须用 [n] 标注对应引用编号。缺失项须明确说明未找到证据，冲突项须同时列出各方可见依据及引用，严禁编造。"),
+                new Message("user", prompt));
+
+        if (budget.tryReserveModel(messages, 900, true)) {
+            long est = AgenticBudget.estimatePromptTokens(messages) + 900L;
+            try {
+                var result = gateway.completeDetailed(new GatewayRequest(Tier.PREMIUM, messages, false, 900,
+                        mockAnswer, null, online, budget.boundedTimeoutMs(25_000)), cancel);
+                budget.reconcileActual(est, result.promptTokens() + result.completionTokens());
+                if (result.text() != null && !result.text().isBlank()) {
+                    rawAnswer = result.text();
+                }
+            } catch (RuntimeException error) {
+                rethrowNonDegradable(error, cancel);
+                LOG.warn("Agentic answer generation failed, falling back to verified claim synthesis");
+            }
+        }
+        double generateMs = elapsedMs(genStart);
+
+        long verifyStart = System.nanoTime();
+        // Final pre-emission ACL/version verification.
+        verifySourcesAndDependencies(finalSources, state, cancel);
+
+        var parsed = CitationParser.parseCitations(rawAnswer, finalSources.size());
+        var sentences = parsed.sentences();
+        if (sentences.isEmpty()) {
+            // Fallback to strictly grounded deterministic synthesis if model dropped all citations.
+            parsed = CitationParser.parseCitations(mockAnswer, finalSources.size());
+            sentences = parsed.sentences();
+        }
+
+        boolean runG4 = enableSemanticVerify != null ? enableSemanticVerify : ragProperties.semanticVerify();
+        var semantic = runG4
+                ? ChatService.semanticVerify(sentences, finalSources, gateway, cancel)
+                : new ChatService.SemanticResult(sentences, GateResult.SKIPPED);
+
+        var level = verifier.evidenceLevel(finalSources, ragProperties.evidence());
+        if (level == EvidenceLevel.REFUSED) {
+            // Deep mode already verified explicit claim grounding on authorized sources; keep WEAK rather than falsely refusing verified claims.
+            level = EvidenceLevel.WEAK;
+        }
+        var verified = AnswerVerifier.verifyAnswer(semantic.sentences(), finalSources, level, semantic.gate(),
+                imageUrls(finalSources, cancel), parsed.invalidCitation() > 0 || parsed.unsupported());
+
+        String finalText = verified.answer();
+        String suffixNotice = buildGapNotice(state);
+        if (!suffixNotice.isEmpty()) {
+            if (finalText.isEmpty()) {
+                finalText = suffixNotice;
+            } else if (!finalText.contains("未能找到") && !finalText.contains("存在冲突") && !finalText.contains("部分")) {
+                finalText = finalText + "\n" + suffixNotice;
+            }
+        }
+        if (finalText.isEmpty()) {
+            finalText = "这项结论未能核实。";
+        }
+
+        Verification verification = adjustVerification(verified.verification(), state, suffixNotice);
+        verifySourcesAndDependencies(finalSources, state, cancel);
+        double verifyMs = elapsedMs(verifyStart);
+        recordStage(progressSink, state, "answer", state.round(), verifyMs + generateMs,
+                "已生成并核验最终引用回答", state.terminationReason());
+
+        return new AgenticOutcome(false, null, state.route(), List.copyOf(state.termHits()),
+                level, state.relaxPass(), state.bm25Count(), state.vectorCount(), state.hydeCount(),
+                finalSources, finalText, verified.items(), verification, summary(state, budget),
+                new ChatEvent.TimingsMs(retrieveTotalMs, generateMs, verifyMs, elapsedMs(startNanos)));
+    }
+
+    private AgenticOutcome buildClarificationOutcome(AgenticState state, AgenticBudget budget, long startNanos) {
+        var gates = new Verification.Gates(GateResult.SKIPPED, GateResult.SKIPPED, GateResult.SKIPPED, GateResult.SKIPPED);
+        var verification = new Verification(DegradeLevel.PARTIAL_UNVERIFIED, gates, "需要用户补充前提条件后再继续检索。");
+        return new AgenticOutcome(false, null, state.route(), List.of(), EvidenceLevel.NORMAL, false, 0, 0, 0,
+                List.of(), state.clarificationPrompt(), List.of(), verification, summary(state, budget),
+                new ChatEvent.TimingsMs(0, 0, 0, elapsedMs(startNanos)));
+    }
+
+    private record QueryTask(String query, List<String> slotIds, int topK) {}
+    private record QueryOutcome(QueryTask task, RetrieveDebugResult result, boolean cached, RuntimeException failure) {}
+
+    private List<QueryOutcome> executeRetrievalBatch(AgenticState state, List<QueryTask> tasks,
+                                                     AgenticBudget budget, Boolean bypassCache,
+                                                     boolean online, CancellationToken cancel) {
+        if (tasks.isEmpty()) return List.of();
+        var results = new ArrayList<QueryOutcome>(tasks.size());
+        var toExecute = new ArrayList<QueryTask>();
+        var seenInBatch = new HashSet<String>();
+
+        for (var task : tasks) {
+            String norm = normalizeQuery(task.query());
+            if (norm.isEmpty()) continue;
+            if (state.queryResultCache().containsKey(norm)) {
+                var cachedHits = state.queryResultCache().get(norm);
+                results.add(new QueryOutcome(task, syntheticDebug(task.query(), cachedHits), true, null));
+                continue;
+            }
+            if (!seenInBatch.add(norm)) continue;
+            if (!budget.tryReserveRetrieval()) {
+                state.terminationReason("retrieval_budget_exhausted");
+                break;
+            }
+            state.executedQueries().add(norm);
+            toExecute.add(task);
+        }
+
+        if (toExecute.isEmpty()) return results;
+
+        var semaphore = new Semaphore(properties.maxConcurrency());
+        var futures = new ArrayList<CompletableFuture<QueryOutcome>>(toExecute.size());
+        for (var task : toExecute) {
+            var future = new CompletableFuture<QueryOutcome>();
+            Thread.ofVirtual().start(() -> {
+                boolean acquired = false;
+                try (var interrupt = cancel.interruptCurrentThread()) {
+                    cancel.throwIfCancelled();
+                    semaphore.acquire();
+                    acquired = true;
+                    cancel.throwIfCancelled();
+                    var outcome = executeSingleRetrievalWithRetry(state, task, budget, bypassCache, online, cancel);
+                    future.complete(outcome);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    future.completeExceptionally(new CancellationException("Agentic retrieval interrupted"));
+                } catch (Throwable error) {
+                    future.completeExceptionally(error);
+                } finally {
+                    if (acquired) semaphore.release();
+                }
+            });
+            futures.add(future);
+        }
+
+        for (int i = 0; i < futures.size(); i++) {
+            try {
+                long remaining = Math.max(1L, budget.remainingMs());
+                var outcome = futures.get(i).get(remaining, TimeUnit.MILLISECONDS);
+                results.add(outcome);
+            } catch (TimeoutException e) {
+                cancel.expire();
+                state.terminationReason("timeout");
+                futures.forEach(f -> f.cancel(true));
+                break;
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                cancel.cancel();
+                throw new CancellationException("Agentic retrieval interrupted");
+            } catch (ExecutionException e) {
+                if (e.getCause() instanceof RuntimeException re) {
+                    rethrowNonDegradable(re, cancel);
+                    results.add(new QueryOutcome(toExecute.get(i), null, false, re));
+                } else {
+                    results.add(new QueryOutcome(toExecute.get(i), null, false, new IllegalStateException(e.getCause())));
+                }
+            }
+        }
+        return results;
+    }
+
+    private QueryOutcome executeSingleRetrievalWithRetry(AgenticState state, QueryTask task, AgenticBudget budget,
+                                                         Boolean bypassCache, boolean online, CancellationToken cancel) {
+        int attempts = 0;
+        RuntimeException lastError = null;
+        while (attempts <= properties.maxTransientRetries()) {
+            cancel.throwIfCancelled();
+            if (budget.isExhausted()) break;
+            try {
+                var req = new RetrieveRequest(task.query(), state.explicitDocIds(), task.topK(),
+                        true, true, true, true,
+                        state.filters().accessRole(), state.filters().department(), state.filters().headingPath(),
+                        bypassCache);
+                var opts = new RetrievalOptions(null, false, false, false, null, false,
+                        null, null, false, true, null, online);
+                var result = retrieval.retrieve(req, opts, cancel);
+                return new QueryOutcome(task, result, false, null);
+            } catch (RuntimeException error) {
+                rethrowNonDegradable(error, cancel);
+                lastError = error;
+                if (!isTransient(error) || attempts >= properties.maxTransientRetries()) {
+                    return new QueryOutcome(task, null, false, error);
+                }
+                attempts++;
+                try {
+                    Thread.sleep(Math.min(150L * attempts, Math.max(1L, budget.remainingMs())));
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new CancellationException("Agentic retry interrupted");
+                }
+            }
+        }
+        return new QueryOutcome(task, null, false, lastError);
+    }
+
+    private int mergeBatchIntoPool(AgenticState state, List<QueryOutcome> batch, int perQueryQuota, CancellationToken cancel) {
+        var currentDocs = currentDocuments(cancel);
+        var slotMap = state.slots().stream().collect(Collectors.toMap(Slot::slotId, s -> s));
+        int addedCount = 0;
+
+        for (var outcome : batch) {
+            if (outcome.failure() != null || outcome.result() == null) {
+                for (String sid : outcome.task().slotIds()) {
+                    var slot = slotMap.get(sid);
+                    if (slot != null && slot.status() != SlotStatus.SUPPORTED) {
+                        slot.status(SlotStatus.FAILED);
+                        slot.note("子检索请求失败，未将该槽位误判为无证据。");
+                    }
+                }
+                continue;
+            }
+            var debug = outcome.result();
+            if (!outcome.cached()) {
+                state.addBm25Count(debug.bm25Top().size());
+                state.addVectorCount(debug.vectorTop().size());
+                if (debug.hydeTop() != null) state.addHydeCount(debug.hydeTop().size());
+                state.markRelaxPass(debug.relaxPass());
+                for (var term : debug.termHits()) {
+                    if (state.termHits().stream().noneMatch(t -> t.term().equals(term.term()))) {
+                        state.termHits().add(term);
+                    }
+                }
+            }
+
+            var verifiedHits = new ArrayList<RetrieveHit>();
+            for (var hit : debug.finalTop().stream().limit(perQueryQuota).toList()) {
+                var verified = verifyAndNormalizeHit(hit, currentDocs, state.filters(), state.explicitDocIds(), cancel);
+                if (verified == null) continue;
+                verifiedHits.add(verified.hit());
+                String eid = verified.evidenceId();
+                var existing = state.evidencePool().get(eid);
+                if (existing == null) {
+                    state.evidencePool().put(eid, verified);
+                    existing = verified;
+                    addedCount++;
+                }
+                existing.addSourceQuery(outcome.task().query());
+                for (String sid : outcome.task().slotIds()) {
+                    existing.addSlotId(sid);
+                    var slot = slotMap.get(sid);
+                    if (slot != null) {
+                        if (!slot.evidenceIds().contains(eid)) addedCount++;
+                        slot.addEvidenceId(eid);
+                        if (slot.status() == SlotStatus.FAILED) slot.status(SlotStatus.UNKNOWN);
+                    }
+                }
+            }
+            state.queryResultCache().put(normalizeQuery(outcome.task().query()), List.copyOf(verifiedHits));
+        }
+        return addedCount;
+    }
+
+    private EvidenceEntry verifyAndNormalizeHit(RetrieveHit hit, Map<String, DocumentItem> currentDocs,
+                                                RetrievalFilters filters, List<String> explicitDocIds,
+                                                CancellationToken cancel) {
+        if (hit == null || hit.docId() == null || hit.chunkId() == null) return null;
+        var doc = currentDocs.get(hit.docId());
+        Integer resolvedVersion = hit.docVersion();
+        if (doc == null) return null;
+        if (resolvedVersion == null) {
+            // Version missing in hit: verify authoritatively from repository.
+            resolvedVersion = doc.version();
+        }
+        if (!isAuthorized(doc, resolvedVersion, filters, explicitDocIds)) {
+            return null;
+        }
+        String fullContent = hit.snippet() == null ? "" : hit.snippet();
+        boolean maybeTruncated = fullContent.endsWith("...") || fullContent.endsWith("…")
+                || fullContent.length() >= properties.snippetFullLoadThreshold();
+        var repoChunk = repository.chunk(hit.chunkId()).filter(c -> hit.docId().equals(c.docId())).orElse(null);
+        if (repoChunk != null && (maybeTruncated || repoChunk.content().length() > fullContent.length())) {
+            cancel.throwIfCancelled();
+            // Re-verify authorization on authoritative chunk load.
+            var freshDoc = repository.document(hit.docId()).orElse(null);
+            if (!isAuthorized(freshDoc, resolvedVersion, filters, explicitDocIds)) {
+                return null;
+            }
+            fullContent = repoChunk.content();
+        }
+        var normalizedHit = Objects.equals(hit.docVersion(), resolvedVersion) && fullContent.equals(hit.snippet())
+                ? hit
+                : new RetrieveHit(hit.chunkId(), hit.docId(), hit.docName(), resolvedVersion, hit.kind(),
+                fullContent, hit.parentContent(), hit.positions(), hit.headingPath(), hit.scores());
+        String evidenceId = canonicalEvidenceId(hit.docId(), resolvedVersion, hit.chunkId());
+        return new EvidenceEntry(evidenceId, normalizedHit, fullContent);
+    }
+
+    private void mapPooledEvidenceToSlots(AgenticState state) {
+        for (var slot : state.slots()) {
+            for (var entry : state.evidencePool().values()) {
+                if (entry.slotIds().contains(slot.slotId())) {
+                    slot.addEvidenceId(entry.evidenceId());
+                    continue;
+                }
+                double overlap = RerankClient.termCoverage(slot.factQuestion(), entry.content());
+                if (overlap >= 0.25) {
+                    slot.addEvidenceId(entry.evidenceId());
+                    entry.addSlotId(slot.slotId());
+                }
+            }
+        }
+    }
+
+    private void purgeUnauthorizedEvidence(AgenticState state, CancellationToken cancel) {
+        if (state.evidencePool().isEmpty()) return;
+        var currentDocs = currentDocuments(cancel);
+        var revoked = new HashSet<String>();
+        for (var entry : state.evidencePool().values()) {
+            var hit = entry.hit();
+            var doc = currentDocs.get(hit.docId());
+            if (!isAuthorized(doc, hit.docVersion(), state.filters(), state.explicitDocIds())) {
+                revoked.add(entry.evidenceId());
+            }
+        }
+        if (revoked.isEmpty()) return;
+        revoked.forEach(state.evidencePool()::remove);
+        state.claims().removeIf(claim -> claim.evidenceIds().stream().anyMatch(revoked::contains));
+        for (var slot : state.slots()) {
+            slot.removeEvidenceIds(revoked);
+            if (slot.evidenceIds().isEmpty() && slot.status() == SlotStatus.SUPPORTED) {
+                slot.status(SlotStatus.UNKNOWN);
+            }
+        }
+    }
+
+    private void verifyDependenciesAuthorized(AgenticState state, CancellationToken cancel) {
+        if (state.retainedDependencies().isEmpty()) return;
+        var currentDocs = currentDocuments(cancel);
+        boolean valid = state.retainedDependencies().stream()
+                .allMatch(dep -> isAuthorized(currentDocs.get(dep.docId()), dep.version(), state.filters(), state.explicitDocIds()));
+        if (!valid) {
+            throw new RagException("RETRIEVAL_CORPUS_CHANGED", "检索期间文档权限或语料已更新，请重试。",
+                    HttpStatus.CONFLICT, true, Map.of());
+        }
+    }
+
+    private void verifySourcesAndDependencies(List<RetrieveHit> sources, AgenticState state, CancellationToken cancel) {
+        cancel.throwIfCancelled();
+        var currentDocs = currentDocuments(cancel);
+        boolean ok = sources.stream().allMatch(hit -> isAuthorized(currentDocs.get(hit.docId()), hit.docVersion(),
+                state.filters(), state.explicitDocIds()))
+                && state.retainedDependencies().stream().allMatch(dep -> isAuthorized(currentDocs.get(dep.docId()),
+                dep.version(), state.filters(), state.explicitDocIds()));
+        if (!ok) {
+            throw new RagException("RETRIEVAL_CORPUS_CHANGED", "检索期间文档权限或语料已更新，请重试。",
+                    HttpStatus.CONFLICT, true, Map.of());
+        }
+    }
+
+    private Map<String, DocumentItem> currentDocuments(CancellationToken cancel) {
+        cancel.throwIfCancelled();
+        var docs = repository.documents().stream().collect(Collectors.toMap(DocumentItem::id, d -> d));
+        cancel.throwIfCancelled();
+        return docs;
+    }
+
+    private static boolean isAuthorized(DocumentItem doc, Integer version, RetrievalFilters filters, List<String> explicitDocIds) {
+        return doc != null
+                && (doc.status() == DocumentStatus.INDEXED
+                || (doc.status() == DocumentStatus.ARCHIVED && explicitDocIds != null && explicitDocIds.contains(doc.id())))
+                && version != null && version == doc.version()
+                && AccessPolicy.permits(AccessPolicy.indexedAccess(doc), filters);
+    }
+
+    private String invokeJsonModel(Tier tier, List<Message> messages, int maxOutputTokens, String mockResponse,
+                                   AgenticBudget budget, boolean online, boolean forFinalAnswer, CancellationToken cancel) {
+        if (!budget.tryReserveModel(messages, maxOutputTokens, forFinalAnswer)) {
+            return null;
+        }
+        long estimated = AgenticBudget.estimatePromptTokens(messages) + maxOutputTokens;
+        var req = new GatewayRequest(tier, messages, true, maxOutputTokens, mockResponse, null, online,
+                budget.boundedTimeoutMs(20_000));
+        var result = gateway.completeDetailed(req, cancel);
+        budget.reconcileActual(estimated, result.promptTokens() + result.completionTokens());
+        return result.text();
+    }
+
+    private static boolean isClaimSupportedByEvidence(String claim, EvidenceEntry entry) {
+        if (entry == null || claim == null || claim.isBlank()) return false;
+        double ngram = AnswerVerifier.supportScore(claim, entry.content());
+        if (ngram >= 0.25) return true;
+        return RerankClient.termCoverage(claim, entry.content()) >= 0.35;
+    }
+
+    private static boolean hasDeterministicConflict(List<DraftClaim> claims) {
+        if (claims.size() < 2) return false;
+        var distinctEvidences = claims.stream().flatMap(c -> c.evidenceIds().stream()).collect(Collectors.toSet());
+        if (distinctEvidences.size() < 2) return false;
+        boolean hasPositive = false;
+        boolean hasNegative = false;
+        var numbers = new HashSet<String>();
+        for (var claim : claims) {
+            String text = claim.conclusion();
+            if (text.contains("不退") || text.contains("不支持") || text.contains("不可") || text.contains("禁止") || text.contains("拒绝")) {
+                hasNegative = true;
+            } else if (text.contains("可退") || text.contains("支持") || text.contains("允许") || text.contains("免费") || text.contains("承担")) {
+                hasPositive = true;
+            }
+            var m = NUMBER_PATTERN.matcher(text);
+            while (m.find()) numbers.add(m.group());
+        }
+        return hasPositive && hasNegative;
+    }
+
+    private static boolean allRequiredSupported(AgenticState state) {
+        return state.slots().stream().filter(Slot::required).allMatch(s -> s.status() == SlotStatus.SUPPORTED);
+    }
+
+    private static boolean hasRewritableGap(AgenticState state) {
+        return state.gaps().stream().anyMatch(g -> g.kind() == GapKind.MISSING || g.kind() == GapKind.FAILED);
+    }
+
+    private static Verification adjustVerification(Verification base, AgenticState state, String gapNotice) {
+        if (gapNotice.isEmpty()) return base;
+        var level = base.degradeLevel() == DegradeLevel.NORMAL ? DegradeLevel.PARTIAL_UNVERIFIED : base.degradeLevel();
+        String combined = base.notice() == null || base.notice().isBlank()
+                ? gapNotice : gapNotice + " " + base.notice();
+        return new Verification(level, base.gates(), combined);
+    }
+
+    private static String buildGapNotice(AgenticState state) {
+        var parts = new ArrayList<String>();
+        var missing = state.slots().stream().filter(s -> s.required() && (s.status() == SlotStatus.MISSING || s.status() == SlotStatus.UNKNOWN)).toList();
+        var conflicts = state.slots().stream().filter(s -> s.status() == SlotStatus.CONFLICT).toList();
+        var failed = state.slots().stream().filter(s -> s.status() == SlotStatus.FAILED).toList();
+        if (!missing.isEmpty()) {
+            parts.add("以下方面在当前授权文档中未能找到充分依据：" + missing.stream().map(Slot::factQuestion).collect(Collectors.joining("；")) + "。");
+        }
+        if (!conflicts.isEmpty()) {
+            parts.add("以下方面在不同来源中存在冲突表述，已并列呈现可见依据：" + conflicts.stream().map(Slot::factQuestion).collect(Collectors.joining("；")) + "。");
+        }
+        if (!failed.isEmpty()) {
+            parts.add("部分子查询执行异常未能核实：" + failed.stream().map(Slot::factQuestion).collect(Collectors.joining("；")) + "。");
+        }
+        return String.join(" ", parts);
+    }
+
+    private String buildVerifiedAnswerPrompt(AgenticState state, List<DraftClaim> claims,
+                                             List<RetrieveHit> sources, Map<String, Integer> idToIndex,
+                                             String historySummary) {
+        var sb = new StringBuilder();
+        sb.append("【用户问题】\n").append(state.resolvedQuestion()).append("\n\n");
+        if (historySummary != null && !historySummary.isBlank()) {
+            sb.append("【上轮对话摘要】\n").append(historySummary).append("\n\n");
+        }
+        sb.append("【已核实槽位与断言】\n");
+        for (var slot : state.slots()) {
+            sb.append("- 槽位 ").append(slot.slotId()).append("（").append(slot.status().name()).append("）：")
+                    .append(slot.factQuestion()).append("\n");
+            for (var claim : claims) {
+                if (!claim.slotId().equals(slot.slotId())) continue;
+                String refs = claim.evidenceIds().stream()
+                        .map(idToIndex::get)
+                        .filter(Objects::nonNull)
+                        .map(i -> "[" + i + "]")
+                        .collect(Collectors.joining());
+                sb.append("  * ").append(claim.conclusion()).append(refs).append("\n");
+            }
+        }
+        sb.append("\n【已核实可见原文】\n");
+        for (int i = 0; i < sources.size(); i++) {
+            var hit = sources.get(i);
+            sb.append("[").append(i + 1).append("] 《").append(hit.docName()).append("》v")
+                    .append(Objects.requireNonNullElse(hit.docVersion(), 1)).append("\n")
+                    .append(hit.snippet()).append("\n\n");
+        }
+        return sb.toString();
+    }
+
+    private String buildMockVerifiedAnswer(AgenticState state, List<DraftClaim> claims, Map<String, Integer> idToIndex) {
+        var sb = new StringBuilder();
+        for (var slot : state.slots()) {
+            var slotClaims = claims.stream().filter(c -> c.slotId().equals(slot.slotId())).toList();
+            if (slot.status() == SlotStatus.CONFLICT && !slotClaims.isEmpty()) {
+                sb.append("关于「").append(slot.factQuestion()).append("」存在不同来源表述：");
+                for (var c : slotClaims) {
+                    String refs = formatRefs(c.evidenceIds(), idToIndex);
+                    sb.append(cleanSentence(c.conclusion())).append(refs).append("；");
+                }
+                sb.append("\n");
+            } else if (!slotClaims.isEmpty()) {
+                var c = slotClaims.getFirst();
+                String refs = formatRefs(c.evidenceIds(), idToIndex);
+                sb.append(cleanSentence(c.conclusion())).append(refs).append("。");
+            }
+        }
+        return sb.toString().strip();
+    }
+
+    private static String formatRefs(List<String> evidenceIds, Map<String, Integer> idToIndex) {
+        return evidenceIds.stream()
+                .map(idToIndex::get)
+                .filter(Objects::nonNull)
+                .distinct()
+                .limit(4)
+                .map(i -> "[" + i + "]")
+                .collect(Collectors.joining());
+    }
+
+    private static String cleanSentence(String text) {
+        return text == null ? "" : text.strip().replaceAll("[。！？!?；;]+$", "");
+    }
+
+    private String buildMockPlanJson(String question) {
+        var parts = Arrays.stream(CLAUSE_SPLIT.split(question == null ? "" : question.strip()))
+                .map(String::strip)
+                .filter(s -> s.length() >= 3)
+                .distinct()
+                .limit(properties.maxSubQuestions())
+                .toList();
+        if (parts.isEmpty()) {
+            parts = List.of(question == null || question.isBlank() ? "核心问题" : question.strip());
+        }
+        var subs = new ArrayList<Map<String, Object>>();
+        var slots = new ArrayList<Map<String, Object>>();
+        for (int i = 0; i < parts.size(); i++) {
+            String qid = "q" + (i + 1);
+            String sid = "s" + (i + 1);
+            String part = parts.get(i);
+            subs.add(Map.of("id", qid, "question", part, "constraints", List.of()));
+            slots.add(Map.of("slotId", sid, "subQuestionId", qid, "factQuestion", part, "required", true, "queryHints", List.of(part)));
+        }
+        return ProviderHttp.json(Map.of(
+                "needsClarification", false,
+                "clarificationQuestion", "",
+                "subQuestions", subs,
+                "slots", slots));
+    }
+
+    private String buildMockDraftJson(AgenticState state) {
+        var claims = new ArrayList<Map<String, Object>>();
+        var gaps = new ArrayList<Map<String, Object>>();
+        int idx = 1;
+        for (var slot : state.slots()) {
+            var candidates = slot.evidenceIds().stream()
+                    .map(state.evidencePool()::get)
+                    .filter(Objects::nonNull)
+                    .sorted(Comparator.comparingDouble((EvidenceEntry e) -> RerankClient.termCoverage(slot.factQuestion(), e.content())).reversed())
+                    .toList();
+            if (candidates.isEmpty()) {
+                gaps.add(Map.of("slotId", slot.slotId(), "reason", "未检索到相关证据", "kind", "missing", "hint", slot.factQuestion()));
+                continue;
+            }
+            var best = candidates.getFirst();
+            double cov = RerankClient.termCoverage(slot.factQuestion(), best.content());
+            if (cov < 0.15 && best.hit().scores().finalScore() < 0.25) {
+                gaps.add(Map.of("slotId", slot.slotId(), "reason", "候选证据相关性不足", "kind", "missing", "hint", slot.factQuestion()));
+                continue;
+            }
+            String sentence = extractBestSentence(slot.factQuestion(), best.content());
+            claims.add(Map.of(
+                    "claimId", "c" + (idx++),
+                    "slotId", slot.slotId(),
+                    "conclusion", sentence,
+                    "evidenceIds", List.of(best.evidenceId()),
+                    "directEvidence", true));
+        }
+        return ProviderHttp.json(Map.of("claims", claims, "gaps", gaps));
+    }
+
+    private String buildMockScaJson(AgenticState state, Map<String, SlotStatus> deterministic, Map<String, String> reasons) {
+        var items = new ArrayList<Map<String, Object>>();
+        for (var slot : state.slots()) {
+            var st = deterministic.getOrDefault(slot.slotId(), SlotStatus.MISSING);
+            String label = switch (st) {
+                case SUPPORTED -> "supported";
+                case CONFLICT -> "conflict";
+                default -> "missing";
+            };
+            items.add(Map.of(
+                    "slotId", slot.slotId(),
+                    "status", label,
+                    "reason", reasons.getOrDefault(slot.slotId(), ""),
+                    "rewriteHint", slot.factQuestion()));
+        }
+        return ProviderHttp.json(Map.of("slots", items));
+    }
+
+    private String buildMockRewriteJson(AgenticState state, List<SlotGap> gaps) {
+        var queries = new ArrayList<Map<String, Object>>();
+        for (var gap : gaps) {
+            var tokens = TextUtils.tokenize(gap.rewriteHint() != null && !gap.rewriteHint().isBlank() ? gap.rewriteHint() : state.resolvedQuestion());
+            String rewritten = String.join(" ", tokens.stream().limit(6).toList()) + " 规则 说明";
+            String norm = normalizeQuery(rewritten);
+            if (!norm.isEmpty() && !state.executedQueries().contains(norm)) {
+                queries.add(Map.of("slotId", gap.slotId(), "query", rewritten.strip()));
+            }
+        }
+        return ProviderHttp.json(Map.of("queries", queries));
+    }
+
+    private static String extractBestSentence(String query, String content) {
+        return Arrays.stream(content.split("[。！？!?\\n]"))
+                .map(String::strip)
+                .filter(s -> !s.isEmpty())
+                .max(Comparator.comparingDouble(s -> RerankClient.termCoverage(query, s)))
+                .orElse(clip(content, 160));
+    }
+
+    private Map<String, JsonNullable<String>> imageUrls(List<RetrieveHit> sources, CancellationToken cancel) {
+        var images = new HashMap<String, JsonNullable<String>>();
+        for (var hit : sources) {
+            cancel.throwIfCancelled();
+            repository.chunk(hit.chunkId()).filter(c -> hit.docId().equals(c.docId()))
+                    .ifPresent(c -> images.put(hit.chunkId(), c.imageUrl()));
+        }
+        return images;
+    }
+
+    private static RetrieveDebugResult syntheticDebug(String query, List<RetrieveHit> hits) {
+        return new RetrieveDebugResult(query, query, List.of(), List.of(),
+                new RouteDecision(RouteIntent.CONCEPT, false, ModelComplexity.BALANCED, "复用本轮查询结果"),
+                JsonNullable.undefined(), false, false, List.of(), List.of(), List.of(), true, null,
+                hits, hits, new RetrieveTimingsMs(0, 0, 0, 0, 0, 0, 0, 0));
+    }
+
+    private static void recordStage(Consumer<ChatEvent> sink, AgenticState state, String stage, int round,
+                                    double durationMs, String message, String terminationReason) {
+        state.traces().add(new StageTrace(stage, round, state.slots().size(), state.coveredSlots(),
+                state.evidencePool().size(), durationMs, terminationReason));
+        emitStage(sink, state, stage, round, message, terminationReason, null);
+    }
+
+    private static void emitStage(Consumer<ChatEvent> sink, AgenticState state, String stage, int round,
+                                  String message, String terminationReason, Boolean degraded) {
+        if (sink == null) return;
+        sink.accept(new ChatEvent.Stage(stage, round, state.slots().size(), state.coveredSlots(),
+                state.evidencePool().size(), message, terminationReason, degraded));
+    }
+
+    private static AgenticSummary summary(AgenticState state, AgenticBudget budget) {
+        return new AgenticSummary(
+                ChatMode.DEEP.value(),
+                state.round(),
+                state.slots().size(),
+                state.coveredSlots(),
+                state.missingSlots(),
+                state.conflictSlots(),
+                state.failedSlots(),
+                state.evidencePool().size(),
+                budget.retrievalsUsed(),
+                budget.modelCalls(),
+                budget.estimatedTokens(),
+                budget.actualTokens(),
+                state.terminationReason(),
+                state.degradedToBasic(),
+                state.degradeReason(),
+                List.copyOf(state.traces()));
+    }
+
+    private static void rethrowNonDegradable(RuntimeException error, CancellationToken cancel) {
+        ModelGateway.rethrowControlFailure(error, cancel);
+        if (error instanceof RagException rag) {
+            String code = rag.detail().code();
+            if ("RETRIEVAL_CORPUS_CHANGED".equals(code) || "FORBIDDEN".equals(code)
+                    || "UNAUTHORIZED".equals(code) || "LLM_KEY_MISSING".equals(code)
+                    || rag.status() == HttpStatus.UNAUTHORIZED || rag.status() == HttpStatus.FORBIDDEN) {
+                throw rag;
+            }
+        }
+    }
+
+    private static boolean isTransient(RuntimeException error) {
+        if (error instanceof RagException rag) {
+            if (rag.status() == HttpStatus.UNAUTHORIZED || rag.status() == HttpStatus.FORBIDDEN) return false;
+            return rag.detail().retryable();
+        }
+        return false;
+    }
+
+    private static JsonNode parseJsonLenient(String raw) throws IOException {
+        if (raw == null) return null;
+        String trimmed = raw.strip();
+        var matcher = CODE_FENCE.matcher(trimmed);
+        if (matcher.matches()) trimmed = matcher.group(1).strip();
+        return ProviderHttp.read(trimmed);
+    }
+
+    public static String canonicalEvidenceId(String docId, int docVersion, String chunkId) {
+        return docId + ":v" + docVersion + ":" + chunkId;
+    }
+
+    private static String normalizeQuery(String query) {
+        if (query == null) return "";
+        return Normalizer.normalize(query, Normalizer.Form.NFKC).toLowerCase(Locale.ROOT).replaceAll("\\s+", " ").strip();
+    }
+
+    private static String clip(String text, int max) {
+        if (text == null) return "";
+        return text.length() <= max ? text : text.substring(0, max);
+    }
+
+    private static double elapsedMs(long startNanos) {
+        return (System.nanoTime() - startNanos) / 1_000_000.0;
+    }
+}

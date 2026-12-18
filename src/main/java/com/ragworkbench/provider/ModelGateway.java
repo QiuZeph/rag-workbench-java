@@ -46,14 +46,18 @@ public final class ModelGateway implements LlmTextClient {
     }
 
     public String complete(GatewayRequest request, CancellationToken cancel) {
+        return execute(request, null, cancel).text();
+    }
+
+    public ModelBackend.Result completeDetailed(GatewayRequest request, CancellationToken cancel) {
         return execute(request, null, cancel);
     }
 
     public String stream(GatewayRequest request, Consumer<String> onDelta, CancellationToken cancel) {
-        return execute(request, java.util.Objects.requireNonNull(onDelta), cancel);
+        return execute(request, java.util.Objects.requireNonNull(onDelta), cancel).text();
     }
 
-    private String execute(GatewayRequest request, Consumer<String> sink, CancellationToken cancel) {
+    private ModelBackend.Result execute(GatewayRequest request, Consumer<String> sink, CancellationToken cancel) {
         cancel.throwIfCancelled();
         boolean mock = properties.mode() == RagMode.MOCK;
         if (!mock) ProviderHttp.requireKey(properties.llm().key(), "LLM_KEY_MISSING", "未配置语言模型 API Key。");
@@ -101,7 +105,7 @@ public final class ModelGateway implements LlmTextClient {
                 count(tierTag, model, "success");
                 tokens(tierTag, model, "prompt", result.promptTokens());
                 tokens(tierTag, model, "completion", result.completionTokens());
-                return result.text();
+                return result;
             } catch (TimeoutException e) {
                 LOG.warn("Model invocation timed out tier={} model={} timeoutMs={}", tierTag, model,
                         request.timeoutMs() == null ? 60_000 : request.timeoutMs());

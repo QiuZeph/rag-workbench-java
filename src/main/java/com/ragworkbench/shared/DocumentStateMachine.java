@@ -13,13 +13,13 @@ import static com.ragworkbench.contract.DocumentStatus.*;
 public final class DocumentStateMachine {
     private static final Map<DocumentStatus, Set<DocumentStatus>> TRANSITIONS = Map.of(
             UPLOADED, Set.of(PARSING),
-            PARSING, Set.of(PARSED, REVIEWING, PARSE_FAILED),
+            PARSING, Set.of(PARSED, REVIEWING, APPROVED, PARSE_FAILED),
             PARSED, Set.of(PARSING, REVIEWING, APPROVED),
             REVIEWING, Set.of(PARSING, APPROVED, INDEXING),
             APPROVED, Set.of(PARSING, REVIEWING, INDEXING),
             INDEXING, Set.of(INDEXED, INDEX_FAILED),
-            INDEXED, Set.of(PARSING, REVIEWING, INDEXING, ARCHIVED),
-            ARCHIVED, Set.of(PARSING, REVIEWING, INDEXING),
+            INDEXED, Set.of(PARSING, REVIEWING, APPROVED, INDEXING, ARCHIVED),
+            ARCHIVED, Set.of(PARSING, REVIEWING, APPROVED, INDEXING),
             PARSE_FAILED, Set.of(PARSING),
             INDEX_FAILED, Set.of(PARSING, REVIEWING, APPROVED, INDEXING));
 
@@ -33,7 +33,9 @@ public final class DocumentStateMachine {
         validate(doc.status(), status);
         return new DocumentItem(doc.id(), doc.name(), doc.ext(), doc.bytes(), doc.sha256(), doc.version(), status,
                 doc.pipelineType(), doc.parser(), doc.chunker(), doc.pageCount(), doc.chunkCount(),
-                doc.needsReviewCount(), error, doc.department(), doc.accessRoles(), doc.createdAt(), at);
+                doc.needsReviewCount(), error, doc.department(), doc.accessRoles(), doc.createdAt(), at,
+                doc.reviewMode(), doc.qualityStatus(), doc.qualityIssueCount(), doc.approvalSource(),
+                doc.approvedBy(), doc.approvedAt(), doc.layoutSnapshotKey(), doc.qualityReportKey());
     }
 
     public static void validate(DocumentStatus from, DocumentStatus to) {

@@ -74,6 +74,10 @@ public final class Chunker {
         }
     }
 
+    /**
+     * Heuristic word/character-segment unit estimate based on {@link TextUtils#tokenize(String)}.
+     * Note: this is a deterministic local length estimate, NOT exact LLM model BPE token counting.
+     */
     public static int units(String text) { return Math.max(1, TextUtils.tokenize(text).size()); }
 
     public static List<Window> windows(String text, int limit, double overlap) {
@@ -99,7 +103,7 @@ public final class Chunker {
         }
     }
 
-    private static List<Slice> sectionSlices(List<ParsedBlock> blocks, ParseRequest options) {
+    private static List<Slice> sectionSlices(List<ParsedBlock> blocks, ParseRequest options, int tableMaxRows) {
         var result = new ArrayList<Slice>();
         var section = new ArrayList<ParsedBlock>();
         for (var block : blocks) {
@@ -107,6 +111,7 @@ public final class Chunker {
                 flushSection(section, options, result);
             }
             if (block.kind() == ChunkKind.TEXT) section.add(block);
+            else if (block.kind() == ChunkKind.TABLE) result.addAll(rowGroupTableSlices(block, tableMaxRows));
             else result.add(new Slice(List.of(block), block.text()));
         }
         flushSection(section, options, result);
@@ -149,14 +154,15 @@ public final class Chunker {
         return intervals.stream().filter(i -> i.to > from && i.from < to).map(Interval::block).toList();
     }
 
-    private static List<Slice> clauseSlices(List<ParsedBlock> blocks, ParseRequest options) {
+    private static List<Slice> clauseSlices(List<ParsedBlock> blocks, ParseRequest options, int tableMaxRows) {
         var result = new ArrayList<Slice>();
         var clauses = new ArrayList<Slice>();
         int parentTarget = options.parentTarget() == null ? 1000 : options.parentTarget();
         for (var block : blocks) {
             if (block.kind() != ChunkKind.TEXT) {
                 flushClauses(clauses, parentTarget, result);
-                result.add(new Slice(List.of(block), block.text()));
+                if (block.kind() == ChunkKind.TABLE) result.addAll(rowGroupTableSlices(block, tableMaxRows));
+                else result.add(new Slice(List.of(block), block.text()));
                 continue;
             }
             for (String raw : block.text().split("\\r?\\n")) {
@@ -214,7 +220,35 @@ public final class Chunker {
         section.clear();
     }
 
-    private static List<Slice> tableSlices(ParsedBlock block) {
+    private static List<Slice> rowGroupTableSlices(ParsedBlock block, int maxDataRows) {
+        var whole = new Slice(List.of(block), block.text());
+        if (block.kind() != ChunkKind.TABLE || block.rows().size() <= Math.max(2, maxDataRows) + 1) {
+            return List.of(whole);
+        }
+        var header = block.rows().getFirst();
+        if (block.rows().stream().anyMatch(r -> r.size() != header.size())) {
+            whole.review = true;
+            return List.of(whole);
+        }
+        var dataRows = block.rows().subList(1, block.rows().size());
+        var slices = new ArrayList<Slice>();
+        int step = Math.max(1, maxDataRows);
+        var m = block.meta();
+        for (int start = 0; start < dataRows.size(); start += step) {
+            int end = Math.min(dataRows.size(), start + step);
+            var group = new ArrayList<List<String>>(1 + (end - start));
+            group.add(header);
+            group.addAll(dataRows.subList(start, end));
+            var slice = new Slice(List.of(block), TableMerger.markdownTable(group));
+            slice.meta = new ChunkMeta(m.parser(), m.pipelineType(), m.clauseNo(), group.size(), m.tableSpanPages(),
+                    m.tableHeaderDeduped(), TableMerger.tableHtml(group), m.ocrFixed(), m.ocrDiffSummary(), m.lowConfidence(),
+                    m.sourceBlockIds(), m.qualityIssueCodes(), m.qualitySeverity(), m.sheetName(), start + 2, end + 1);
+            slices.add(slice);
+        }
+        return slices;
+    }
+
+    private static List<Slice> tableSlices(ParsedBlock block, int tableMaxRows) {
         var whole = new Slice(List.of(block), block.text());
         if (block.kind() != ChunkKind.TABLE || block.rows().isEmpty()) return List.of(whole);
         var header = block.rows().getFirst();
@@ -225,7 +259,8 @@ public final class Chunker {
         var carried = new String[header.size()];
         var slices = new ArrayList<Slice>();
         var kvRows = new ArrayList<String>();
-        for (var row : block.rows().subList(1, block.rows().size())) {
+        for (int rowIndex = 1; rowIndex < block.rows().size(); rowIndex++) {
+            var row = block.rows().get(rowIndex);
             var values = new ArrayList<String>(header.size());
             var pairs = new ArrayList<String>(header.size());
             for (int i = 0; i < header.size(); i++) {
@@ -244,11 +279,22 @@ public final class Chunker {
                 slice.embedText = kv;
                 var meta = block.meta();
                 slice.meta = new ChunkMeta(meta.parser(), meta.pipelineType(), meta.clauseNo(), 1, meta.tableSpanPages(),
-                        meta.tableHeaderDeduped(), TableMerger.tableHtml(body), meta.ocrFixed(), meta.ocrDiffSummary(), meta.lowConfidence());
+                        meta.tableHeaderDeduped(), TableMerger.tableHtml(body), meta.ocrFixed(), meta.ocrDiffSummary(), meta.lowConfidence(),
+                        meta.sourceBlockIds(), meta.qualityIssueCodes(), meta.qualitySeverity(), meta.sheetName(), rowIndex + 1, rowIndex + 1);
                 slices.add(slice);
             }
         }
         if (slices.isEmpty()) {
+            if (block.rows().size() > Math.max(2, tableMaxRows) + 1) {
+                var grouped = rowGroupTableSlices(block, tableMaxRows);
+                int step = Math.max(1, tableMaxRows);
+                for (int g = 0; g < grouped.size(); g++) {
+                    int from = g * step;
+                    int to = Math.min(kvRows.size(), from + step);
+                    grouped.get(g).embedText = String.join("\n", kvRows.subList(from, to));
+                }
+                return grouped;
+            }
             whole.embedText = String.join("\n", kvRows);
             return List.of(whole);
         }
@@ -287,17 +333,28 @@ public final class Chunker {
 
     public static List<ChunkItem> chunkBlocks(DocumentItem doc, List<ParsedBlock> all, ParseRequest options,
                                               List<ChunkItem> previous, Map<String, List<Integer>> sourcePages) {
+        return chunkBlocks(doc, all, options, previous, sourcePages, 20);
+    }
+
+    public static List<ChunkItem> chunkBlocks(DocumentItem doc, List<ParsedBlock> all, ParseRequest options,
+                                              List<ChunkItem> previous, Map<String, List<Integer>> sourcePages,
+                                              int tableMaxRows) {
         var blocks = all.stream().filter(b -> !b.text().isBlank() || !b.rows().isEmpty() || b.imageUrl() != null)
                 .map(b -> b.text().isEmpty() && !b.rows().isEmpty() ? b.withText(TableMerger.markdownTable(b.rows())) : b).toList();
         ParseRequest settings = options == null ? DEFAULTS : options;
         List<Slice> slices = switch (doc.pipelineType()) {
-            case GENERAL_SECTION -> sectionSlices(blocks, settings);
-            case POLICY_CLAUSE -> clauseSlices(blocks, settings);
-            case TABLE_KV -> blocks.stream().flatMap(b -> tableSlices(b).stream()).toList();
-            case SCAN_OCR -> blocks.stream().map(b -> {
+            case GENERAL_SECTION -> sectionSlices(blocks, settings, tableMaxRows);
+            case POLICY_CLAUSE -> clauseSlices(blocks, settings, tableMaxRows);
+            case TABLE_KV -> blocks.stream().flatMap(b -> tableSlices(b, tableMaxRows).stream()).toList();
+            case SCAN_OCR -> blocks.stream().flatMap(b -> {
+                if (b.kind() == ChunkKind.TABLE) {
+                    var grouped = rowGroupTableSlices(b, tableMaxRows);
+                    grouped.forEach(s -> s.review = true);
+                    return grouped.stream();
+                }
                 var slice = new Slice(List.of(b), b.text());
                 slice.review = true;
-                return slice;
+                return java.util.stream.Stream.of(slice);
             }).toList();
         };
         var old = new HashMap<String, ArrayDeque<ChunkItem>>();
@@ -340,8 +397,18 @@ public final class Chunker {
                 sourcePages.put(id, List.copyOf(pages));
             }
             var meta = slice.meta;
+            var sourceBlockIds = new java.util.LinkedHashSet<String>();
+            for (var src : slice.sources) {
+                if (src.meta() != null && src.meta().sourceBlockIds() != null && !src.meta().sourceBlockIds().isEmpty()) {
+                    sourceBlockIds.addAll(src.meta().sourceBlockIds());
+                } else if (src.id() != null && !src.id().isBlank()) {
+                    sourceBlockIds.add(src.id());
+                }
+            }
             var metadata = new ChunkMeta(doc.parser(), doc.pipelineType(), meta.clauseNo(), meta.tableRows(),
-                    meta.tableSpanPages(), meta.tableHeaderDeduped(), meta.tableHtml(), meta.ocrFixed(), meta.ocrDiffSummary(), meta.lowConfidence());
+                    meta.tableSpanPages(), meta.tableHeaderDeduped(), meta.tableHtml(), meta.ocrFixed(), meta.ocrDiffSummary(), meta.lowConfidence(),
+                    sourceBlockIds.isEmpty() ? null : List.copyOf(sourceBlockIds),
+                    meta.qualityIssueCodes(), meta.qualitySeverity(), meta.sheetName(), meta.rowStart(), meta.rowEnd());
             boolean same = prior != null && Objects.equals(prior.parentId(), parent) && prior.needsReview() == slice.review
                     && prior.positions().equals(positions) && Objects.equals(prior.meta(), metadata)
                     && prior.imageUrl().equals(image(slice.image));

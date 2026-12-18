@@ -173,12 +173,20 @@ public class IngestExecutionCoordinator {
                         .filter(doc -> workCommitted(doc, attempt.status())).isPresent()) {
                     current = attempt.status();
                 }
+                // If afterCommit chained an auto-index job for a committed PARSE job, the latest job has
+                // already atomically transitioned to the new INDEX job; do not overwrite it with PARSE DONE.
                 if (!isCurrent(current, submitted)) return null;
                 if (failure == null) {
                     cache.setJob(done(current));
                     return null;
                 }
                 if (current.retryCount() - submitted.retryCount() >= maxRetries) {
+                    if (submitted.type() == JobType.PARSE) {
+                        // Parse & APPROVED status are already durably committed in DB; mark PARSE DONE
+                        // so recovery sweep or manual retry can enqueue INDEX without losing parsed state.
+                        cache.setJob(done(current));
+                        return null;
+                    }
                     recordExhausted(job, current, repository.document(submitted.docId()).orElse(null),
                             failureReason(failure), finalizeLocally);
                     return null;
@@ -265,7 +273,8 @@ public class IngestExecutionCoordinator {
         if (status.state() != JobState.RUNNING) return false;
         return status.type() == JobType.INDEX
                 ? doc.status() == DocumentStatus.INDEXED || doc.status() == DocumentStatus.ARCHIVED
-                : doc.status() == DocumentStatus.PARSED || doc.status() == DocumentStatus.REVIEWING;
+                : doc.status() == DocumentStatus.PARSED || doc.status() == DocumentStatus.REVIEWING
+                || doc.status() == DocumentStatus.APPROVED;
     }
 
     // Call while holding the document lock, so recovery cannot overwrite a newer job.

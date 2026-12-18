@@ -30,20 +30,26 @@ final class IngestRecords {
     static DocumentItem withAccess(DocumentItem d, DocumentStatus status, DocumentAccess access, long updatedAt, String error) {
         return new DocumentItem(d.id(), d.name(), d.ext(), d.bytes(), d.sha256(), d.version(), status, d.pipelineType(),
                 d.parser(), d.chunker(), d.pageCount(), d.chunkCount(), d.needsReviewCount(), error,
-                access.department(), access.accessRoles(), d.createdAt(), updatedAt);
+                access.department(), access.accessRoles(), d.createdAt(), updatedAt,
+                d.reviewMode(), d.qualityStatus(), d.qualityIssueCount(), d.approvalSource(),
+                d.approvedBy(), d.approvedAt(), d.layoutSnapshotKey(), d.qualityReportKey());
     }
 
     static DocumentItem withParse(DocumentItem doc, PipelineType type, String parser, String chunker, Integer pages) {
         return new DocumentItem(doc.id(), doc.name(), doc.ext(), doc.bytes(), doc.sha256(), doc.version(), doc.status(),
                 type, parser, chunker, pages, doc.chunkCount(), doc.needsReviewCount(), doc.errorMsg(),
-                doc.department(), doc.accessRoles(), doc.createdAt(), doc.updatedAt());
+                doc.department(), doc.accessRoles(), doc.createdAt(), doc.updatedAt(),
+                doc.reviewMode(), doc.qualityStatus(), doc.qualityIssueCount(), doc.approvalSource(),
+                doc.approvedBy(), doc.approvedAt(), doc.layoutSnapshotKey(), doc.qualityReportKey());
     }
 
     static DocumentItem withCounts(DocumentItem doc, List<ChunkItem> chunks) {
         int reviewed = (int) chunks.stream().filter(ChunkItem::needsReview).count();
         return new DocumentItem(doc.id(), doc.name(), doc.ext(), doc.bytes(), doc.sha256(), doc.version(), doc.status(),
                 doc.pipelineType(), doc.parser(), doc.chunker(), doc.pageCount(), chunks.size(), reviewed, doc.errorMsg(),
-                doc.department(), doc.accessRoles(), doc.createdAt(), doc.updatedAt());
+                doc.department(), doc.accessRoles(), doc.createdAt(), doc.updatedAt(),
+                doc.reviewMode(), doc.qualityStatus(), doc.qualityIssueCount(), doc.approvalSource(),
+                doc.approvedBy(), doc.approvedAt(), doc.layoutSnapshotKey(), doc.qualityReportKey());
     }
 
     static ChunkEdit edit(ObjectMapper json, String id, String field, Object before, Object after, String reason) {

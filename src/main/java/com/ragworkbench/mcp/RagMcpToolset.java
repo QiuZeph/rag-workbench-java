@@ -4,6 +4,7 @@ import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.ragworkbench.api.ApiInput;
+import com.ragworkbench.contract.ChatMode;
 import com.ragworkbench.contract.ChunkPosition;
 import com.ragworkbench.contract.DocumentItem;
 import com.ragworkbench.contract.DocumentStatus;
@@ -77,6 +78,8 @@ public final class RagMcpToolset {
         var ask = retrievalSchema();
         ask.put("question", TEXT);
         ask.put("fastMode", BOOLEAN);
+        ask.put("mode", Map.of("type", "string", "enum", List.of("basic", "deep"),
+                "description", "问答模式：basic（默认基础检索）或 deep（Agentic 深度思考多轮查证）。"));
         tools = List.of(
                 tool("search_knowledge_base", "检索知识库并返回证据、定位坐标与相关性分数。", search, List.of("query"), this::search),
                 tool("list_documents", "列出知识库中的文档，默认仅包含已索引的文档。", list, List.of(), this::list),
@@ -209,12 +212,21 @@ public final class RagMcpToolset {
     private Object ask(ApiInput input, CancellationToken cancel) {
         var request = new AskRequest(input.requiredText("question"), input.bool("fastMode"), input.role(),
                 input.department(), input.ids("docIds", 0), input.headings(), input.integer("topK", 1, 50),
-                input.bool("bypassCache"));
+                input.bool("bypassCache"), input.enumeration("mode", ChatMode::fromValue));
         var answer = chat.ask(request, cancel);
         var citations = answer.citations().stream().map(item -> withPages(item, item.positions())).toList();
-        return Map.of("question", answer.question(), "answer", answer.answer(), "evidenceLevel", answer.evidenceLevel(),
-                "route", answer.route(), "cacheHit", answer.cacheHit(), "appliedFilters", filters(answer.appliedFilters()),
-                "citations", citations, "verification", answer.verification(), "timingsMs", answer.timingsMs());
+        var response = new LinkedHashMap<String, Object>();
+        response.put("question", answer.question());
+        response.put("answer", answer.answer());
+        response.put("evidenceLevel", answer.evidenceLevel());
+        response.put("route", answer.route());
+        response.put("cacheHit", answer.cacheHit());
+        response.put("appliedFilters", filters(answer.appliedFilters()));
+        response.put("citations", citations);
+        response.put("verification", answer.verification());
+        response.put("timingsMs", answer.timingsMs());
+        if (answer.agentic() != null) response.put("agentic", answer.agentic());
+        return response;
     }
 
     private ObjectNode filters(RetrievalFilters filters) {

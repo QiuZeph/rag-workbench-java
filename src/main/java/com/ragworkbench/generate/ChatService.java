@@ -1,9 +1,13 @@
 package com.ragworkbench.generate;
 
+import com.fasterxml.jackson.annotation.JsonInclude;
+import com.ragworkbench.config.AgenticProperties;
 import com.ragworkbench.config.RagProperties;
 import com.ragworkbench.contract.*;
 import com.ragworkbench.error.RagException;
 import com.ragworkbench.generate.CitationParser.CitedSentence;
+import com.ragworkbench.generate.agentic.AgenticModels.AgenticSummary;
+import com.ragworkbench.generate.agentic.AgenticRagService;
 import com.ragworkbench.provider.*;
 import com.ragworkbench.provider.LlmCompletionRequest.Message;
 import com.ragworkbench.provider.LlmCompletionRequest.Tier;
@@ -15,6 +19,7 @@ import com.ragworkbench.storage.repo.Repository;
 import com.ragworkbench.storage.repo.SessionRecord;
 import com.ragworkbench.storage.repo.SessionRecord.SourceDependency;
 import org.openapitools.jackson.nullable.JsonNullable;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 
@@ -39,7 +44,14 @@ public class ChatService {
     public record SemanticResult(List<CitedSentence> sentences, GateResult gate) {}
     public record AskResult(String question, String answer, EvidenceLevel evidenceLevel, RouteDecision route,
                             boolean cacheHit, RetrievalFilters appliedFilters, List<CitationItem> citations,
-                            Verification verification, ChatEvent.TimingsMs timingsMs) {}
+                            Verification verification, ChatEvent.TimingsMs timingsMs,
+                            @JsonInclude(JsonInclude.Include.NON_NULL) AgenticSummary agentic) {
+        public AskResult(String question, String answer, EvidenceLevel evidenceLevel, RouteDecision route,
+                         boolean cacheHit, RetrievalFilters appliedFilters, List<CitationItem> citations,
+                         Verification verification, ChatEvent.TimingsMs timingsMs) {
+            this(question, answer, evidenceLevel, route, cacheHit, appliedFilters, citations, verification, timingsMs, null);
+        }
+    }
     public record EvaluationAnswer(EvidenceLevel level, String answer, int citations, Verification verification) {}
 
     private final RagProperties properties;
@@ -48,15 +60,40 @@ public class ChatService {
     private final ModelGateway gateway;
     private final DistributedLock lock;
     private final AnswerVerifier verifier;
+    private final AgenticRagService agentic;
 
     public ChatService(RagProperties properties, Repository repository, HybridRetrievalService retrieval,
                        ModelGateway gateway, DistributedLock lock, AnswerVerifier verifier) {
+        this(properties, repository, retrieval, gateway, lock, verifier,
+                new AgenticRagService(AgenticProperties.defaults(), properties, repository, retrieval, gateway, verifier));
+    }
+
+    @Autowired
+    public ChatService(RagProperties properties, Repository repository, HybridRetrievalService retrieval,
+                       ModelGateway gateway, DistributedLock lock, AnswerVerifier verifier,
+                       AgenticRagService agentic) {
         this.properties = properties;
         this.repository = repository;
         this.retrieval = retrieval;
         this.gateway = gateway;
         this.lock = lock;
         this.verifier = verifier;
+        this.agentic = agentic;
+    }
+
+    public ChatMode validateMode(ChatMode mode, Boolean fastMode) {
+        ChatMode resolved = mode == null ? ChatMode.BASIC : mode;
+        if (resolved == ChatMode.DEEP) {
+            if (Boolean.TRUE.equals(fastMode)) {
+                throw new RagException("INVALID_REQUEST", "深度思考模式与 fastMode=true 冲突，不能同时启用。",
+                        HttpStatus.BAD_REQUEST, false, Map.of());
+            }
+            if (!agentic.properties().enabled()) {
+                throw new RagException("DEEP_MODE_DISABLED", "当前环境未启用深度思考模式（rag.agentic.enabled=false）。",
+                        HttpStatus.BAD_REQUEST, false, Map.of());
+            }
+        }
+        return resolved;
     }
 
     public CreatedSession createSession(String title, List<String> docIds) {
@@ -276,6 +313,52 @@ public class ChatService {
         }
         var retainedDependencies = historyValid ? historical : List.<SourceDependency>of();
         var state = SessionStateResolver.resolveState(previous, request, gateway, cancel, null, true, sessionFilters);
+        ChatMode effectiveMode = validateMode(request.mode(), request.fastMode());
+        String degradeNotice = null;
+        if (effectiveMode == ChatMode.DEEP) {
+            String history = SessionStateResolver.previousSummary(previous);
+            var outcome = agentic.execute(request.question(), state.resolvedQuery(), filters, state.filters().docIds(),
+                    retainedDependencies, request.bypassCache(), request.enableSemanticVerify(), history, true, emit, cancel);
+            if (!outcome.degradedToBasic()) {
+                timings.retrieve = outcome.timingsMs().retrieve();
+                timings.generate = outcome.timingsMs().generate();
+                timings.verify = outcome.timingsMs().verify();
+                verifySourcesAuthorized(outcome.sources(), filters, explicitDocIds, cancel, retainedDependencies);
+                emit.accept(new ChatEvent.Meta(outcome.route(), state.resolvedQuery(), outcome.termHits(),
+                        JsonNullable.undefined(), null, false, filters));
+                verifySourcesAuthorized(outcome.sources(), filters, explicitDocIds, cancel, retainedDependencies);
+                emit.accept(new ChatEvent.Retrieval(outcome.evidenceLevel(), outcome.relaxPass(), outcome.bm25Count(),
+                        outcome.vectorCount(), outcome.sources(), outcome.hydeCount() > 0 ? outcome.hydeCount() : null, false));
+                String answer = outcome.answer();
+                for (int start = 0; start < answer.length(); ) {
+                    verifySourcesAuthorized(outcome.sources(), filters, explicitDocIds, cancel, retainedDependencies);
+                    int end = answer.offsetByCodePoints(start, Math.min(24, answer.codePointCount(start, answer.length())));
+                    emit.accept(new ChatEvent.Token(answer.substring(start, end)));
+                    start = end;
+                }
+                verifySourcesAuthorized(outcome.sources(), filters, explicitDocIds, cancel, retainedDependencies);
+                emit.accept(new ChatEvent.Citations(outcome.citations()));
+                verifySourcesAuthorized(outcome.sources(), filters, explicitDocIds, cancel, retainedDependencies);
+                emit.accept(new ChatEvent.Verification(outcome.verification().degradeLevel(),
+                        outcome.verification().gates(), outcome.verification().notice()));
+
+                long now = System.currentTimeMillis();
+                var turns = new ArrayList<>(previous.turns());
+                turns.add(new SessionTurn(SessionRole.USER, request.question(), null, now));
+                turns.add(new SessionTurn(SessionRole.ASSISTANT, answer, outcome.citations(), now));
+                var entities = new LinkedHashMap<>(state.entities());
+                outcome.termHits().forEach(hit -> entities.put(hit.surface(), hit.term()));
+                var next = new SessionState(state.sessionId(), List.copyOf(SessionStateResolver.tail(turns, 12)),
+                        state.resolvedQuery(), Map.copyOf(entities), state.filters(), outcome.citations(), state.hydeCache());
+                verifySourcesAuthorized(outcome.sources(), filters, explicitDocIds, cancel, retainedDependencies);
+                var dependencies = new LinkedHashSet<>(retainedDependencies);
+                outcome.sources().forEach(hit -> dependencies.add(new SourceDependency(hit.docId(), hit.docVersion())));
+                repository.saveSession(new SessionRecord(session.title(), session.createdAt(), now, next, accessScope,
+                        next.turns().size(), List.copyOf(dependencies)));
+                return;
+            }
+            degradeNotice = "深度规划失败，已安全降级为基础检索回答。";
+        }
         long phaseStart = System.nanoTime();
         boolean fast = Boolean.TRUE.equals(request.fastMode());
         var debug = retrieval.retrieve(retrieveRequest(state.resolvedQuery(), state.filters().docIds(), null, fast,
@@ -330,6 +413,13 @@ public class ChatService {
         }
         timings.verify = elapsed(phaseStart);
         var verification = chitchat ? new Verification(DegradeLevel.NORMAL, SKIPPED, null) : verified.verification();
+        if (degradeNotice != null) {
+            String combined = verification.notice() == null || verification.notice().isBlank()
+                    ? degradeNotice : degradeNotice + " " + verification.notice();
+            var degradeLevel = verification.degradeLevel() == DegradeLevel.NORMAL
+                    ? DegradeLevel.PARTIAL_UNVERIFIED : verification.degradeLevel();
+            verification = new Verification(degradeLevel, verification.gates(), combined);
+        }
         verifySources.run();
         emit.accept(new ChatEvent.Citations(verified.items()));
         verifySources.run();
@@ -423,6 +513,19 @@ public class ChatService {
 
     public AskResult ask(AskRequest request, CancellationToken cancel) {
         long start = System.nanoTime();
+        ChatMode effectiveMode = validateMode(request.mode(), request.fastMode());
+        var filters = AccessPolicy.effectiveFilters(new RetrievalFilters(request.accessRole(), request.department(), request.headingPath()));
+        AgenticSummary degradedSummary = null;
+        if (effectiveMode == ChatMode.DEEP) {
+            var outcome = agentic.execute(request.question(), request.question(), filters, request.docIds(),
+                    List.of(), request.bypassCache(), null, "", false, null, cancel);
+            if (!outcome.degradedToBasic()) {
+                verifySourcesAuthorized(outcome.sources(), filters, request.docIds(), cancel);
+                return new AskResult(request.question(), outcome.answer(), outcome.evidenceLevel(), outcome.route(),
+                        false, filters, outcome.citations(), outcome.verification(), outcome.timingsMs(), outcome.summary());
+            }
+            degradedSummary = outcome.summary();
+        }
         boolean fast = Boolean.TRUE.equals(request.fastMode());
         var debug = retrieval.retrieve(retrieveRequest(request.question(), request.docIds(), request.topK(), fast,
                 request.accessRole(), request.department(), request.headingPath(), request.bypassCache()),
@@ -431,7 +534,6 @@ public class ChatService {
         timings.retrieve = elapsed(start);
         var level = verifier.evidenceLevel(debug.finalTop(), properties.evidence());
         var sources = selectSources(debug.finalTop(), level);
-        var filters = AccessPolicy.effectiveFilters(new RetrievalFilters(request.accessRole(), request.department(), request.headingPath()));
         verifySourcesAuthorized(sources, filters, request.docIds(), cancel);
         String raw = "";
         if (level != EvidenceLevel.REFUSED) {
@@ -447,9 +549,18 @@ public class ChatService {
         timings.verify = elapsed(verifying);
         String answer = verified.answer().isEmpty() ? Objects.requireNonNullElse(verified.verification().notice(), UNVERIFIED)
                 : verified.answer();
+        var verification = verified.verification();
+        if (degradedSummary != null) {
+            String notice = verification.notice() == null || verification.notice().isBlank()
+                    ? "深度规划失败，已安全降级为基础检索回答。"
+                    : "深度规划失败，已安全降级为基础检索回答。 " + verification.notice();
+            var degradeLevel = verification.degradeLevel() == DegradeLevel.NORMAL
+                    ? DegradeLevel.PARTIAL_UNVERIFIED : verification.degradeLevel();
+            verification = new Verification(degradeLevel, verification.gates(), notice);
+        }
         verifySourcesAuthorized(sources, filters, request.docIds(), cancel);
         return new AskResult(request.question(), answer, level, debug.route(), Boolean.TRUE.equals(debug.cacheHit()),
-                debug.appliedFilters(), verified.items(), verified.verification(), timings.result(start));
+                debug.appliedFilters(), verified.items(), verification, timings.result(start), degradedSummary);
     }
 
     public EvaluationAnswer evaluationAnswer(String query, List<RetrieveHit> hits, EvalBudget budget) {

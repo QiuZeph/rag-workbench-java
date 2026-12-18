@@ -1,29 +1,21 @@
 package com.ragworkbench.ingest;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.ragworkbench.config.PreprocessReviewProperties;
 import com.ragworkbench.config.RagProperties;
-import com.ragworkbench.contract.ChunkItem;
-import com.ragworkbench.contract.DocumentItem;
-import com.ragworkbench.contract.DocumentStatus;
-import com.ragworkbench.contract.JobStage;
-import com.ragworkbench.contract.JobState;
-import com.ragworkbench.contract.JobType;
-import com.ragworkbench.contract.ParseJobStatus;
-import com.ragworkbench.contract.ParseRequest;
-import com.ragworkbench.contract.PipelineType;
+import com.ragworkbench.contract.*;
 import com.ragworkbench.error.RagException;
+import com.ragworkbench.ingest.layout.LayoutSnapshot;
+import com.ragworkbench.ingest.layout.LayoutSnapshotStore;
+import com.ragworkbench.ingest.layout.ReadingOrderNormalizer;
+import com.ragworkbench.ingest.quality.DocumentQualityChecker;
 import com.ragworkbench.provider.EmbeddingClient;
 import com.ragworkbench.shared.DocumentAccess;
 import com.ragworkbench.storage.cache.DistributedLock;
 import com.ragworkbench.storage.docstore.DocStoreConnection;
 import com.ragworkbench.storage.docstore.IndexedChunk;
 import com.ragworkbench.storage.object.ObjectStore;
-import com.ragworkbench.storage.queue.IndexWork;
-import com.ragworkbench.storage.queue.IngestJob;
-import com.ragworkbench.storage.queue.IngestJobHandler;
-import com.ragworkbench.storage.queue.IngestQueue;
-import com.ragworkbench.storage.queue.IngestWork;
-import com.ragworkbench.storage.queue.ParseWork;
+import com.ragworkbench.storage.queue.*;
 import com.ragworkbench.storage.repo.ChunkEdit;
 import com.ragworkbench.storage.repo.Repository;
 import org.slf4j.Logger;
@@ -33,16 +25,8 @@ import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 
 import java.io.IOException;
-import java.util.ArrayList;
-import java.util.Comparator;
-import java.util.HashMap;
-import java.util.HashSet;
-import java.util.List;
-import java.util.Map;
-import java.util.Objects;
-import java.util.Set;
-import java.util.TreeSet;
-import java.util.UUID;
+import java.io.UncheckedIOException;
+import java.util.*;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 
@@ -56,6 +40,7 @@ public class IngestPipelineService implements IngestJobHandler {
     private static final int MAX_PARSE_RETRIES = 3;
 
     public record Approval(DocumentItem document, String jobId) {}
+    public record RechunkResult(DocumentItem document, DocumentQualityReport quality, List<ChunkItem> chunks, String jobId) {}
 
     private final Repository repo;
     private final ObjectStore objects;
@@ -67,17 +52,34 @@ public class IngestPipelineService implements IngestJobHandler {
     private final DistributedLock lock;
     private final ObjectMapper json;
     private final int workerMaxRetries;
+    private final LayoutSnapshotStore layoutStore;
+    private final DocumentQualityChecker qualityChecker;
+    private final PreprocessReviewProperties reviewProperties;
 
     @Autowired
     public IngestPipelineService(Repository repo, ObjectStore objects, DocStoreConnection store, IngestQueue queue,
                                  EmbeddingClient embedding, ParserRouter parser, OcrFixer ocrFixer,
-                                 DistributedLock lock, ObjectMapper json, RagProperties properties) {
-        this(repo, objects, store, queue, embedding, parser, ocrFixer, lock, json, properties.rocketmq().maxRetries(), true);
+                                 DistributedLock lock, ObjectMapper json, RagProperties properties,
+                                 LayoutSnapshotStore layoutStore, DocumentQualityChecker qualityChecker,
+                                 PreprocessReviewProperties reviewProperties) {
+        this(repo, objects, store, queue, embedding, parser, ocrFixer, lock, json, properties.rocketmq().maxRetries(),
+                true, layoutStore, qualityChecker, reviewProperties);
     }
 
     public IngestPipelineService(Repository repo, ObjectStore objects, DocStoreConnection store, IngestQueue queue,
                                  EmbeddingClient embedding, ParserRouter parser, OcrFixer ocrFixer,
                                  DistributedLock lock, ObjectMapper json, int workerMaxRetries, boolean startWorker) {
+        this(repo, objects, store, queue, embedding, parser, ocrFixer, lock, json, workerMaxRetries, startWorker,
+                new LayoutSnapshotStore(objects, json),
+                new DocumentQualityChecker(PreprocessReviewProperties.defaults()),
+                PreprocessReviewProperties.defaults());
+    }
+
+    public IngestPipelineService(Repository repo, ObjectStore objects, DocStoreConnection store, IngestQueue queue,
+                                 EmbeddingClient embedding, ParserRouter parser, OcrFixer ocrFixer,
+                                 DistributedLock lock, ObjectMapper json, int workerMaxRetries, boolean startWorker,
+                                 LayoutSnapshotStore layoutStore, DocumentQualityChecker qualityChecker,
+                                 PreprocessReviewProperties reviewProperties) {
         this.repo = repo;
         this.objects = objects;
         this.store = store;
@@ -88,11 +90,14 @@ public class IngestPipelineService implements IngestJobHandler {
         this.lock = lock;
         this.json = json;
         this.workerMaxRetries = Math.max(0, workerMaxRetries);
+        this.layoutStore = layoutStore;
+        this.qualityChecker = qualityChecker;
+        this.reviewProperties = reviewProperties;
         if (startWorker) queue.start(this);
     }
 
     public String parse(String docId, ParseRequest options) {
-        return lock.runWithLock(docId, () -> submit(requireDoc(docId), new ParseWork(options, null, null)));
+        return lock.runWithLock(docId, () -> submit(requireDoc(docId), new ParseWork(options, null, null), null));
     }
 
     public String reparse(String chunkId, ParseRequest options, Integer dpi) {
@@ -104,18 +109,231 @@ public class IngestPipelineService implements IngestJobHandler {
                 throw new RagException("REPARSE_POSITION_REQUIRED", "仅支持可确定原始页码的 PDF 分块。");
             }
             if (dpi != null && dpi <= 0) throw new RagException("INVALID_DPI", "渲染 DPI 必须为正数。");
-            return submit(doc, new ParseWork(options, chunkId, dpi));
+            return submit(doc, new ParseWork(options, chunkId, dpi), null);
+        });
+    }
+
+    /**
+     * Re-chunks a document directly from its persisted canonical Layout JSON snapshot without invoking
+     * ParserRouter, OcrFixer, or VLM OCR. Refuses silent overwrite when manual edits or published status exist
+     * unless forceOverwrite=true is explicitly requested.
+     */
+    public RechunkResult rechunk(String docId, ParseRequest options, boolean forceOverwrite) {
+        return lock.runWithLock(docId, () -> {
+            var doc = requireDoc(docId);
+            if (isActive(queue.latest(docId)) || doc.status() == PARSING || doc.status() == INDEXING) throw busy();
+            if (!forceOverwrite && (doc.status() == INDEXED || doc.status() == ARCHIVED || hasManualEdits(doc))) {
+                throw error("MANUAL_EDITS_PROTECTED",
+                        "文档已发布或存在人工修订，拒绝静默覆盖。请明确设置 forceOverwrite=true 或上传新版本。",
+                        HttpStatus.CONFLICT, false);
+            }
+            final LayoutSnapshot snapshot;
+            try {
+                snapshot = layoutStore.load(doc.layoutSnapshotKey(), doc.id(), doc.sha256());
+            } catch (IOException e) {
+                throw new UncheckedIOException(e);
+            }
+            var settings = options == null ? DEFAULTS : options;
+            PipelineType nextType = settings.pipelineType() == null ? doc.pipelineType() : settings.pipelineType();
+            var previous = repo.chunks(docId);
+            var blocks = snapshot.toParsedBlocks();
+            var scopedDoc = IngestRecords.withParse(doc, nextType, snapshot.parser(), nextType.value(), snapshot.pageCount());
+            var replacementPages = new HashMap<String, List<Integer>>();
+            var rechunked = Chunker.chunkBlocks(scopedDoc, blocks, settings, previous, replacementPages,
+                    reviewProperties.tableMaxRowsPerChunk());
+            if (rechunked.isEmpty()) {
+                throw error("EMPTY_PARSE", "重新切片未生成有效分块。", HttpStatus.UNPROCESSABLE_ENTITY, false);
+            }
+            rechunked = IngestRecords.refreshSearchability(previous, rechunked);
+
+            var check = qualityChecker.check(scopedDoc, snapshot, blocks, rechunked, false, false);
+            var report = check.report();
+            var annotated = check.annotatedChunks();
+            String reportKey = persistQualityReport(report);
+
+            ReviewMode mode = reviewProperties.effectiveMode(doc.reviewMode(), doc.name(), doc.department());
+            boolean hasErrors = report.hasErrors();
+            if (hasErrors) {
+                var failed = IngestRecords.withCounts(
+                        IngestRecords.transition(scopedDoc, PARSE_FAILED), annotated)
+                        .withReviewAndArtifacts(mode, report.overallStatus(), report.issues().size(),
+                                null, null, null, doc.layoutSnapshotKey(), reportKey);
+                repo.saveDocument(failed, annotated, List.of(), replacementPages);
+                return new RechunkResult(failed, report, annotated, null);
+            }
+
+            // Rechunk candidates never become searchable until approved & indexed; require review if manual/risk/published.
+            boolean autoApprove = mode == ReviewMode.AUTO || (mode == ReviewMode.ON_RISK && !report.hasOpenReviewIssues());
+            if (doc.status() == INDEXED || doc.status() == ARCHIVED) {
+                autoApprove = false; // Re-chunking a previously published doc always produces a reviewable candidate first.
+            }
+            DocumentStatus nextStatus = autoApprove ? APPROVED : (report.hasOpenReviewIssues() ? REVIEWING : PARSED);
+            Long approvedAt = autoApprove ? System.currentTimeMillis() : null;
+            var updated = IngestRecords.withCounts(IngestRecords.transition(scopedDoc, nextStatus), annotated)
+                    .withReviewAndArtifacts(mode, report.overallStatus(), report.issues().size(),
+                            autoApprove ? "auto" : null, autoApprove ? "system:auto-quality-gate" : null, approvedAt,
+                            doc.layoutSnapshotKey(), reportKey);
+            repo.saveDocument(updated, annotated,
+                    List.of(IngestRecords.edit(json, docId, "rechunk", previous.size(), annotated.size(), "从 Layout 快照重新切片")),
+                    replacementPages);
+
+            String jobId = autoApprove ? submit(updated, new IndexWork(null, true, updated.version()), null) : null;
+            return new RechunkResult(updated, report, annotated, jobId);
+        });
+    }
+
+    public DocumentQualityReport qualityReport(String docId) {
+        var doc = requireDoc(docId);
+        return layoutStore.loadQualityReport(doc.qualityReportKey()).orElseGet(() -> {
+            var chunks = repo.chunks(docId);
+            return qualityChecker.check(doc, null, null, chunks, false, false).report();
+        });
+    }
+
+    public LayoutSnapshot layoutSnapshot(String docId) throws IOException {
+        var doc = requireDoc(docId);
+        return layoutStore.load(doc.layoutSnapshotKey(), doc.id(), doc.sha256());
+    }
+
+    public DocumentQualityReport recheckQuality(String docId) {
+        return lock.runWithLock(docId, () -> {
+            var doc = requireDoc(docId);
+            if (isActive(queue.latest(docId)) || doc.status() == PARSING || doc.status() == INDEXING) throw busy();
+            var chunks = repo.chunks(docId);
+            LayoutSnapshot snapshot = null;
+            if (doc.layoutSnapshotKey() != null) {
+                try {
+                    snapshot = layoutStore.load(doc.layoutSnapshotKey(), doc.id(), doc.sha256());
+                } catch (IOException | RuntimeException ignored) {
+                    // Snapshot optional for legacy docs.
+                }
+            }
+            var check = qualityChecker.check(doc, snapshot, snapshot == null ? null : snapshot.toParsedBlocks(), chunks, false, false);
+            var report = check.report();
+            var annotated = check.annotatedChunks();
+            String reportKey = persistQualityReport(report);
+            ReviewMode mode = reviewProperties.effectiveMode(doc.reviewMode(), doc.name(), doc.department());
+            var updated = IngestRecords.withCounts(doc, annotated)
+                    .withReviewAndArtifacts(mode, report.overallStatus(), report.issues().size(),
+                            doc.approvalSource(), doc.approvedBy(), doc.approvedAt(),
+                            doc.layoutSnapshotKey(), reportKey);
+            repo.saveDocument(updated, annotated, List.of(), null);
+            return report;
+        });
+    }
+
+    public DocumentQualityReport acknowledgeIssue(String docId, String issueId, String operator) {
+        return lock.runWithLock(docId, () -> {
+            var doc = requireDoc(docId);
+            if (isActive(queue.latest(docId)) || doc.status() == PARSING || doc.status() == INDEXING) throw busy();
+            var current = qualityReport(docId);
+            boolean matched = false;
+            var updatedIssues = new ArrayList<QualityIssue>(current.issues().size());
+            String targetChunkId = null;
+            for (var item : current.issues()) {
+                if (item.id().equals(issueId)) {
+                    if (item.severity() == QualitySeverity.ERROR) {
+                        throw error("CANNOT_ACKNOWLEDGE_ERROR", "严重错误（ERROR）不可直接确认忽略，请修复或重新解析。",
+                                HttpStatus.CONFLICT, false);
+                    }
+                    matched = true;
+                    targetChunkId = item.chunkId();
+                    updatedIssues.add(item.withStatus(QualityIssue.STATUS_ACKNOWLEDGED));
+                } else {
+                    updatedIssues.add(item);
+                }
+            }
+            if (!matched) throw RagException.notFound("质量问题");
+
+            int openReviews = (int) updatedIssues.stream()
+                    .filter(i -> i.severity() == QualitySeverity.REVIEW && QualityIssue.STATUS_OPEN.equals(i.status())).count();
+            int errors = (int) updatedIssues.stream().filter(i -> i.severity() == QualitySeverity.ERROR).count();
+            int reviews = (int) updatedIssues.stream().filter(i -> i.severity() == QualitySeverity.REVIEW).count();
+            int warnings = (int) updatedIssues.stream().filter(i -> i.severity() == QualitySeverity.WARNING).count();
+            String overall = errors > 0 ? DocumentQualityReport.STATUS_ERROR
+                    : openReviews > 0 ? DocumentQualityReport.STATUS_REVIEW_REQUIRED
+                    : warnings > 0 ? DocumentQualityReport.STATUS_WARNING
+                    : DocumentQualityReport.STATUS_PASSED;
+            var nextReport = new DocumentQualityReport(current.docId(), current.docVersion(), current.parser(), current.ext(),
+                    overall, errors, reviews, warnings, openReviews, updatedIssues, System.currentTimeMillis(),
+                    openReviews == 0 ? "所有待复核问题已人工确认。" : "尚有 " + openReviews + " 项待复核问题。");
+            String reportKey = persistQualityReport(nextReport);
+
+            var chunks = repo.chunks(docId);
+            var nextChunks = chunks;
+            if (targetChunkId != null) {
+                String chunkId = targetChunkId;
+                boolean stillOpen = updatedIssues.stream().anyMatch(i -> chunkId.equals(i.chunkId())
+                        && i.severity() == QualitySeverity.REVIEW && QualityIssue.STATUS_OPEN.equals(i.status()));
+                if (!stillOpen) {
+                    nextChunks = chunks.stream().map(c -> c.id().equals(chunkId)
+                            ? IngestRecords.relocate(c, c.id(), c.ordinal(), c.parentId(), false, c.version())
+                            : c).toList();
+                }
+            }
+            String actor = operator == null || operator.isBlank() ? "reviewer" : operator.strip();
+            var updated = IngestRecords.withCounts(doc, nextChunks)
+                    .withReviewAndArtifacts(doc.reviewMode(), nextReport.overallStatus(), nextReport.issues().size(),
+                            doc.approvalSource(), doc.approvedBy(), doc.approvedAt(),
+                            doc.layoutSnapshotKey(), reportKey);
+            repo.saveDocument(updated, nextChunks,
+                    List.of(IngestRecords.edit(json, targetChunkId != null ? targetChunkId : docId,
+                            "qualityAck", issueId, QualityIssue.STATUS_ACKNOWLEDGED, "人工确认无误(" + actor + ")")),
+                    null);
+            return nextReport;
         });
     }
 
     public Approval approve(String docId, boolean autoIndex) {
+        return approve(docId, autoIndex, null, null);
+    }
+
+    public Approval approve(String docId, boolean autoIndex, Integer expectedVersion, String operator) {
         return lock.runWithLock(docId, () -> {
             var doc = requireDoc(docId);
-            if (isActive(queue.latest(docId))) throw busy();
+            if (expectedVersion != null && doc.version() != expectedVersion) {
+                throw error("VERSION_MISMATCH",
+                        "审批目标版本（v" + expectedVersion + "）与当前文档版本（v" + doc.version() + "）不一致，请刷新后重试。",
+                        HttpStatus.CONFLICT, false);
+            }
+            var latest = queue.latest(docId);
+            // Idempotent approval: if already approved & indexing (or already indexed with same version), reuse cleanly.
+            if (doc.status() == INDEXING && isActive(latest) && latest.type() == JobType.INDEX) {
+                return new Approval(doc, latest.jobId());
+            }
+            if (doc.status() == INDEXED && !isActive(latest)) {
+                return new Approval(doc, null);
+            }
+            if (isActive(latest)) throw busy();
             if (doc.chunkCount() == 0) throw error("EMPTY_DOCUMENT", "请先解析文档。", HttpStatus.CONFLICT, false);
-            var approved = IngestRecords.transition(doc, APPROVED);
+
+            // Enforce document-level publish gate: all ERROR and open REVIEW issues must be resolved/acknowledged first.
+            var reportOpt = layoutStore.loadQualityReport(doc.qualityReportKey());
+            if (reportOpt.isPresent()) {
+                var report = reportOpt.get();
+                if (report.hasErrors()) {
+                    throw error("QUALITY_ERROR_BLOCKED", "文档存在未解决的严重质量错误（ERROR），禁止审批发布。",
+                            HttpStatus.CONFLICT, false);
+                }
+                if (report.hasOpenReviewIssues() && doc.needsReviewCount() > 0) {
+                    throw error("UNRESOLVED_QUALITY_ISSUES",
+                            "尚有 " + report.openReviewCount() + " 项待人工复核异常未处理，请先修正或确认后再放行发布。",
+                            HttpStatus.CONFLICT, false);
+                }
+            }
+
+            if (doc.status() == APPROVED && !autoIndex) {
+                return new Approval(doc, null);
+            }
+            long now = System.currentTimeMillis();
+            String actor = operator == null || operator.isBlank() ? "manual-reviewer" : operator.strip();
+            var approved = IngestRecords.transition(doc, APPROVED)
+                    .withReviewAndArtifacts(doc.reviewMode(), doc.qualityStatus(), doc.qualityIssueCount(),
+                            "manual", actor, now, doc.layoutSnapshotKey(), doc.qualityReportKey());
             repo.saveDocument(approved);
-            String jobId = autoIndex ? submit(approved, new IndexWork(null, doc.status() != INDEX_FAILED)) : null;
+            String jobId = autoIndex
+                    ? submit(approved, new IndexWork(null, doc.status() != INDEX_FAILED, approved.version()), null)
+                    : null;
             return new Approval(approved, jobId);
         });
     }
@@ -123,8 +341,10 @@ public class IngestPipelineService implements IngestJobHandler {
     public String index(String docId, List<String> chunkIds) {
         return lock.runWithLock(docId, () -> {
             var doc = requireDoc(docId);
-            if (doc.status() == REVIEWING && store.versionsByDoc(docId).isEmpty()) {
-                throw error("DOCUMENT_NOT_APPROVED", "首次索引前需要审核通过。", HttpStatus.CONFLICT, false);
+            // Prevent bypassing approval via /reindex on unapproved documents.
+            if (doc.status() == UPLOADED || doc.status() == PARSED || doc.status() == PARSE_FAILED
+                    || doc.status() == REVIEWING) {
+                throw error("DOCUMENT_NOT_APPROVED", "文档尚未审核通过，禁止通过重算索引绕过审批。", HttpStatus.CONFLICT, false);
             }
             if (chunkIds != null && !chunkIds.isEmpty()) {
                 var ids = repo.chunks(docId).stream().map(ChunkItem::id).collect(Collectors.toSet());
@@ -132,15 +352,39 @@ public class IngestPipelineService implements IngestJobHandler {
                     throw new RagException("INVALID_CHUNK_IDS", "分块不属于该文档。");
                 }
             }
-            return submit(doc, new IndexWork(doc.status() == INDEX_FAILED ? null : chunkIds, false));
+            return submit(doc, new IndexWork(doc.status() == INDEX_FAILED ? null : chunkIds, false, doc.version()), null);
         });
     }
 
-    private String submit(DocumentItem doc, IngestWork work) {
+    /**
+     * Recovery hook for documents durably committed as APPROVED (e.g. auto-approved) whose INDEX message failed
+     * to dispatch to RocketMQ or was lost before execution. Safe and idempotent to call repeatedly.
+     */
+    public int recoverPendingAutoIndexes() {
+        int recovered = 0;
+        for (var doc : repo.documents()) {
+            if (doc.status() != APPROVED || !"auto".equals(doc.approvalSource())) continue;
+            Boolean dispatched = lock.runWithLock(doc.id(), () -> {
+                var current = repo.document(doc.id()).orElse(null);
+                if (current == null || current.status() != APPROVED || !"auto".equals(current.approvalSource())) {
+                    return false;
+                }
+                if (isActive(queue.latest(current.id()))) return false;
+                submit(current, new IndexWork(null, true, current.version()), null);
+                return true;
+            });
+            if (Boolean.TRUE.equals(dispatched)) recovered++;
+        }
+        return recovered;
+    }
+
+    private String submit(DocumentItem doc, IngestWork work, String handoffFromJobId) {
         var previous = queue.latest(doc.id());
         if (isActive(previous)) {
-            if (previous.type() == work.type()) return previous.jobId();
-            throw busy();
+            if (handoffFromJobId == null || !handoffFromJobId.equals(previous.jobId())) {
+                if (previous.type() == work.type()) return previous.jobId();
+                throw busy();
+            }
         }
         boolean parse = work.type() == JobType.PARSE;
         int retries = previous != null && previous.type() == work.type() && previous.state() == JobState.FAILED
@@ -187,7 +431,6 @@ public class IngestPipelineService implements IngestJobHandler {
                     .orElseThrow(() -> RagException.notFound("分块"));
             var selected = new TreeSet<>(IngestRecords.pages(target, provenance));
             if (selected.isEmpty()) throw new RagException("REPARSE_POSITION_REQUIRED", "该分块缺少可定位的 PDF 页码。");
-            // Replace one continuous page range without discarding pages shared with other chunks.
             int previousSize;
             do {
                 previousSize = selected.size();
@@ -205,37 +448,120 @@ public class IngestPipelineService implements IngestJobHandler {
         doc = IngestRecords.withParse(doc, type, doc.parser(), doc.chunker(), doc.pageCount());
         stage(status, JobStage.PARSER_ROUTE, 18, "解析文档");
         var parsed = parser.parse(doc, bytes, options, pages, work.dpi());
+        var savedAssets = new ArrayList<String>();
         for (var asset : parsed.assets().entrySet()) {
             String name = asset.getKey();
             if (name.matches("(?i)[a-z0-9_-][a-z0-9_.-]*\\.[a-z0-9]+")) {
                 objects.putBytes(doc.id() + "/assets/" + name, asset.getValue(), ObjectStore.mimeFor(name));
+                savedAssets.add(name);
             }
         }
         doc = IngestRecords.withParse(doc, type, parsed.parser(), type.value(), parsed.pageCount());
+
+        // Normalize reading order before cross-page table merging and OCR correction.
+        var ordered = ReadingOrderNormalizer.normalize(parsed.parser(), parsed.blocks());
         stage(status, JobStage.TABLE_MERGE, 45, "合并跨页表格");
-        var merged = TableMerger.mergeTables(parsed.blocks());
+        var merged = TableMerger.mergeTables(ordered);
         stage(status, JobStage.OCR_FIX, 60, "校验识别文本");
         boolean fix = options.enableOcrFix() == null
                 ? type == PipelineType.SCAN_OCR || parsed.parser().equals(ParserRouter.VLM) : options.enableOcrFix();
         var corrected = fix ? ocrFixer.fix(merged, parsed.reocr()) : new OcrFixer.Result(merged, List.of(), false);
         if (corrected.ocrFixSkipped()) LOG.info("OCR corrections rolled back for document {}", doc.id());
-        stage(status, JobStage.CHUNKING, 80, "生成分块及溯源坐标");
+
+        // Persist canonical Layout JSON snapshot before chunking.
+        LayoutSnapshot snapshot = null;
+        String layoutSnapshotKey = doc.layoutSnapshotKey();
+        if (pages == null) {
+            snapshot = layoutStore.buildSnapshot(doc, parsed.parser(), parsed.pageCount(), options, fix,
+                    corrected.blocks(), savedAssets);
+            layoutSnapshotKey = layoutStore.saveAndVerify(snapshot);
+        } else {
+            var spliced = layoutStore.trySplicePages(doc, pages, corrected.blocks(), savedAssets);
+            if (spliced.isPresent()) {
+                snapshot = spliced.get();
+                layoutSnapshotKey = layoutStore.saveAndVerify(snapshot);
+            } else {
+                // Do not overwrite whole snapshot with partial pages when safe merge cannot be guaranteed.
+                LOG.info("Partial reparse for document {} could not safely merge into base Layout snapshot; invalidating old snapshot ref", doc.id());
+                layoutSnapshotKey = null;
+            }
+        }
+
+        stage(status, JobStage.CHUNKING, 80, "生成分块及质量检测");
         var replacementPages = new HashMap<String, List<Integer>>();
-        var replacements = Chunker.chunkBlocks(doc, corrected.blocks(), options, affected, replacementPages);
+        var blocksForChunk = snapshot != null && pages == null ? snapshot.toParsedBlocks() : corrected.blocks();
+        var replacements = Chunker.chunkBlocks(doc, blocksForChunk, options, affected, replacementPages,
+                reviewProperties.tableMaxRowsPerChunk());
         if (replacements.isEmpty()) throw error("EMPTY_PARSE", "文件没有可入库的解析内容。", HttpStatus.UNPROCESSABLE_ENTITY, false);
         var chunks = pages == null ? replacements : splice(previous, affected, replacements, provenance, replacementPages);
         chunks = IngestRecords.refreshSearchability(previous, chunks);
+
+        // Run unified DocumentQualityChecker (format- & parser-aware).
+        var check = qualityChecker.check(doc, snapshot, blocksForChunk, chunks, corrected.ocrFixSkipped(), pages != null);
+        var report = check.report();
+        var annotatedChunks = check.annotatedChunks();
+        String qualityReportKey = persistQualityReport(report);
+
         var edits = new ArrayList<ChunkEdit>();
         for (var change : corrected.changes()) {
-            for (var chunk : chunks) {
+            for (var chunk : annotatedChunks) {
                 if (Boolean.TRUE.equals(chunk.meta().ocrFixed()) && chunk.content().contains(change.after())) {
                     edits.add(IngestRecords.edit(json, chunk.id(), "ocr", change.before(), change.after(), change.notes()));
                 }
             }
         }
-        DocumentStatus targetStatus = type == PipelineType.SCAN_OCR || chunks.stream().anyMatch(ChunkItem::needsReview) ? REVIEWING : PARSED;
-        var updated = IngestRecords.withCounts(IngestRecords.transition(doc, targetStatus), chunks);
-        repo.saveDocument(updated, chunks, edits, pages == null ? replacementPages : provenance);
+
+        // Apply three-mode review policy (with forced-manual high-risk protection).
+        ReviewMode effectiveMode = reviewProperties.effectiveMode(doc.reviewMode(), doc.name(), doc.department());
+        if (report.hasErrors()) {
+            // Severe errors block auto-ingest in ALL modes (including AUTO)!
+            var failed = IngestRecords.withCounts(
+                    IngestRecords.transition(doc, PARSE_FAILED), annotatedChunks)
+                    .withReviewAndArtifacts(effectiveMode, report.overallStatus(), report.issues().size(),
+                            null, null, null, layoutSnapshotKey, qualityReportKey);
+            repo.saveDocument(failed, annotatedChunks, edits, pages == null ? replacementPages : provenance);
+            throw error("QUALITY_ERROR", report.summary() == null ? "文档质量检测发现严重错误，禁止入库。" : report.summary(),
+                    HttpStatus.UNPROCESSABLE_ENTITY, false);
+        }
+
+        boolean partial = pages != null;
+        boolean autoApprove = !partial && (effectiveMode == ReviewMode.AUTO
+                || (effectiveMode == ReviewMode.ON_RISK && !report.hasOpenReviewIssues()));
+        DocumentStatus targetStatus;
+        String approvalSource = null;
+        String approvedBy = null;
+        Long approvedAt = null;
+        if (autoApprove) {
+            targetStatus = APPROVED;
+            approvalSource = "auto";
+            approvedBy = "system:auto-quality-gate";
+            approvedAt = System.currentTimeMillis();
+        } else if (partial || report.hasOpenReviewIssues() || annotatedChunks.stream().anyMatch(ChunkItem::needsReview)) {
+            targetStatus = REVIEWING;
+        } else {
+            targetStatus = PARSED;
+        }
+
+        var updated = IngestRecords.withCounts(IngestRecords.transition(doc, targetStatus), annotatedChunks)
+                .withReviewAndArtifacts(effectiveMode, report.overallStatus(), report.issues().size(),
+                        approvalSource, approvedBy, approvedAt, layoutSnapshotKey, qualityReportKey);
+        repo.saveDocument(updated, annotatedChunks, edits, pages == null ? replacementPages : provenance);
+    }
+
+    private String persistQualityReport(DocumentQualityReport report) {
+        try {
+            return layoutStore.saveQualityReport(report);
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+    }
+
+    private boolean hasManualEdits(DocumentItem doc) {
+        if (repo instanceof com.ragworkbench.storage.repo.MockRepository mockRepo) {
+            return mockRepo.chunkEdits(doc.id()).stream()
+                    .anyMatch(e -> Set.of("content", "headingPath", "merge", "split").contains(e.field()));
+        }
+        return doc.status() == REVIEWING;
     }
 
     private static List<ChunkItem> splice(List<ChunkItem> previous, List<ChunkItem> affected, List<ChunkItem> replacement,
@@ -274,6 +600,12 @@ public class IngestPipelineService implements IngestJobHandler {
     }
 
     private void executeIndex(ParseJobStatus status, DocumentItem doc, List<ChunkItem> previous, IndexWork work) {
+        // Guard against stale/late index messages when doc version changed or doc was archived/deleted.
+        if (work.expectedDocVersion() != null && doc.version() != work.expectedDocVersion()) {
+            LOG.info("Skipping stale index job {} for doc {} (expected v{}, actual v{})",
+                    status.jobId(), doc.id(), work.expectedDocVersion(), doc.version());
+            return;
+        }
         var indexed = store.versionsByDoc(doc.id());
         var allIds = previous.stream().map(ChunkItem::id).collect(Collectors.toSet());
         var explicit = work.chunkIds() == null ? Set.<String>of() : new HashSet<>(work.chunkIds());
@@ -297,18 +629,33 @@ public class IngestPipelineService implements IngestJobHandler {
             var written = selected.stream().map(ChunkItem::id).collect(Collectors.toSet());
             var kept = previous.stream().map(ChunkItem::id).filter(id -> !written.contains(id)).toList();
             long synced = store.updateAccess(doc.id(), new DocumentAccess(doc.department(), doc.accessRoles()), kept);
-            // ES updates by document while Milvus uses the supplied set.
             if (synced < kept.size()) throw error("ACL_INDEX_INCOMPLETE", "索引分块不完整，请重新入库。", HttpStatus.CONFLICT, true);
         }
-        repo.saveDocument(IngestRecords.transition(doc, INDEXED));
+        // Re-check document still exists & matches version before publishing INDEXED.
+        var latestDoc = repo.document(doc.id()).orElse(null);
+        if (latestDoc == null || latestDoc.version() != doc.version()) {
+            store.deleteByDoc(doc.id());
+            return;
+        }
+        repo.saveDocument(IngestRecords.transition(latestDoc, INDEXED));
     }
 
     @Override
     public void afterCommit(IngestJob job) {
+        if (job.status().type() == JobType.PARSE) {
+            String docId = job.status().docId();
+            lock.runWithLock(docId, () -> {
+                var current = repo.document(docId).orElse(null);
+                if (current == null || current.status() != APPROVED || !"auto".equals(current.approvalSource())) {
+                    return;
+                }
+                submit(current, new IndexWork(null, true, current.version()), job.status().jobId());
+            });
+            return;
+        }
         if (job.status().type() != JobType.INDEX) return;
         var indexed = repo.document(job.status().docId()).orElse(null);
         if (indexed == null || indexed.status() != INDEXED && indexed.status() != ARCHIVED) return;
-        // The coordinator releases the job's document lock before this hook takes the name lock.
         lock.runWithLock("ingest-archive:" + indexed.name(), () -> {
             var documents = repo.documents();
             var newest = documents.stream().filter(d -> d.name().equals(indexed.name()) && d.status() == INDEXED)

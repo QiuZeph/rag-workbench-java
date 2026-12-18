@@ -8,7 +8,8 @@ import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 
 @Configuration(proxyBeanMethods = false)
-@EnableConfigurationProperties({RagProperties.class, EvalProperties.class, McpHttpProperties.class})
+@EnableConfigurationProperties({RagProperties.class, EvalProperties.class, McpHttpProperties.class,
+        AgenticProperties.class, PreprocessReviewProperties.class})
 public class RagConfiguration {
     @Bean
     JsonNullableModule jsonNullableModule() {

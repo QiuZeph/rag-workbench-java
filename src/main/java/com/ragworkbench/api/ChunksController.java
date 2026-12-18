@@ -30,11 +30,15 @@ public class ChunksController {
 
     @GetMapping
     ChunkList list(@RequestParam(required = false) String docId, @RequestParam(required = false) String kind,
-                   @RequestParam(required = false) String needsReview, @RequestParam(required = false) String level) {
+                   @RequestParam(required = false) String needsReview, @RequestParam(required = false) String level,
+                   @RequestParam(required = false) Integer page, @RequestParam(required = false) String issueCode,
+                   @RequestParam(required = false) String sort) {
         var type = ApiInput.optionalEnum(kind, ChunkKind::fromValue);
         if (needsReview != null && !needsReview.isEmpty() && !Set.of("true", "false").contains(needsReview)
-                || level != null && !level.isEmpty() && !Set.of("parent", "child", "all").contains(level)) throw ApiInput.invalid();
+                || level != null && !level.isEmpty() && !Set.of("parent", "child", "all").contains(level)
+                || page != null && page < 1) throw ApiInput.invalid();
         Boolean review = needsReview == null || needsReview.isEmpty() ? null : Boolean.valueOf(needsReview);
+        String codeFilter = issueCode == null || issueCode.isBlank() ? null : issueCode.strip();
         List<ChunkItem> all;
         if (docId == null || docId.isEmpty()) {
             all = repository.documents().stream().flatMap(doc -> repository.chunks(doc.id()).stream()).toList();
@@ -43,10 +47,18 @@ public class ChunksController {
             all = repository.chunks(docId);
         }
         var parents = all.stream().map(ChunkItem::parentId).filter(Objects::nonNull).collect(Collectors.toSet());
-        var items = all.stream().filter(chunk -> (type == null || chunk.kind() == type)
+        var stream = all.stream().filter(chunk -> (type == null || chunk.kind() == type)
                 && (review == null || chunk.needsReview() == review)
                 && (!"parent".equals(level) || parents.contains(chunk.id()))
-                && (!"child".equals(level) || chunk.parentId() != null)).toList();
+                && (!"child".equals(level) || chunk.parentId() != null)
+                && (page == null || chunk.positions().stream().anyMatch(p -> p.page() == page))
+                && (codeFilter == null || (chunk.meta() != null && chunk.meta().qualityIssueCodes() != null
+                && chunk.meta().qualityIssueCodes().contains(codeFilter))));
+        if ("risk".equals(sort)) {
+            stream = stream.sorted(java.util.Comparator.comparing((ChunkItem c) -> !c.needsReview())
+                    .thenComparingInt(ChunkItem::ordinal));
+        }
+        var items = stream.toList();
         return new ChunkList(items, items.size());
     }
 

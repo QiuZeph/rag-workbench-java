@@ -39,7 +39,8 @@ import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 
-@SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.NONE, properties = "rag.mode=mock")
+@SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.NONE,
+        properties = {"rag.mode=mock", "rag.review.default-mode=manual"})
 class Phase2EndToEndWorkbenchTest {
     private static final ParseRequest OPTIONS = new ParseRequest(null, ParserMode.PDFJS, null, 2, 2, 0d);
     private static final ParseRequest PAGE_OPTIONS = new ParseRequest(PipelineType.TABLE_KV, ParserMode.PDFJS, null, null, null, null);

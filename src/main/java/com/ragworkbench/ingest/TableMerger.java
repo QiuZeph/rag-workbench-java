@@ -102,8 +102,17 @@ public final class TableMerger {
             var span = new ArrayList<>(pages);
             span.add(page);
             var positions = PositionUtils.mergePositions(Stream.concat(previous.positions().stream(), current.positions().stream()).toList());
+            var sourceIds = new ArrayList<String>();
+            if (m.sourceBlockIds() != null && !m.sourceBlockIds().isEmpty()) sourceIds.addAll(m.sourceBlockIds());
+            else sourceIds.add(previous.id());
+            if (current.meta().sourceBlockIds() != null && !current.meta().sourceBlockIds().isEmpty()) {
+                current.meta().sourceBlockIds().forEach(id -> { if (!sourceIds.contains(id)) sourceIds.add(id); });
+            } else if (!sourceIds.contains(current.id())) {
+                sourceIds.add(current.id());
+            }
             var meta = new ChunkMeta(m.parser(), m.pipelineType(), m.clauseNo(), rows.size(), List.copyOf(span),
-                    Boolean.TRUE.equals(m.tableHeaderDeduped()) || dedup, tableHtml(rows), m.ocrFixed(), m.ocrDiffSummary(), m.lowConfidence());
+                    Boolean.TRUE.equals(m.tableHeaderDeduped()) || dedup, tableHtml(rows), m.ocrFixed(), m.ocrDiffSummary(), m.lowConfidence(),
+                    List.copyOf(sourceIds), m.qualityIssueCodes(), m.qualitySeverity(), m.sheetName(), 1, rows.size());
             result.set(result.size() - 1, new ParsedBlock(previous.id(), previous.kind(), markdownTable(rows), positions,
                     previous.headingPath(), previous.page(), current.charHeight(), rows, previous.imageUrl(),
                     previous.needsReview() || current.needsReview(), meta));

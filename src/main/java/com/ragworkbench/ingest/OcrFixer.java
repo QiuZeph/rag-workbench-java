@@ -22,8 +22,11 @@ import java.util.regex.Pattern;
 public class OcrFixer {
     private static final Pattern URL = Pattern.compile("https?://[^\\s<>\"'，。；]+", Pattern.UNICODE_CHARACTER_CLASS);
     private static final Pattern ID = Pattern.compile("\\b[A-Z]{2,}-\\d+\\b|\\b\\d{4}-\\d{2}(?:-\\d{2})?\\b|ISBN[\\d -]+");
-    private static final Pattern PROTECTED = Pattern.compile(URL.pattern() + "|" + ID.pattern()
-            + "|\\d+(?:[.,]\\d+)*|[A-Z]{2,}[A-Za-z0-9-]*");
+    private static final Pattern BUSINESS_CRITICAL = Pattern.compile(
+            "[¥￥$€]\\s*\\d+(?:[.,]\\d+)*|\\d+(?:[.,]\\d+)*(?:%|万元|千元|元|天|日|小时|个月|年|件|台|kg|kW|V|A)|"
+            + "\\d{4}年\\d{1,2}月\\d{1,2}日|第[一二三四五六七八九十百零0-9]+[条款项]");
+    private static final Pattern PROTECTED = Pattern.compile(URL.pattern() + "|" + ID.pattern() + "|"
+            + BUSINESS_CRITICAL.pattern() + "|\\d+(?:[.,]\\d+)*|[A-Z]{2,}[A-Za-z0-9-]*");
     private static final Pattern GARBLED = Pattern.compile("[\\uFFFD\\u0000-\\u0008□]");
     private static final Pattern DATE = Pattern.compile("\\b(\\d{4})-(\\d{2})-(\\d{2})\\b");
     private static final Pattern ISBN = Pattern.compile("(?i)ISBN(?:-1[03])?[:\\s]*([0-9X-]{10,17})");

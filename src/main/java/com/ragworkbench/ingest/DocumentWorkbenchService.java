@@ -1,12 +1,14 @@
 package com.ragworkbench.ingest;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.ragworkbench.config.PreprocessReviewProperties;
 import com.ragworkbench.contract.ChunkItem;
 import com.ragworkbench.contract.ChunkPosition;
 import com.ragworkbench.contract.DocumentItem;
 import com.ragworkbench.contract.DocumentStatus;
 import com.ragworkbench.contract.JobState;
 import com.ragworkbench.contract.PipelineType;
+import com.ragworkbench.contract.ReviewMode;
 import com.ragworkbench.error.RagException;
 import com.ragworkbench.shared.DocumentAccess;
 import com.ragworkbench.shared.TextUtils;
@@ -18,6 +20,7 @@ import com.ragworkbench.storage.object.StoredObjectStream;
 import com.ragworkbench.storage.queue.IngestQueue;
 import com.ragworkbench.storage.repo.ChunkEdit;
 import com.ragworkbench.storage.repo.Repository;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 
@@ -64,9 +67,17 @@ public class DocumentWorkbenchService {
     private final UploadMimeValidator validator;
     private final ObjectMapper json;
     private final IngestQueue queue;
+    private final PreprocessReviewProperties reviewProperties;
 
     public DocumentWorkbenchService(Repository repo, ObjectStore objects, DocStoreConnection store,
                                     DistributedLock lock, UploadMimeValidator validator, ObjectMapper json, IngestQueue queue) {
+        this(repo, objects, store, lock, validator, json, queue, PreprocessReviewProperties.defaults());
+    }
+
+    @Autowired
+    public DocumentWorkbenchService(Repository repo, ObjectStore objects, DocStoreConnection store,
+                                    DistributedLock lock, UploadMimeValidator validator, ObjectMapper json,
+                                    IngestQueue queue, PreprocessReviewProperties reviewProperties) {
         this.repo = repo;
         this.objects = objects;
         this.store = store;
@@ -74,10 +85,16 @@ public class DocumentWorkbenchService {
         this.validator = validator;
         this.json = json;
         this.queue = queue;
+        this.reviewProperties = reviewProperties;
     }
 
     public UploadResult upload(String filename, InputStream input, long contentLength,
                                PipelineType pipelineType, DocumentAccess access) throws IOException {
+        return upload(filename, input, contentLength, pipelineType, access, null);
+    }
+
+    public UploadResult upload(String filename, InputStream input, long contentLength,
+                               PipelineType pipelineType, DocumentAccess access, ReviewMode requestedReviewMode) throws IOException {
         String normalized = Normalizer.normalize(Objects.requireNonNull(filename), Normalizer.Form.NFC).replace('\\', '/');
         String name = normalized.substring(normalized.lastIndexOf('/') + 1);
         int dot = name.lastIndexOf('.');
@@ -111,7 +128,7 @@ public class DocumentWorkbenchService {
 
         final UploadResult result;
         try {
-            result = lock.runWithLock("upload", () -> registerUpload(id, name, ext, metadata, pipelineType, access));
+            result = lock.runWithLock("upload", () -> registerUpload(id, name, ext, metadata, pipelineType, access, requestedReviewMode));
         } catch (RuntimeException e) {
             cleanupUpload(id, e);
             throw e;
@@ -121,16 +138,19 @@ public class DocumentWorkbenchService {
     }
 
     private UploadResult registerUpload(String id, String name, String ext, StoredObjectMeta metadata,
-                                        PipelineType pipeline, DocumentAccess access) {
+                                        PipelineType pipeline, DocumentAccess access, ReviewMode requestedReviewMode) {
         var docs = repo.documents();
         var same = docs.stream().filter(d -> d.sha256().equals(metadata.sha256())).findFirst();
         if (same.isPresent()) return new UploadResult(same.get(), true);
 
         int version = docs.stream().filter(d -> d.name().equals(name)).mapToInt(DocumentItem::version).max().orElse(0) + 1;
         long now = System.currentTimeMillis();
+        String dept = access == null ? null : access.department();
+        ReviewMode effectiveMode = reviewProperties.effectiveMode(requestedReviewMode, name, dept);
         var doc = new DocumentItem(id, name, ext, metadata.contentLength(), metadata.sha256(), version, UPLOADED,
                 pipeline == null ? ParserRouter.defaultPipeline(ext) : pipeline, null, null, null, 0, 0, null,
-                access == null ? null : access.department(), access == null ? null : access.accessRoles(), now, now);
+                dept, access == null ? null : access.accessRoles(), now, now)
+                .withReviewAndArtifacts(effectiveMode, null, null, null, null, null, null, null);
         try {
             repo.insertDocument(doc);
         } catch (RuntimeException e) {
@@ -291,22 +311,44 @@ public class DocumentWorkbenchService {
     }
 
     public AccessResult patchDocAccess(String id, DocumentAccess changes) {
+        return patchDocMetadata(id, changes, null);
+    }
+
+    public AccessResult patchDocMetadata(String id, DocumentAccess changes, ReviewMode requestedReviewMode) {
         return lock.runWithLock("ingest-archive:" + requireDocument(id).name(), () -> lock.runWithLock(id, () -> {
             var doc = requireDocument(id);
             requireIdle(doc);
             var updated = new DocumentAccess(changes.department() == null ? doc.department() : changes.department(),
                     changes.accessRoles() == null ? doc.accessRoles() : changes.accessRoles());
-            if (Objects.equals(updated.department(), doc.department()) && Objects.equals(updated.accessRoles(), doc.accessRoles())) {
+            ReviewMode targetMode = requestedReviewMode != null
+                    ? reviewProperties.effectiveMode(requestedReviewMode, doc.name(), updated.department())
+                    : reviewProperties.effectiveMode(doc.reviewMode(), doc.name(), updated.department());
+            if (requestedReviewMode != null && requestedReviewMode != ReviewMode.MANUAL
+                    && reviewProperties.requiresForcedManual(doc.name(), updated.department())) {
+                throw error("FORCED_MANUAL_POLICY",
+                        "高风险文档或部门策略要求强制人工审核（MANUAL），不允许普通请求降级审核模式。",
+                        HttpStatus.FORBIDDEN, false);
+            }
+            boolean accessUnchanged = Objects.equals(updated.department(), doc.department())
+                    && Objects.equals(updated.accessRoles(), doc.accessRoles());
+            boolean modeUnchanged = Objects.equals(targetMode, doc.reviewMode());
+            if (accessUnchanged && modeUnchanged) {
                 return new AccessResult(doc, 0);
             }
             long now = IngestRecords.after(doc);
-            var document = IngestRecords.withAccess(doc, doc.status(), updated, now, doc.errorMsg());
-            if (doc.status() != INDEXED && doc.status() != ARCHIVED) {
+            var document = IngestRecords.withAccess(doc, doc.status(), updated, now, doc.errorMsg())
+                    .withReviewAndArtifacts(targetMode, doc.qualityStatus(), doc.qualityIssueCount(),
+                            doc.approvalSource(), doc.approvedBy(), doc.approvedAt(),
+                            doc.layoutSnapshotKey(), doc.qualityReportKey());
+            if (accessUnchanged || (doc.status() != INDEXED && doc.status() != ARCHIVED)) {
                 repo.saveDocument(document);
                 return new AccessResult(document, 0);
             }
             var ids = repo.chunks(id).stream().map(ChunkItem::id).toList();
-            repo.saveDocument(IngestRecords.withAccess(doc, INDEXING, updated, now, null));
+            repo.saveDocument(IngestRecords.withAccess(doc, INDEXING, updated, now, null)
+                    .withReviewAndArtifacts(targetMode, doc.qualityStatus(), doc.qualityIssueCount(),
+                            doc.approvalSource(), doc.approvedBy(), doc.approvedAt(),
+                            doc.layoutSnapshotKey(), doc.qualityReportKey()));
             try {
                 long synced = store.updateAccess(id, updated, ids);
                 if (synced != ids.size()) {
@@ -316,7 +358,10 @@ public class DocumentWorkbenchService {
                 return new AccessResult(document, synced);
             } catch (RuntimeException e) {
                 try {
-                    repo.saveDocument(IngestRecords.withAccess(doc, INDEX_FAILED, updated, now, "权限同步失败，请重新入库。"));
+                    repo.saveDocument(IngestRecords.withAccess(doc, INDEX_FAILED, updated, now, "权限同步失败，请重新入库。")
+                            .withReviewAndArtifacts(targetMode, doc.qualityStatus(), doc.qualityIssueCount(),
+                                    doc.approvalSource(), doc.approvedBy(), doc.approvedAt(),
+                                    doc.layoutSnapshotKey(), doc.qualityReportKey()));
                 } catch (RuntimeException persistenceFailure) {
                     e.addSuppressed(persistenceFailure);
                 }

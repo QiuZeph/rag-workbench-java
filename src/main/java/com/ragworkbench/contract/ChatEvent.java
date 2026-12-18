@@ -11,6 +11,7 @@ import java.util.List;
 @JsonTypeInfo(use = JsonTypeInfo.Id.NAME, include = JsonTypeInfo.As.EXISTING_PROPERTY, property = "type")
 @JsonSubTypes({
         @JsonSubTypes.Type(value = ChatEvent.Meta.class, name = "meta"),
+        @JsonSubTypes.Type(value = ChatEvent.Stage.class, name = "stage"),
         @JsonSubTypes.Type(value = ChatEvent.Retrieval.class, name = "retrieval"),
         @JsonSubTypes.Type(value = ChatEvent.Token.class, name = "token"),
         @JsonSubTypes.Type(value = ChatEvent.Citations.class, name = "citations"),
@@ -18,13 +19,14 @@ import java.util.List;
         @JsonSubTypes.Type(value = ChatEvent.Error.class, name = "error"),
         @JsonSubTypes.Type(value = ChatEvent.Done.class, name = "done")
 })
-public sealed interface ChatEvent permits ChatEvent.Meta, ChatEvent.Retrieval, ChatEvent.Token,
+public sealed interface ChatEvent permits ChatEvent.Meta, ChatEvent.Stage, ChatEvent.Retrieval, ChatEvent.Token,
         ChatEvent.Citations, ChatEvent.Verification, ChatEvent.Error, ChatEvent.Done {
 
     @JsonProperty("type")
     default String type() {
         return switch (this) {
             case Meta ignored -> "meta";
+            case Stage ignored -> "stage";
             case Retrieval ignored -> "retrieval";
             case Token ignored -> "token";
             case Citations ignored -> "citations";
@@ -33,6 +35,17 @@ public sealed interface ChatEvent permits ChatEvent.Meta, ChatEvent.Retrieval, C
             case Done ignored -> "done";
         };
     }
+
+    record Stage(
+            String stage,
+            int round,
+            int totalSlots,
+            int coveredSlots,
+            int evidenceCount,
+            @JsonInclude(JsonInclude.Include.NON_NULL) String message,
+            @JsonInclude(JsonInclude.Include.NON_NULL) String terminationReason,
+            @JsonInclude(JsonInclude.Include.NON_NULL) Boolean degraded
+    ) implements ChatEvent {}
 
     record Meta(
             RouteDecision route,

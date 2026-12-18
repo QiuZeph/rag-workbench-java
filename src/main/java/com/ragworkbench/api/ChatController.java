@@ -2,6 +2,7 @@ package com.ragworkbench.api;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.ragworkbench.contract.ChatMode;
 import com.ragworkbench.contract.ChatRequest;
 import com.ragworkbench.generate.ChatService;
 import com.ragworkbench.provider.CancellationToken;
@@ -29,7 +30,8 @@ public class ChatController {
         var input = new ApiInput(body);
         var request = new ChatRequest(input.requiredId("sessionId"), input.requiredText("question"), input.ids("docIds", 0),
                 input.bool("fastMode"), input.bool("enableSemanticVerify"), input.role(), input.department(),
-                input.headings(), input.bool("bypassCache"));
+                input.headings(), input.bool("bypassCache"), input.enumeration("mode", ChatMode::fromValue));
+        chat.validateMode(request.mode(), request.fastMode());
         chat.requireSession(request.sessionId());
         var cancel = new CancellationToken();
         var emitter = new SseEmitter(120_000L);

@@ -50,6 +50,7 @@ public interface ObjectStore {
             case "jpg", "jpeg" -> "image/jpeg";
             case "webp" -> "image/webp";
             case "gif" -> "image/gif";
+            case "json" -> "application/json";
             default -> "application/octet-stream";
         };
     }

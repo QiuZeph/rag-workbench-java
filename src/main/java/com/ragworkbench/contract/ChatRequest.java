@@ -12,5 +12,13 @@ public record ChatRequest(
         @JsonInclude(JsonInclude.Include.NON_NULL) String accessRole,
         @JsonInclude(JsonInclude.Include.NON_NULL) String department,
         @JsonInclude(JsonInclude.Include.NON_NULL) List<String> headingPath,
-        @JsonInclude(JsonInclude.Include.NON_NULL) Boolean bypassCache
-) {}
+        @JsonInclude(JsonInclude.Include.NON_NULL) Boolean bypassCache,
+        @JsonInclude(JsonInclude.Include.NON_NULL) ChatMode mode
+) {
+    public ChatRequest(String sessionId, String question, List<String> docIds, Boolean fastMode,
+                       Boolean enableSemanticVerify, String accessRole, String department,
+                       List<String> headingPath, Boolean bypassCache) {
+        this(sessionId, question, docIds, fastMode, enableSemanticVerify, accessRole, department,
+                headingPath, bypassCache, null);
+    }
+}

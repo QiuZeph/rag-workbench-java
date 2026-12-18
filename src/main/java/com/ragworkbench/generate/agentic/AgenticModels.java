@@ -1,0 +1,247 @@
+package com.ragworkbench.generate.agentic;
+
+import com.fasterxml.jackson.annotation.JsonInclude;
+import com.ragworkbench.contract.ChatEvent;
+import com.ragworkbench.contract.CitationItem;
+import com.ragworkbench.contract.EvidenceLevel;
+import com.ragworkbench.contract.RetrievalFilters;
+import com.ragworkbench.contract.RetrieveHit;
+import com.ragworkbench.contract.RouteDecision;
+import com.ragworkbench.contract.TermHit;
+import com.ragworkbench.contract.Verification;
+import com.ragworkbench.storage.repo.SessionRecord.SourceDependency;
+
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+
+public final class AgenticModels {
+    private AgenticModels() {}
+
+    public enum SlotStatus {
+        UNKNOWN,
+        SUPPORTED,
+        MISSING,
+        CONFLICT,
+        FAILED
+    }
+
+    public enum GapKind {
+        MISSING,
+        CONFLICT,
+        NEED_CLARIFICATION,
+        FAILED
+    }
+
+    public record SubQuestion(String id, String question, List<String> constraints) {
+        public SubQuestion {
+            constraints = constraints == null ? List.of() : List.copyOf(constraints);
+        }
+    }
+
+    public static final class Slot {
+        private final String slotId;
+        private final String subQuestionId;
+        private final String factQuestion;
+        private final boolean required;
+        private final List<String> queryHints;
+        private SlotStatus status = SlotStatus.UNKNOWN;
+        private final LinkedHashSet<String> evidenceIds = new LinkedHashSet<>();
+        private String note;
+
+        public Slot(String slotId, String subQuestionId, String factQuestion, boolean required, List<String> queryHints) {
+            this.slotId = slotId;
+            this.subQuestionId = subQuestionId;
+            this.factQuestion = factQuestion;
+            this.required = required;
+            this.queryHints = new ArrayList<>(queryHints == null ? List.of() : queryHints);
+        }
+
+        public String slotId() { return slotId; }
+        public String subQuestionId() { return subQuestionId; }
+        public String factQuestion() { return factQuestion; }
+        public boolean required() { return required; }
+        public List<String> queryHints() { return List.copyOf(queryHints); }
+        public void addQueryHint(String query) {
+            if (query != null && !query.isBlank() && !queryHints.contains(query)) queryHints.add(query);
+        }
+        public SlotStatus status() { return status; }
+        public void status(SlotStatus next) { this.status = next; }
+        public Set<String> evidenceIds() { return Set.copyOf(evidenceIds); }
+        public void addEvidenceId(String id) { if (id != null && !id.isBlank()) evidenceIds.add(id); }
+        public void removeEvidenceIds(Set<String> revoked) { evidenceIds.removeAll(revoked); }
+        public String note() { return note; }
+        public void note(String note) { this.note = note; }
+    }
+
+    public static final class EvidenceEntry {
+        private final String evidenceId;
+        private final RetrieveHit hit;
+        private final String content;
+        private final LinkedHashSet<String> sourceQueries = new LinkedHashSet<>();
+        private final LinkedHashSet<String> slotIds = new LinkedHashSet<>();
+
+        public EvidenceEntry(String evidenceId, RetrieveHit hit, String content) {
+            this.evidenceId = evidenceId;
+            this.hit = hit;
+            this.content = content;
+        }
+
+        public String evidenceId() { return evidenceId; }
+        public RetrieveHit hit() { return hit; }
+        public String content() { return content; }
+        public Set<String> sourceQueries() { return Set.copyOf(sourceQueries); }
+        public Set<String> slotIds() { return Set.copyOf(slotIds); }
+        public void addSourceQuery(String query) { if (query != null && !query.isBlank()) sourceQueries.add(query); }
+        public void addSlotId(String slotId) { if (slotId != null && !slotId.isBlank()) slotIds.add(slotId); }
+    }
+
+    public record DraftClaim(String claimId, String slotId, String conclusion, List<String> evidenceIds, boolean directEvidence) {
+        public DraftClaim {
+            evidenceIds = evidenceIds == null ? List.of() : List.copyOf(evidenceIds);
+        }
+    }
+
+    public record SlotGap(String slotId, String reason, GapKind kind, String rewriteHint) {}
+
+    public record StageTrace(
+            String stage,
+            int round,
+            int totalSlots,
+            int coveredSlots,
+            int evidenceCount,
+            double durationMs,
+            @JsonInclude(JsonInclude.Include.NON_NULL) String terminationReason
+    ) {}
+
+    public record AgenticSummary(
+            String mode,
+            int rounds,
+            int totalSlots,
+            int coveredSlots,
+            int missingSlots,
+            int conflictSlots,
+            int failedSlots,
+            int evidenceCount,
+            int retrievalsUsed,
+            int modelCalls,
+            long estimatedTokens,
+            long actualTokens,
+            String terminationReason,
+            boolean degradedToBasic,
+            @JsonInclude(JsonInclude.Include.NON_NULL) String degradeReason,
+            List<StageTrace> stages
+    ) {}
+
+    public static final class AgenticState {
+        private final String originalQuestion;
+        private final String resolvedQuestion;
+        private final RetrievalFilters filters;
+        private final List<String> explicitDocIds;
+        private final List<SourceDependency> retainedDependencies;
+        private final List<SubQuestion> subQuestions = new ArrayList<>();
+        private final List<Slot> slots = new ArrayList<>();
+        private final LinkedHashMap<String, EvidenceEntry> evidencePool = new LinkedHashMap<>();
+        private final List<DraftClaim> claims = new ArrayList<>();
+        private final List<SlotGap> gaps = new ArrayList<>();
+        private final LinkedHashSet<String> executedQueries = new LinkedHashSet<>();
+        private final LinkedHashMap<String, List<RetrieveHit>> queryResultCache = new LinkedHashMap<>();
+        private final List<TermHit> termHits = new ArrayList<>();
+        private final List<StageTrace> traces = new ArrayList<>();
+        private int round;
+        private int bm25Count;
+        private int vectorCount;
+        private int hydeCount;
+        private boolean relaxPass;
+        private boolean clarificationNeeded;
+        private String clarificationPrompt;
+        private String terminationReason = "completed";
+        private boolean degradedToBasic;
+        private String degradeReason;
+        private RouteDecision route;
+
+        public AgenticState(String originalQuestion, String resolvedQuestion, RetrievalFilters filters,
+                            List<String> explicitDocIds, List<SourceDependency> retainedDependencies) {
+            this.originalQuestion = originalQuestion;
+            this.resolvedQuestion = resolvedQuestion;
+            this.filters = filters;
+            this.explicitDocIds = explicitDocIds == null ? null : List.copyOf(explicitDocIds);
+            this.retainedDependencies = retainedDependencies == null ? List.of() : List.copyOf(retainedDependencies);
+        }
+
+        public String originalQuestion() { return originalQuestion; }
+        public String resolvedQuestion() { return resolvedQuestion; }
+        public RetrievalFilters filters() { return filters; }
+        public List<String> explicitDocIds() { return explicitDocIds; }
+        public List<SourceDependency> retainedDependencies() { return retainedDependencies; }
+        public List<SubQuestion> subQuestions() { return subQuestions; }
+        public List<Slot> slots() { return slots; }
+        public LinkedHashMap<String, EvidenceEntry> evidencePool() { return evidencePool; }
+        public List<DraftClaim> claims() { return claims; }
+        public List<SlotGap> gaps() { return gaps; }
+        public LinkedHashSet<String> executedQueries() { return executedQueries; }
+        public LinkedHashMap<String, List<RetrieveHit>> queryResultCache() { return queryResultCache; }
+        public List<TermHit> termHits() { return termHits; }
+        public List<StageTrace> traces() { return traces; }
+        public int round() { return round; }
+        public void round(int round) { this.round = round; }
+        public int bm25Count() { return bm25Count; }
+        public void addBm25Count(int delta) { this.bm25Count += delta; }
+        public int vectorCount() { return vectorCount; }
+        public void addVectorCount(int delta) { this.vectorCount += delta; }
+        public int hydeCount() { return hydeCount; }
+        public void addHydeCount(int delta) { this.hydeCount += delta; }
+        public boolean relaxPass() { return relaxPass; }
+        public void markRelaxPass(boolean value) { this.relaxPass |= value; }
+        public boolean clarificationNeeded() { return clarificationNeeded; }
+        public void clarification(String prompt) {
+            this.clarificationNeeded = true;
+            this.clarificationPrompt = prompt;
+        }
+        public String clarificationPrompt() { return clarificationPrompt; }
+        public String terminationReason() { return terminationReason; }
+        public void terminationReason(String reason) { this.terminationReason = reason; }
+        public boolean degradedToBasic() { return degradedToBasic; }
+        public String degradeReason() { return degradeReason; }
+        public void markDegraded(String reason) {
+            this.degradedToBasic = true;
+            this.degradeReason = reason;
+        }
+        public RouteDecision route() { return route; }
+        public void route(RouteDecision route) { this.route = route; }
+
+        public int coveredSlots() {
+            return (int) slots.stream().filter(s -> s.status() == SlotStatus.SUPPORTED).count();
+        }
+        public int missingSlots() {
+            return (int) slots.stream().filter(s -> s.status() == SlotStatus.MISSING || s.status() == SlotStatus.UNKNOWN).count();
+        }
+        public int conflictSlots() {
+            return (int) slots.stream().filter(s -> s.status() == SlotStatus.CONFLICT).count();
+        }
+        public int failedSlots() {
+            return (int) slots.stream().filter(s -> s.status() == SlotStatus.FAILED).count();
+        }
+    }
+
+    public record AgenticOutcome(
+            boolean degradedToBasic,
+            String degradeReason,
+            RouteDecision route,
+            List<TermHit> termHits,
+            EvidenceLevel evidenceLevel,
+            boolean relaxPass,
+            int bm25Count,
+            int vectorCount,
+            int hydeCount,
+            List<RetrieveHit> sources,
+            String answer,
+            List<CitationItem> citations,
+            Verification verification,
+            AgenticSummary summary,
+            ChatEvent.TimingsMs timingsMs
+    ) {}
+}

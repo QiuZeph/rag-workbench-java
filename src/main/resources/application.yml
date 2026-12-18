@@ -149,3 +149,34 @@ rag:
     chat-llm:
       permits: ${RAG_RATE_LIMIT_CHAT_LLM_PERMITS:60}
       window-seconds: ${RAG_RATE_LIMIT_CHAT_LLM_WINDOW_SECONDS:60}
+  agentic:
+    enabled: ${RAG_AGENTIC_ENABLED:true}
+    max-sub-questions: ${RAG_AGENTIC_MAX_SUB_QUESTIONS:6}
+    max-rounds: ${RAG_AGENTIC_MAX_ROUNDS:3}
+    max-concurrency: ${RAG_AGENTIC_MAX_CONCURRENCY:3}
+    max-retrievals: ${RAG_AGENTIC_MAX_RETRIEVALS:12}
+    timeout-ms: ${RAG_AGENTIC_TIMEOUT_MS:60000}
+    max-total-tokens: ${RAG_AGENTIC_MAX_TOTAL_TOKENS:32000}
+    reserved-answer-tokens: ${RAG_AGENTIC_RESERVED_ANSWER_TOKENS:4000}
+    max-transient-retries: ${RAG_AGENTIC_MAX_TRANSIENT_RETRIES:1}
+    prefetch-top-k: ${RAG_AGENTIC_PREFETCH_TOP_K:6}
+    research-top-k: ${RAG_AGENTIC_RESEARCH_TOP_K:5}
+    snippet-full-load-threshold: ${RAG_AGENTIC_SNIPPET_FULL_LOAD_THRESHOLD:480}
+  review:
+    default-mode: ${RAG_REVIEW_DEFAULT_MODE:on_risk}
+    forced-manual-departments: ${RAG_REVIEW_FORCED_MANUAL_DEPARTMENTS:finance,legal}
+    forced-manual-keywords: ${RAG_REVIEW_FORCED_MANUAL_KEYWORDS:合同,财务制度,审批规范}
+    garbled-error-ratio: ${RAG_QUALITY_GARBLED_ERROR_RATIO:0.30}
+    garbled-review-ratio: ${RAG_QUALITY_GARBLED_REVIEW_RATIO:0.08}
+    replacement-char-review-count: ${RAG_QUALITY_REPLACEMENT_CHAR_REVIEW_COUNT:1}
+    zero-width-warning-ratio: ${RAG_QUALITY_ZERO_WIDTH_WARNING_RATIO:0.02}
+    zero-width-review-ratio: ${RAG_QUALITY_ZERO_WIDTH_REVIEW_RATIO:0.10}
+    duplicate-chunk-warning-ratio: ${RAG_QUALITY_DUPLICATE_CHUNK_WARNING_RATIO:0.25}
+    duplicate-chunk-review-ratio: ${RAG_QUALITY_DUPLICATE_CHUNK_REVIEW_RATIO:0.40}
+    ocr-min-confidence: ${RAG_QUALITY_OCR_MIN_CONFIDENCE:0.75}
+    missing-page-coverage-ratio: ${RAG_QUALITY_MISSING_PAGE_COVERAGE_RATIO:0.25}
+    short-chunk-chars: ${RAG_QUALITY_SHORT_CHUNK_CHARS:8}
+    oversized-chunk-units-warning: ${RAG_QUALITY_OVERSIZED_CHUNK_UNITS_WARNING:1800}
+    oversized-chunk-units-review: ${RAG_QUALITY_OVERSIZED_CHUNK_UNITS_REVIEW:3500}
+    bbox-tolerance-pt: ${RAG_QUALITY_BBOX_TOLERANCE_PT:5.0}
+    table-max-rows-per-chunk: ${RAG_CHUNKER_TABLE_MAX_ROWS:20}
