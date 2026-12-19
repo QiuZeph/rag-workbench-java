@@ -628,6 +628,42 @@ class McpServerDualModeTest {
         return HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + endpoint)).timeout(Duration.ofSeconds(10));
     }
 
+    @Test
+    void askKnowledgeBaseExposesStructuredClarificationAndRemainsBackwardCompatible() throws Exception {
+        try (var client = HttpClient.newHttpClient()) {
+            // 1) Normal basic ask: no top-level clarification field (backward compatible)
+            var normal = call(client, ASK, Map.of("question", QUESTION, "mode", "basic"));
+            assertThat(normal.has("clarification")).isFalse();
+            assertThat(normal.path("answer").asText()).isNotBlank();
+
+            // 2) Plan-stage direct clarification in deep mode: structured clarification exposed at top-level & agentic
+            doAnswer(inv -> {
+                GatewayRequest req = inv.getArgument(0);
+                String sys = req.messages().getFirst().content();
+                if (sys.contains("深度检索规划器")) {
+                    return new com.ragworkbench.provider.ModelBackend.Result("""
+                            {"needsClarification":true,"missingSubject":true,
+                             "clarificationQuestion":"请问您想查询哪台设备或哪份文档？",
+                             "missingParams":["设备型号"],
+                             "subQuestions":[],"slots":[]}
+                            """, 40, 30, "stop", null);
+                }
+                return inv.callRealMethod();
+            }).when(gateway).completeDetailed(any(), any());
+            try {
+                var clarified = call(client, ASK, Map.of("question", "这个呢", "mode", "deep"));
+                assertThat(clarified.path("clarification").path("required").asBoolean()).isTrue();
+                assertThat(clarified.path("clarification").path("partialAnswerProvided").asBoolean()).isFalse();
+                assertThat(clarified.path("clarification").path("missingParams").get(0).asText()).isEqualTo("设备型号");
+                assertThat(clarified.path("clarification").path("clarificationQuestion").asText()).contains("哪台设备");
+                assertThat(clarified.path("agentic").path("clarification")).isEqualTo(clarified.path("clarification"));
+                assertThat(clarified.path("citations")).isEmpty();
+            } finally {
+                org.mockito.Mockito.reset(gateway);
+            }
+        }
+    }
+
     private void assertTools(JsonNode tools) {
         assertThat(tools).hasSize(3);
         assertThat(tools).extracting(t -> t.path("name").asText()).containsExactlyInAnyOrder(

@@ -84,7 +84,7 @@ public final class RagMcpToolset {
         tools = List.of(
                 tool("search_knowledge_base", "检索知识库并返回证据、定位坐标与相关性分数。", search, List.of("query"), this::search),
                 tool("list_documents", "列出知识库中的文档，默认仅包含已索引的文档。", list, List.of(), this::list),
-                tool("ask_knowledge_base", "根据知识库证据回答单轮问题，并返回引用与核验结果。", ask, List.of("question"), this::ask));
+                tool("ask_knowledge_base", "根据知识库证据回答单轮问题，并返回引用与核验结果；当缺少用户前提时返回结构化 clarification（含 missingParams、clarificationQuestion 与 partialAnswerProvided），供上层 Agent 决定补参或追问。", ask, List.of("question"), this::ask));
     }
 
     List<SyncToolSpecification> tools() {
@@ -231,7 +231,12 @@ public final class RagMcpToolset {
         response.put("citations", citations);
         response.put("verification", answer.verification());
         response.put("timingsMs", answer.timingsMs());
-        if (answer.agentic() != null) response.put("agentic", answer.agentic());
+        if (answer.agentic() != null) {
+            response.put("agentic", answer.agentic());
+            if (answer.agentic().clarification() != null) {
+                response.put("clarification", answer.agentic().clarification());
+            }
+        }
         return response;
     }
 

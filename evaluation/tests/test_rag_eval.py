@@ -1206,6 +1206,145 @@ class TestBadCaseAndEndToEndOffline(unittest.TestCase):
         self.assertEqual(r0["generation_context_source"], "none_refused_or_clarified")
         self.assertEqual(r0["retrieved_contexts"], ["ret-only"])
 
+    def test_runner_preserves_generation_contexts_for_partial_answer_clarification_and_legacy_compat(self) -> None:
+        class _ClarifyVariantsClient:
+            def list_documents(self, *, allow_preflight: bool = False):
+                return {"items": []}
+
+            def retrieve_debug(self, **kwargs):
+                return {
+                    "bm25Top": [],
+                    "vectorTop": [],
+                    "finalTop": [{"docId": "d1", "docName": "product_catalog_faq.md", "chunkId": "c1", "snippet": "ret-snippet"}],
+                    "cacheHit": False,
+                }
+
+            def ask(self, **kwargs):
+                q = kwargs["question"]
+                if "蓝牙" in q:
+                    return {
+                        "answer": "蓝牙耳机 Pro 降噪深度 42dB[1]。\n需要进一步确认：请您确认订单是否已发货？",
+                        "evidenceLevel": "NORMAL",
+                        "citations": [{"docId": "d1", "chunkId": "c1", "snippet": "cit-snippet"}],
+                        "toolsCalled": ["retrieve"],
+                        "agentic": {
+                            "terminationReason": "clarification_needed",
+                            "totalSlots": 2,
+                            "coveredSlots": 1,
+                            "retrievalsUsed": 1,
+                            "modelCalls": 4,
+                            "actualTokens": 120,
+                            "finalGenerationEvidence": [
+                                {"evidenceId": "d1:v1:c1", "docId": "d1", "docName": "product_catalog_faq.md", "chunkId": "c1", "content": "actual-final-gen-ev"}
+                            ],
+                            "clarification": {
+                                "required": True,
+                                "partialAnswerProvided": True,
+                                "clarificationQuestion": "请您确认订单是否已发货？",
+                                "missingParams": ["订单发货状态"],
+                                "items": [],
+                            },
+                        },
+                        "usage": {"promptTokens": 80, "completionTokens": 40, "totalTokens": 120, "modelCalls": 4},
+                        "timingsMs": {"retrieve": 50, "generate": 40, "verify": 10, "total": 100},
+                    }
+                # Pure clarification / legacy without clarification field
+                return {
+                    "answer": "请您确认订单类型和会员等级？",
+                    "evidenceLevel": "NORMAL",
+                    "citations": [],
+                    "toolsCalled": ["retrieve"],
+                    "agentic": {
+                        "terminationReason": "clarification_needed",
+                        "totalSlots": 1,
+                        "coveredSlots": 0,
+                        "retrievalsUsed": 1,
+                        "modelCalls": 3,
+                        "actualTokens": 80,
+                        "finalGenerationEvidence": [],
+                    },
+                    "usage": {"promptTokens": 50, "completionTokens": 30, "totalTokens": 80, "modelCalls": 3},
+                    "timingsMs": {"retrieve": 30, "generate": 20, "verify": 10, "total": 60},
+                }
+
+        cfg = json.loads((REPO_ROOT / "evaluation/configs/exp_retrieval_and_agentic.json").read_text(encoding="utf-8"))
+        models = json.loads((REPO_ROOT / "evaluation/configs/bailian_models.json").read_text(encoding="utf-8"))
+        cfg["allow_live"] = True
+        cfg["restrict_to_corpus_docs"] = False
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg["output_dir"] = str(Path(tmp) / "runs")
+            cfg["cache_dir"] = str(Path(tmp) / "cache")
+            with mock.patch.dict(os.environ, {"RAG_EVAL_ALLOW_LIVE": "true"}):
+                out = run_evaluation(
+                    config=cfg, models_cfg=models, mode="live", repo_root=REPO_ROOT,
+                    split="dev_debug", case_ids=["ec-051", "ec-064"], run_id="partial-clarify-ctx",
+                    allow_live_flag=True, skip_preflight=True, client_override=_ClarifyVariantsClient(),
+                    ragas_scorer_override=lambda m, r: (0.9, 40),
+                )
+        recs = {r["case_id"]: r for r in out["report"]["records"]}
+        # Partial answer + clarification MUST keep real final_generation_evidence even with terminationReason=clarification_needed
+        self.assertEqual(recs["ec-051"]["generation_context_source"], "final_generation_evidence")
+        self.assertEqual(recs["ec-051"]["generation_contexts"], ["actual-final-gen-ev"])
+        self.assertTrue(recs["ec-051"]["agentic_summary"]["clarification"]["partialAnswerProvided"])
+        self.assertTrue(recs["ec-051"]["clarification_triggered"])
+        # Legacy / pure clarification without partialAnswerProvided stays empty & none_refused_or_clarified
+        self.assertEqual(recs["ec-064"]["generation_context_source"], "none_refused_or_clarified")
+        self.assertEqual(recs["ec-064"]["generation_contexts"], [])
+        self.assertTrue(recs["ec-064"]["clarification_triggered"])
+
+        # Partial answer ending with max_rounds_reached + structured clarification.required=True:
+        # MUST set clarification_triggered=True while preserving actual_termination="max_rounds_reached"!
+        class _MaxRoundsPartialClarifyClient(_ClarifyVariantsClient):
+            def ask(self, **kwargs):
+                res = super().ask(**kwargs)
+                res["agentic"]["terminationReason"] = "max_rounds_reached"
+                return res
+
+        with tempfile.TemporaryDirectory() as tmp2:
+            cfg["output_dir"] = str(Path(tmp2) / "runs")
+            cfg["cache_dir"] = str(Path(tmp2) / "cache")
+            with mock.patch.dict(os.environ, {"RAG_EVAL_ALLOW_LIVE": "true"}):
+                out2 = run_evaluation(
+                    config=cfg, models_cfg=models, mode="live", repo_root=REPO_ROOT,
+                    split="dev_debug", case_ids=["ec-051"], run_id="partial-clarify-max-rounds",
+                    allow_live_flag=True, skip_preflight=True, client_override=_MaxRoundsPartialClarifyClient(),
+                    ragas_scorer_override=lambda m, r: (0.9, 40),
+                )
+        r_max = out2["report"]["records"][0]
+        self.assertEqual(r_max["actual_termination"], "max_rounds_reached")
+        self.assertTrue(r_max["clarification_triggered"])
+        self.assertEqual(r_max["generation_context_source"], "final_generation_evidence")
+        self.assertEqual(r_max["generation_contexts"], ["actual-final-gen-ev"])
+
+        # Generalization metrics MUST distinguish structured clarification vs actual behavior vs termination state
+        from rag_eval.adapters.deepeval_adapter import compute_generalization_metrics
+        gm = compute_generalization_metrics([
+            {
+                "expected_behavior": "clarify",
+                "actual_termination": "max_rounds_reached",
+                "clarification_triggered": True,
+                "actual_clarification_behavior": True,
+                "agentic_summary": {"clarification": {"required": True, "partialAnswerProvided": True}},
+                "answer": "请您确认订单是否已发货？",
+                "agentic_metrics": [],
+            },
+            {
+                "expected_behavior": "clarify",
+                "actual_termination": "clarification_needed",
+                "clarification_triggered": True,
+                "actual_clarification_behavior": True,
+                "agentic_summary": {"clarification": {"required": True, "partialAnswerProvided": False}},
+                "answer": "请您确认会员等级？",
+                "agentic_metrics": [],
+            },
+        ])
+        clar_gm = gm["clarification"]
+        self.assertEqual(clar_gm["structured_clarification_hits"], 2)
+        self.assertEqual(clar_gm["actual_clarification_behavior_hits"], 2)
+        self.assertEqual(clar_gm["termination_clarification_hits"], 1)
+        self.assertEqual(clar_gm["necessary_clarification_hits"], 1)
+        self.assertEqual(clar_gm["necessary_clarification_recall"], 0.5)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

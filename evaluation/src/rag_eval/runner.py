@@ -484,6 +484,7 @@ def run_evaluation(
             {"docId": c.get("docId"), "chunkId": c.get("chunkId"), "snippet": c.get("snippet")}
             for c in (ask_res.get("citations") or [])
         ]
+        clar_meta = ag_meta.get("clarification") if isinstance(ag_meta.get("clarification"), dict) else None
         compact_agentic = {
             "terminationReason": ag_meta.get("terminationReason", ""),
             "degradedToBasic": bool(ag_meta.get("degradedToBasic", False)),
@@ -491,11 +492,18 @@ def run_evaluation(
             "totalSlots": int(ag_meta.get("totalSlots") or 0),
             "coveredSlots": int(ag_meta.get("coveredSlots") or 0),
         }
+        if clar_meta is not None:
+            compact_agentic["clarification"] = clar_meta
         retrieved_contexts = [h.get("snippet", "") for h in (ret_debug.get("finalTop") or [])[:5]]
         final_gen_ev = ag_meta.get("finalGenerationEvidence") or []
         ev_level_upper = str(ask_res.get("evidenceLevel") or "").upper()
         term_reason = str(ag_meta.get("terminationReason") or "")
-        if ev_level_upper == "REFUSED" or term_reason == "clarification_needed":
+        # Distinguish pure clarification from partial-answer + clarification:
+        # - Historical records without `clarification` default partialAnswerProvided=False (backward-compatible).
+        # - When partialAnswerProvided=True, MUST preserve real final_generation_evidence instead of wiping it!
+        partial_answer_provided = bool((clar_meta or {}).get("partialAnswerProvided", False))
+        is_pure_clarification = term_reason == "clarification_needed" and not partial_answer_provided
+        if ev_level_upper == "REFUSED" or is_pure_clarification:
             generation_contexts = []
             generation_evidence_ids = []
             generation_context_source = "none_refused_or_clarified"
@@ -545,7 +553,10 @@ def run_evaluation(
             "citations": compact_citations,
             "citations_count": len(compact_citations),
             "agentic_summary": compact_agentic,
-            "clarification_triggered": ag_meta.get("terminationReason") == "clarification_needed",
+            "clarification_triggered": (
+                term_reason == "clarification_needed"
+                or bool((clar_meta or {}).get("required", False))
+            ),
             "actual_clarification_behavior": has_actual_clarification_behavior(answer_text),
             "plan_attempts": int(ag_meta.get("planAttempts") or (2 if ag_meta.get("degradedToBasic") else 1)),
             "retrieved_contexts": retrieved_contexts,

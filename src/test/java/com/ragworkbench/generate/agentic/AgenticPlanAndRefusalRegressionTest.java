@@ -1007,4 +1007,426 @@ class AgenticPlanAndRefusalRegressionTest {
             assertThat(d.failureType()).isEqualTo("SCHEMA_MISSING_FIELDS");
         });
     }
+
+    private static ModelBackend.Result stopResult(String text) {
+        return new ModelBackend.Result(text, 80, 40, "stop", 0L);
+    }
+
+    @Test
+    void draftStaleClarificationDoesNotOverrideSemanticScaSupportedAndAllowsPartialAnswer() {
+        // Reproduces ec-074: Draft flags s1 as need_clarification while emitting valid claim,
+        // Semantic SCA overrules s1 -> supported and marks s2 -> missing.
+        var traceProps = defaultProps().withVerificationOptions(AgenticProperties.VerificationProfile.STRICT, true);
+        var harness = new Harness(traceProps, inv -> {
+            String sys = inv.messages().getFirst().content();
+            if (sys.contains("深度检索规划器")) {
+                return stopResult("""
+                        {"needsClarification":false,"clarificationQuestion":"",
+                         "subQuestions":[{"id":"q1","question":"普通非质量问题退货运费谁承担","constraints":[]},
+                                         {"id":"q2","question":"退货保价费怎么算","constraints":[]}],
+                         "slots":[{"slotId":"s1","subQuestionId":"q1","factQuestion":"普通非质量问题退货未买运费险运费承担方","required":true,"queryHints":["非质量问题 退货 运费"]},
+                                  {"slotId":"s2","subQuestionId":"q2","factQuestion":"退货快递保价费计算方式","required":true,"queryHints":["退货 保价费"]}]}
+                        """);
+            }
+            if (sys.contains("草稿生成器")) {
+                return stopResult("""
+                        {"claims":[{"claimId":"c1","slotId":"s1","conclusion":"普通非质量问题退货由买家承担运费，不补贴一半。","evidenceIds":["doc-p:v1:c-p1"],"directEvidence":true}],
+                         "gaps":[{"slotId":"s1","reason":"证据仅说明非质量问题买家承担运费，未说明是否618主会场下单","kind":"need_clarification","hint":""},
+                                 {"slotId":"s2","reason":"证据中未提及保价费","kind":"missing","hint":"保价费"}]}
+                        """);
+            }
+            if (sys.contains("充分性审查器")) {
+                return stopResult("""
+                        {"slots":[{"slotId":"s1","status":"supported","reason":"用户已明示普通非质量问题且未买运费险，由买家承担运费","rewriteHint":""},
+                                  {"slotId":"s2","status":"missing","reason":"无保价费依据","rewriteHint":"快递保价费"}]}
+                        """);
+            }
+            if (sys.contains("检索缺口改写器")) {
+                return stopResult("{\"queries\":[]}");
+            }
+            return stopResult("普通非质量问题退货由买家承担运费[1]。关于退货快递保价费，当前知识库未找到相关依据。");
+        });
+        harness.seedDoc("doc-p", "policy_v2.md", ChunkKind.TEXT, Map.of(
+                "c-p1", "非质量问题退货由买家承担运费；如已购买运费险，按保单最高赔付 12 元。"));
+
+        var res = harness.chat.ask(new AskRequest("普通非质量问题退货没买运费险平台补贴一半吗？保价费怎么算？",
+                false, null, null, null, null, 5, true, ChatMode.DEEP), new CancellationToken());
+
+        assertThat(res.agentic().terminationReason()).isNotEqualTo("clarification_needed");
+        assertThat(res.agentic().coveredSlots()).isEqualTo(1);
+        assertThat(res.agentic().clarification()).isNull();
+        assertThat(res.citations()).isNotEmpty();
+        assertThat(res.answer()).contains("买家承担运费").contains("保价费");
+        assertThat(res.agentic().finalGenerationEvidence()).isNotEmpty();
+    }
+
+    @Test
+    void semanticScaFailureKeepsDraftClarificationConservativelyEvenWithValidClaims() {
+        // Constraint 2: when semantic SCA fails, do NOT guess user's specific branch even if Draft has valid claims!
+        var traceProps = defaultProps().withVerificationOptions(AgenticProperties.VerificationProfile.STRICT, true);
+        var harness = new Harness(traceProps, inv -> {
+            String sys = inv.messages().getFirst().content();
+            if (sys.contains("深度检索规划器")) {
+                return stopResult("""
+                        {"needsClarification":false,"clarificationQuestion":"",
+                         "subQuestions":[{"id":"q1","question":"我这笔订单取消后多久退款","constraints":[]}],
+                         "slots":[{"slotId":"s1","subQuestionId":"q1","factQuestion":"我这笔订单取消后退款到账时效","required":true,"queryHints":["订单取消 退款到账"]}]}
+                        """);
+            }
+            if (sys.contains("草稿生成器")) {
+                return stopResult("""
+                        {"claims":[{"claimId":"c1","slotId":"s1","conclusion":"未发货订单取消后2小时内原路退回；已签收退货质检通过后3个工作日内退回。","evidenceIds":["doc-r:v1:c-r1"],"directEvidence":true}],
+                         "gaps":[{"slotId":"s1","reason":"用户未提供订单发货状态","kind":"need_clarification","clarificationQuestion":"请您确认该订单目前是否已发货或已签收退货？","missingParams":["订单发货状态"]}]}
+                        """);
+            }
+            if (sys.contains("充分性审查器")) {
+                throw new RuntimeException("simulated semantic SCA outage");
+            }
+            return stopResult("不应在纯澄清场景进入最终生成");
+        });
+        harness.seedDoc("doc-r", "refund.md", ChunkKind.TEXT, Map.of(
+                "c-r1", "未发货订单申请退款后 2 小时内自动原路退回；已签收退货包裹质检通过后 3 个工作日内原路退款。"));
+
+        var res = harness.chat.ask(new AskRequest("我这笔订单取消后退款多久到账？",
+                false, null, null, null, null, 5, true, ChatMode.DEEP), new CancellationToken());
+
+        assertThat(res.agentic().terminationReason()).isEqualTo("clarification_needed");
+        assertThat(res.agentic().clarification()).isNotNull();
+        assertThat(res.agentic().clarification().required()).isTrue();
+        assertThat(res.agentic().clarification().partialAnswerProvided()).isFalse();
+        assertThat(res.agentic().clarification().missingParams()).containsExactly("订单发货状态");
+        assertThat(res.answer()).contains("是否已发货");
+        assertThat(res.citations()).isEmpty();
+    }
+
+    @Test
+    void mixedSlotsProducePartialAnswerWithoutDuplicateMissingNoticeAndRefreshPerRoundAndGuardEmptyConflict() {
+        // Part A: s1=SUPPORTED, s2=MISSING (no evidence), s3=NEED_CLARIFICATION -> partial answer + distinct notices (Constraint 3)
+        var traceProps = defaultProps().withVerificationOptions(AgenticProperties.VerificationProfile.STRICT, true);
+        var harnessA = new Harness(traceProps, inv -> {
+            String sys = inv.messages().getFirst().content();
+            if (sys.contains("深度检索规划器")) {
+                return stopResult("""
+                        {"needsClarification":false,"clarificationQuestion":"",
+                         "subQuestions":[{"id":"q1","question":"键盘K87保修期","constraints":[]},
+                                         {"id":"q2","question":"保价费怎么算","constraints":[]},
+                                         {"id":"q3","question":"我这笔订单退款多久到账","constraints":[]}],
+                         "slots":[{"slotId":"s1","subQuestionId":"q1","factQuestion":"机械键盘K87保修期","required":true,"queryHints":["机械键盘K87 保修期"]},
+                                  {"slotId":"s2","subQuestionId":"q2","factQuestion":"退货保价费计算规则","required":true,"queryHints":["退货 保价费"]},
+                                  {"slotId":"s3","subQuestionId":"q3","factQuestion":"个人订单取消退款到账时效","required":true,"queryHints":["订单取消 退款时效"]}]}
+                        """);
+            }
+            if (sys.contains("草稿生成器")) {
+                return stopResult("""
+                        {"claims":[{"claimId":"c1","slotId":"s1","conclusion":"机械键盘 K87 保修期为 24 个月。","evidenceIds":["doc-m:v1:c-m1"],"directEvidence":true}],
+                         "gaps":[{"slotId":"s2","reason":"无保价费证据","kind":"missing","hint":"保价费"},
+                                 {"slotId":"s3","reason":"缺少发货状态","kind":"need_clarification","hint":""}]}
+                        """);
+            }
+            if (sys.contains("充分性审查器")) {
+                return stopResult("""
+                        {"slots":[{"slotId":"s1","status":"supported","reason":"已核实","rewriteHint":""},
+                                  {"slotId":"s2","status":"missing","reason":"无依据","rewriteHint":"保价费"},
+                                  {"slotId":"s3","status":"need_clarification","reason":"用户询问的是个人订单退款时效，未提供发货状态，需先澄清","clarificationQuestion":"请您确认该订单目前是否已发货？","missingParams":["订单发货状态"]}]}
+                        """);
+            }
+            if (sys.contains("检索缺口改写器")) {
+                return stopResult("{\"queries\":[]}");
+            }
+            return stopResult("机械键盘 K87 的保修期为 24 个月[1]。");
+        });
+        harnessA.seedDoc("doc-m", "catalog.md", ChunkKind.TEXT, Map.of(
+                "c-m1", "机械键盘 K87（SKU-KB02）整机保修期为 24 个月。"));
+
+        var resA = harnessA.chat.ask(new AskRequest("机械键盘K87保修几年？保价费怎么算？我这笔订单取消后多久退款？",
+                false, null, null, null, null, 5, true, ChatMode.DEEP), new CancellationToken());
+
+        assertThat(resA.citations()).isNotEmpty();
+        assertThat(resA.agentic().finalGenerationEvidence()).isNotEmpty();
+        assertThat(resA.agentic().clarification()).isNotNull();
+        assertThat(resA.agentic().clarification().required()).isTrue();
+        assertThat(resA.agentic().clarification().partialAnswerProvided()).isTrue();
+        assertThat(resA.agentic().clarification().missingParams()).containsExactly("订单发货状态");
+        // Constraint 3: s2 gets missing-evidence notice, s3 gets clarification notice ONLY (NOT in missing-evidence notice!)
+        assertThat(resA.answer()).contains("24 个月");
+        assertThat(resA.answer()).contains("未能找到充分依据：退货保价费计算规则");
+        assertThat(resA.answer()).doesNotContain("未能找到充分依据：个人订单取消退款到账时效");
+        assertThat(resA.answer()).contains("需要进一步确认：请您确认该订单目前是否已发货？");
+        assertThat(resA.answer()).doesNotContain("用户询问的是");
+
+        // Part B: Round 1 clarification resolved in Round 2 -> per-round refresh clears stale clarification (Constraint 4)
+        var scaRound = new AtomicInteger(0);
+        var harnessB = new Harness(traceProps, inv -> {
+            String sys = inv.messages().getFirst().content();
+            if (sys.contains("深度检索规划器")) {
+                return stopResult("""
+                        {"needsClarification":false,"clarificationQuestion":"",
+                         "subQuestions":[{"id":"q1","question":"键盘K87电芯参数","constraints":[]},
+                                         {"id":"q2","question":"键盘K87保修期","constraints":[]}],
+                         "slots":[{"slotId":"s1","subQuestionId":"q1","factQuestion":"内置电芯标称容量","required":true,"queryHints":["无关占位查询词"]},
+                                  {"slotId":"s2","subQuestionId":"q2","factQuestion":"机械键盘K87保修期","required":true,"queryHints":["机械键盘K87 保修期"]}]}
+                        """);
+            }
+            if (sys.contains("草稿生成器")) {
+                if (scaRound.get() == 0) {
+                    return stopResult("""
+                            {"claims":[{"claimId":"c2","slotId":"s2","conclusion":"机械键盘 K87 保修期为 24 个月。","evidenceIds":["doc-b:v1:c-b2"],"directEvidence":true}],
+                             "gaps":[{"slotId":"s1","reason":"首轮未检索到电芯容量","kind":"missing","hint":"电芯容量"}]}
+                            """);
+                }
+                return stopResult("""
+                        {"claims":[{"claimId":"c1","slotId":"s1","conclusion":"内置电芯标称容量为 4000mAh。","evidenceIds":["doc-b-bat:v1:c-b1"],"directEvidence":true},
+                                   {"claimId":"c2","slotId":"s2","conclusion":"机械键盘 K87 保修期为 24 个月。","evidenceIds":["doc-b:v1:c-b2"],"directEvidence":true}],"gaps":[]}
+                        """);
+            }
+            if (sys.contains("充分性审查器")) {
+                if (scaRound.incrementAndGet() == 1) {
+                    return stopResult("""
+                            {"slots":[{"slotId":"s1","status":"missing","reason":"待补检","rewriteHint":"内置电芯标称容量 4000mAh"},
+                                      {"slotId":"s2","status":"need_clarification","reason":"首轮疑似缺前提","clarificationQuestion":"请确认您的键盘型号？","missingParams":["商品型号"]}]}
+                            """);
+                }
+                return stopResult("""
+                        {"slots":[{"slotId":"s1","status":"supported","reason":"已核实","rewriteHint":""},
+                                  {"slotId":"s2","status":"supported","reason":"已核实","rewriteHint":""}]}
+                        """);
+            }
+            if (sys.contains("检索缺口改写器")) {
+                return stopResult("{\"queries\":[{\"slotId\":\"s1\",\"query\":\"内置电芯标称容量 4000mAh\"}]}");
+            }
+            return stopResult("内置电芯标称容量为 4000mAh[1]，机械键盘 K87 保修期为 24 个月[2]。");
+        });
+        harnessB.seedDoc("doc-b", "kbd2.md", ChunkKind.TEXT, Map.of(
+                "c-b2", "机械键盘 K87 保修期为 24 个月。"));
+        harnessB.seedDoc("doc-b-bat", "battery_spec.md", ChunkKind.TEXT, Map.of(
+                "c-b1", "内置电芯标称容量为 4000mAh，支持快充。"));
+
+        var resB = harnessB.chat.ask(new AskRequest("机械键盘K87电芯标称容量和保修期？",
+                false, null, null, null, null, 5, true, ChatMode.DEEP), new CancellationToken());
+        assertThat(scaRound.get()).isEqualTo(2);
+        assertThat(resB.agentic().terminationReason()).isEqualTo("all_slots_supported");
+        assertThat(resB.agentic().clarification()).isNull();
+        assertThat(resB.answer()).doesNotContain("需要进一步确认").doesNotContain("键盘型号");
+
+        // Part C: Unresolved CONFLICT with ZERO verified claims + NEED_CLARIFICATION -> must NOT treat empty CONFLICT as answerable (Constraint 6)
+        var harnessC = new Harness(traceProps, inv -> {
+            String sys = inv.messages().getFirst().content();
+            if (sys.contains("深度检索规划器")) {
+                return stopResult("""
+                        {"needsClarification":false,"clarificationQuestion":"",
+                         "subQuestions":[{"id":"q1","question":"赠品扣款金额","constraints":[]},
+                                         {"id":"q2","question":"我这笔订单能否15天退货","constraints":[]}],
+                         "slots":[{"slotId":"s1","subQuestionId":"q1","factQuestion":"赠品未退回扣款金额","required":true,"queryHints":["赠品 扣款"]},
+                                  {"slotId":"s2","subQuestionId":"q2","factQuestion":"个人订单15天无理由退货资格","required":true,"queryHints":["15天 无理由退货"]}]}
+                        """);
+            }
+            if (sys.contains("草稿生成器")) {
+                // Deliberately cite an unauthorized/non-existent evidenceId on s1 so s1 has ZERO verified claims!
+                return stopResult("""
+                        {"claims":[{"claimId":"c1","slotId":"s1","conclusion":"赠品扣款999元","evidenceIds":["forged-id"],"directEvidence":true},
+                                   {"claimId":"c2","slotId":"s2","conclusion":"普通商品7天无理由退货","evidenceIds":["doc-c:v1:c-c1"],"directEvidence":true}],"gaps":[]}
+                        """);
+            }
+            if (sys.contains("充分性审查器")) {
+                return stopResult("""
+                        {"slots":[{"slotId":"s1","status":"conflict","reason":"模型误报冲突但无有效证据","rewriteHint":""},
+                                  {"slotId":"s2","status":"need_clarification","reason":"用户未提供订单类型","clarificationQuestion":"请确认您的订单是否为VIP或618活动商品？","missingParams":["订单类型"]}]}
+                        """);
+            }
+            if (sys.contains("检索缺口改写器")) {
+                return stopResult("{\"queries\":[]}");
+            }
+            return stopResult("不应生成无证据的空回答");
+        });
+        harnessC.seedDoc("doc-c", "ret.md", ChunkKind.TEXT, Map.of(
+                "c-c1", "普通商品签收后 7 天内支持无理由退货，VIP 会员订单支持 15 天无理由退货。"));
+
+        var resC = harnessC.chat.ask(new AskRequest("赠品扣款多少？我这笔订单能15天退吗？",
+                false, null, null, null, null, 5, true, ChatMode.DEEP), new CancellationToken());
+        assertThat(resC.agentic().terminationReason()).isEqualTo("clarification_needed");
+        assertThat(resC.agentic().conflictSlots()).isEqualTo(0);
+        assertThat(resC.agentic().clarification()).isNotNull();
+        assertThat(resC.agentic().clarification().partialAnswerProvided()).isFalse();
+        assertThat(resC.citations()).isEmpty();
+    }
+
+    @Test
+    void pureClarificationDeduplicatesMultiSlotsSanitizesInternalReasonAndUnifiesPlanClarification() {
+        // Part A: Multi-slot pure clarification with third-person internal reason + duplicate question (Constraints 4 & Problem 3)
+        var traceProps = defaultProps().withVerificationOptions(AgenticProperties.VerificationProfile.STRICT, true);
+        var harnessSca = new Harness(traceProps, inv -> {
+            String sys = inv.messages().getFirst().content();
+            if (sys.contains("深度检索规划器")) {
+                return stopResult("""
+                        {"needsClarification":false,"clarificationQuestion":"",
+                         "subQuestions":[{"id":"q1","question":"我这笔订单能15天无理由退吗","constraints":[]},
+                                         {"id":"q2","question":"退货能免费用运费险吗","constraints":[]}],
+                         "slots":[{"slotId":"s1","subQuestionId":"q1","factQuestion":"个人订单15天无理由退货资格","required":true,"queryHints":["15天 无理由退货"]},
+                                  {"slotId":"s2","subQuestionId":"q2","factQuestion":"个人订单运费险免费退货资格","required":true,"queryHints":["运费险 退货"]}]}
+                        """);
+            }
+            if (sys.contains("草稿生成器")) {
+                return stopResult("""
+                        {"claims":[{"claimId":"c1","slotId":"s1","conclusion":"普通商品7天无理由，VIP或618活动商品15天无理由。","evidenceIds":["doc-q:v1:c-q1"],"directEvidence":true},
+                                   {"claimId":"c2","slotId":"s2","conclusion":"非质量问题买家承担运费，运费险最高赔付12元。","evidenceIds":["doc-q:v1:c-q2"],"directEvidence":true}],"gaps":[]}
+                        """);
+            }
+            if (sys.contains("充分性审查器")) {
+                // s1 intentionally leaks third-person internal analysis and omits clarificationQuestion;
+                // s2 includes a valid user-facing question + overlapping missingParam.
+                return stopResult("""
+                        {"slots":[{"slotId":"s1","status":"need_clarification","reason":"用户询问的是自身具体订单能否走15天无理由退货，但未提供订单类型及会员等级，需先澄清。","clarificationQuestion":"","missingParams":["订单类型","VIP会员等级"]},
+                                  {"slotId":"s2","status":"need_clarification","reason":"用户未说明是否含运费险","clarificationQuestion":"请您确认该订单是否包含运费险以及退货原因？","missingParams":["订单类型","是否含运费险"]}]}
+                        """);
+            }
+            return stopResult("不应进入最终生成");
+        });
+        harnessSca.seedDoc("doc-q", "rules.md", ChunkKind.TEXT, Map.of(
+                "c-q1", "普通商品签收后 7 天内支持无理由退货，VIP 会员或 618 活动商品支持 15 天无理由退货。",
+                "c-q2", "非质量问题退货由买家承担运费；如已购买运费险，按保单最高赔付 12 元。"));
+
+        var resSca = harnessSca.chat.ask(new AskRequest("我买完东西现在想退货，能直接走15天无理由并且免费用运费险吗？",
+                false, null, null, null, null, 5, true, ChatMode.DEEP), new CancellationToken());
+
+        assertThat(resSca.agentic().terminationReason()).isEqualTo("clarification_needed");
+        assertThat(resSca.agentic().clarification()).isNotNull();
+        assertThat(resSca.agentic().clarification().required()).isTrue();
+        assertThat(resSca.agentic().clarification().partialAnswerProvided()).isFalse();
+        assertThat(resSca.agentic().clarification().missingParams())
+                .containsExactly("订单类型", "VIP会员等级", "是否含运费险");
+        assertThat(resSca.agentic().clarification().items()).hasSize(2);
+        assertThat(resSca.answer()).contains("订单类型").contains("运费险");
+        assertThat(resSca.answer()).doesNotContain("用户询问的是").doesNotContain("需先澄清");
+
+        // Part B: Plan-stage direct clarification populates unified ClarificationInfo (Constraint 5)
+        var harnessPlan = new Harness(traceProps, inv -> stopResult("""
+                {"needsClarification":true,"missingSubject":true,
+                 "clarificationQuestion":"请问您想咨询哪一款商品或哪一项具体售后政策？",
+                 "missingParams":["具体商品或政策主题"],
+                 "subQuestions":[],"slots":[]}
+                """));
+        var resPlan = harnessPlan.chat.ask(new AskRequest("这个呢？",
+                false, null, null, null, null, 5, true, ChatMode.DEEP), new CancellationToken());
+        assertThat(resPlan.agentic().terminationReason()).isEqualTo("clarification_needed");
+        assertThat(resPlan.agentic().clarification()).isNotNull();
+        assertThat(resPlan.agentic().clarification().required()).isTrue();
+        assertThat(resPlan.agentic().clarification().partialAnswerProvided()).isFalse();
+        assertThat(resPlan.agentic().clarification().missingParams()).containsExactly("具体商品或政策主题");
+        assertThat(resPlan.agentic().clarification().items()).hasSize(1);
+        assertThat(resPlan.agentic().clarification().items().getFirst().slotId()).isEqualTo("plan");
+        assertThat(resPlan.answer()).contains("请问您想咨询哪一款商品");
+    }
+
+    @Test
+    void clarificationWithNoGroundedSlotsStillReportsIndependentMissingAndFailedSlotsWithoutDuplicatingClarifySlot() {
+        // Edge case: ZERO grounded slots, while s1=NEED_CLARIFICATION, s2=MISSING (no evidence), s3=FAILED (retrieval error).
+        var traceProps = defaultProps().withVerificationOptions(AgenticProperties.VerificationProfile.STRICT, true);
+        var harness = new Harness(traceProps, inv -> {
+            String sys = inv.messages().getFirst().content();
+            if (sys.contains("深度检索规划器")) {
+                return stopResult("""
+                        {"needsClarification":false,"clarificationQuestion":"",
+                         "subQuestions":[{"id":"q1","question":"我这笔订单取消后退款多久到账","constraints":[]},
+                                         {"id":"q2","question":"退货保价费怎么算","constraints":[]}],
+                         "slots":[{"slotId":"s1","subQuestionId":"q1","factQuestion":"个人订单取消退款到账时效","required":true,"queryHints":["订单取消 退款时效"]},
+                                  {"slotId":"s2","subQuestionId":"q2","factQuestion":"退货快递保价费计算方式","required":true,"queryHints":["退货 保价费"]}]}
+                        """);
+            }
+            if (sys.contains("草稿生成器")) {
+                return stopResult("""
+                        {"claims":[{"claimId":"c1","slotId":"s1","conclusion":"未发货2小时退回，已签收退货质检后3工作日退回。","evidenceIds":["doc-e:v1:c-e1"],"directEvidence":true}],
+                         "gaps":[{"slotId":"s2","reason":"文档未涉及保价费","kind":"missing","hint":"保价费"}]}
+                        """);
+            }
+            if (sys.contains("充分性审查器")) {
+                return stopResult("""
+                        {"slots":[{"slotId":"s1","status":"need_clarification","reason":"用户未说明订单发货状态","clarificationQuestion":"请您确认该订单目前是否已发货或已签收退货？","missingParams":["订单发货状态"]},
+                                  {"slotId":"s2","status":"missing","reason":"无保价费依据","rewriteHint":"保价费"}]}
+                        """);
+            }
+            if (sys.contains("检索缺口改写器")) {
+                return stopResult("{\"queries\":[]}");
+            }
+            if (sys.contains("企业知识库问答助手")) {
+                throw new AssertionError("Should not invoke final answer LLM when zero grounded slots exist");
+            }
+            return stopResult("{}");
+        });
+        harness.seedDoc("doc-e", "refund_only.md", ChunkKind.TEXT, Map.of(
+                "c-e1", "未发货订单申请退款后 2 小时内自动原路退回；已签收退货包裹质检通过后 3 个工作日内原路退款。"));
+
+        var res = harness.chat.ask(new AskRequest("我这笔订单取消后退款多久到账？另外退货保价费怎么算？",
+                false, null, null, null, null, 5, true, ChatMode.DEEP), new CancellationToken());
+
+        assertThat(res.agentic().terminationReason()).isEqualTo("clarification_needed");
+        assertThat(res.agentic().clarification()).isNotNull();
+        assertThat(res.agentic().clarification().required()).isTrue();
+        assertThat(res.agentic().clarification().partialAnswerProvided()).isFalse();
+        assertThat(res.agentic().clarification().missingParams()).containsExactly("订单发货状态");
+        assertThat(res.citations()).isEmpty();
+        assertThat(res.agentic().finalGenerationEvidence()).isNull();
+        // Clarification question + independent MISSING notice preserved; NEED_CLARIFICATION slot NOT duplicated in missing notice!
+        assertThat(res.answer()).contains("请您确认该订单目前是否已发货或已签收退货？");
+        assertThat(res.answer()).contains("以下方面在当前授权文档中未能找到充分依据：退货快递保价费计算方式。");
+        assertThat(res.answer()).doesNotContain("未能找到充分依据：个人订单取消退款到账时效");
+
+        // Also cover NEED_CLARIFICATION + FAILED co-existing (with zero grounded slots):
+        // Simulate a non-retryable retrieval failure ONLY on s2's query so s2 becomes SlotStatus.FAILED while s1 is NEED_CLARIFICATION.
+        var failHarness = new Harness(traceProps, inv -> {
+            String sys = inv.messages().getFirst().content();
+            if (sys.contains("深度检索规划器")) {
+                return stopResult("""
+                        {"needsClarification":false,"clarificationQuestion":"",
+                         "subQuestions":[{"id":"q1","question":"我这笔订单取消后退款多久到账","constraints":[]},
+                                         {"id":"q2","question":"保税仓退货清关费","constraints":[]}],
+                         "slots":[{"slotId":"s1","subQuestionId":"q1","factQuestion":"个人订单取消退款到账时效","required":true,"queryHints":["订单取消 退款时效"]},
+                                  {"slotId":"s2","subQuestionId":"q2","factQuestion":"保税仓退货清关费规则","required":true,"queryHints":["故障子查询 清关费"]}]}
+                        """);
+            }
+            if (sys.contains("草稿生成器")) {
+                return stopResult("""
+                        {"claims":[{"claimId":"c1","slotId":"s1","conclusion":"未发货2小时退回，已签收退货质检后3工作日退回。","evidenceIds":["doc-e:v1:c-e1"],"directEvidence":true}],
+                         "gaps":[]}
+                        """);
+            }
+            if (sys.contains("充分性审查器")) {
+                return stopResult("""
+                        {"slots":[{"slotId":"s1","status":"need_clarification","reason":"用户未说明订单发货状态","clarificationQuestion":"请您确认该订单目前是否已发货或已签收退货？","missingParams":["订单发货状态"]},
+                                  {"slotId":"s2","status":"missing","reason":"检索失败","rewriteHint":""}]}
+                        """);
+            }
+            if (sys.contains("检索缺口改写器")) {
+                return stopResult("{\"queries\":[]}");
+            }
+            if (sys.contains("企业知识库问答助手")) {
+                throw new AssertionError("Should not invoke final answer LLM when zero grounded slots exist");
+            }
+            return stopResult("{}");
+        });
+        failHarness.seedDoc("doc-e", "refund_only.md", ChunkKind.TEXT, Map.of(
+                "c-e1", "未发货订单申请退款后 2 小时内自动原路退回；已签收退货包裹质检通过后 3 个工作日内原路退款。"));
+        var failRetrieval = org.mockito.Mockito.spy(failHarness.retrieval);
+        org.mockito.Mockito.doAnswer(inv -> {
+            RetrieveRequest req = inv.getArgument(0);
+            if (req.query() != null && req.query().contains("故障子查询")) {
+                throw new com.ragworkbench.error.RagException(
+                        "SEARCH_BACKEND_ERROR", "mock retrieval failure",
+                        org.springframework.http.HttpStatus.INTERNAL_SERVER_ERROR, false, Map.of());
+            }
+            return inv.callRealMethod();
+        }).when(failRetrieval).retrieve(org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.any());
+        var agenticWithFail = new AgenticRagService(traceProps, failHarness.ragProps, failHarness.repo, failRetrieval, failHarness.gateway, failHarness.verifier);
+        var chatWithFail = new ChatService(failHarness.ragProps, failHarness.repo, failRetrieval, failHarness.gateway, failHarness.lock, failHarness.verifier, agenticWithFail);
+
+        var resFail = chatWithFail.ask(new AskRequest("我这笔订单取消后退款多久到账？另外保税仓退货清关费怎么算？",
+                false, null, null, null, null, 5, true, ChatMode.DEEP), new CancellationToken());
+        assertThat(resFail.agentic().terminationReason()).isEqualTo("clarification_needed");
+        assertThat(resFail.agentic().failedSlots()).isEqualTo(1);
+        assertThat(resFail.agentic().clarification()).isNotNull();
+        assertThat(resFail.agentic().clarification().partialAnswerProvided()).isFalse();
+        assertThat(resFail.citations()).isEmpty();
+        assertThat(resFail.answer()).contains("请您确认该订单目前是否已发货或已签收退货？");
+        assertThat(resFail.answer()).contains("部分子查询执行异常未能核实：保税仓退货清关费规则。");
+        assertThat(resFail.answer()).doesNotContain("未能找到充分依据：个人订单取消退款到账时效");
+    }
 }

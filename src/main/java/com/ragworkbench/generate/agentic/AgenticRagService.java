@@ -142,31 +142,33 @@ public class AgenticRagService {
                     // Stage 6: SCA
                     long scaStart = System.nanoTime();
                     String currentScaViewId = runSca(state, budget, online, cancel);
-                    boolean allCovered = allRequiredSupported(state);
-                    var clarificationGap = state.gaps().stream()
-                            .filter(g -> g.kind() == GapKind.NEED_CLARIFICATION)
-                            .findFirst()
-                            .orElse(null);
+                    boolean hasClarificationGap = state.clarificationNeeded();
+                    boolean allCovered = allRequiredSupported(state) && !hasClarificationGap;
+                    boolean rewritable = hasRewritableGap(state);
+                    boolean hasGrounded = hasAnswerableGroundedContent(state);
                     recordStage(progressSink, state, "sca", round, elapsedMs(scaStart),
-                            clarificationGap != null ? "缺少用户前提信息，需要补充澄清"
-                                    : (allCovered ? "全部必需槽位已获充分支持" : "已评估槽位覆盖与证据冲突"),
-                            clarificationGap != null ? "clarification_needed"
-                                    : (allCovered ? "all_slots_supported" : null));
+                            allCovered ? "全部必需槽位已获充分支持"
+                                    : (hasClarificationGap
+                                            ? (hasGrounded ? "已获得部分可核实证据，部分槽位需用户补充前提" : "缺少用户前提信息，需要补充澄清")
+                                            : "已评估槽位覆盖与证据冲突"),
+                            allCovered ? "all_slots_supported"
+                                    : (hasClarificationGap && !rewritable ? "clarification_needed" : null));
 
-                    if (clarificationGap != null) {
-                        if (!state.clarificationNeeded()) {
-                            String prompt = (clarificationGap.reason() != null && !clarificationGap.reason().isBlank())
-                                    ? clarificationGap.reason()
-                                    : "为避免不同规则冲突导致误判，请补充您的订单类型、会员等级或下单时间等前提信息。";
-                            state.clarification(prompt);
-                        }
-                        recordRoundTrace(state, round, "clarification_needed", List.of());
-                        state.terminationReason("clarification_needed");
-                        return buildClarificationOutcome(state, budget, startNanos);
-                    }
                     if (allCovered) {
                         recordRoundTrace(state, round, null, List.of());
                         state.terminationReason("all_slots_supported");
+                        break;
+                    }
+                    if (hasClarificationGap && !rewritable) {
+                        recordRoundTrace(state, round, "clarification_needed", List.of());
+                        state.terminationReason("clarification_needed");
+                        if (!hasGrounded) {
+                            if (state.clarificationInfo() != null) {
+                                state.setClarification(state.clarificationInfo().withPartialAnswerProvided(false));
+                            }
+                            return buildClarificationOutcome(state, budget, startNanos);
+                        }
+                        // Partial answer + clarification: exit retrieval loop and synthesize grounded slots + clarification prompt.
                         break;
                     }
                     if (state.coveredSlots() > prevCovered) {
@@ -187,7 +189,9 @@ public class AgenticRagService {
                     break;
                 }
                 if (!hasRewritableGap(state)) {
-                    String reason = state.conflictSlots() > 0 ? "conflict_detected" : "no_rewritable_gap";
+                    String reason = state.clarificationNeeded()
+                            ? "clarification_needed"
+                            : (state.conflictSlots() > 0 ? "conflict_detected" : "no_rewritable_gap");
                     recordRoundTrace(state, round, reason, List.of());
                     state.terminationReason(reason);
                     break;
@@ -310,10 +314,11 @@ public class AgenticRagService {
                 规则：
                 1. 简单单事实问题保留 1 个子问题与 1 个槽位即可；复合问题按独立事实点拆解为 2 至 %d 个槽位，不得为了凑数拆分，不得预设结论。若问题要求对多个独立主体/对象进行并列对比（例如同时对比两个商品的多项指标），必须按“主体 × 维度”拆分为单主体原子槽位（总量不超过 %d 个），禁止将多个对比主体合并在同一个槽位中。
                 2. 保留原问题中的商品、日期、金额、数量、否定条件、版本和范围约束。
-                3. 仅在完全无法确定检索对象（例如孤立的“这个呢”）时设置 needsClarification=true、missingSubject=true 并给出 clarificationQuestion。其他问题先检索，不得猜测缺少年份或支付方式等条件，检索后再根据证据决定是否澄清。
+                3. 仅在完全无法确定检索对象（例如孤立的“这个呢”）时设置 needsClarification=true、missingSubject=true，给出面向用户的第二人称 clarificationQuestion 及 missingParams。其他问题先检索，不得猜测缺少年份或支付方式等条件，检索后再根据证据决定是否澄清。
                 4. 严格返回单个 JSON 对象（不要输出额外解释文字）：{
                   "needsClarification": false,
                   "clarificationQuestion": "",
+                  "missingParams": [],
                   "subQuestions": [{"id": "q1", "question": "...", "constraints": ["..."]}],
                   "slots": [{"slotId": "s1", "subQuestionId": "q1", "factQuestion": "...", "required": true, "queryHints": ["..."]}]
                 }""".formatted(properties.maxSubQuestions(), properties.maxSubQuestions(), properties.maxSubQuestions());
@@ -391,10 +396,17 @@ public class AgenticRagService {
                 if (clarifyPrompt.isBlank() || clarifyPrompt.length() > 600) {
                     return PlanParseResult.fail("plan_invalid_clarification", "clarificationQuestion 必须非空且不超过 600 字");
                 }
-                state.clarification(clarifyPrompt);
+                List<String> missingParams = extractStringList(root, "missingParams", "missing_params");
+                if (missingParams.isEmpty()) {
+                    missingParams = List.of("核心查询对象");
+                }
+                String userQuestion = resolveUserClarificationQuestion(clarifyPrompt, missingParams, state.resolvedQuestion());
+                var item = new ClarificationItem("plan", state.resolvedQuestion(), userQuestion, missingParams);
+                state.setClarification(new ClarificationInfo(true, false, userQuestion, missingParams, List.of(item)));
                 state.terminationReason("clarification_needed");
                 return PlanParseResult.ok();
             }
+            state.clearClarification();
 
             JsonNode subsNode = arrayField(root, "subQuestions", "sub_questions");
             JsonNode slotsNode = arrayField(root, "slots", "factSlots", "fact_slots");
@@ -610,11 +622,11 @@ public class AgenticRagService {
                 2. 若某槽位在证据中找不到依据，放入 gaps（kind="missing"）；严禁将无关表头、表格分隔符或无关片段强行绑定到缺证槽位。
                 3. 若多条证据对同一槽位存在实质矛盾，放入 gaps（kind="conflict"）并同时保留引用双方证据的断言。
                 4. 当某槽位涉及不同规则、政策、版本或适用条件对比/冲突，且 evidence 中同时包含各方原始文档与汇总/适用范围说明时，必须在断言的 evidenceIds 中同时绑定各方原始文档的 evidenceId（及汇总说明，如有），不得仅绑定单一汇总说明。
-                5. 若用户针对自身具体情况/单笔订单发问（例如“我这笔订单/我买的商品能不能…”），而证据显示不同前提条件（如发货状态、订单类型、会员等级、活动参与情况等）对应截然不同的结论且用户未提供该关键前提，放入 gaps（kind="need_clarification"）并在 reason 中给出简洁澄清问题。
+                5. 若用户针对自身具体情况/单笔订单发问（例如“我这笔订单/我买的商品能不能…”），而证据显示不同前提条件（如发货状态、订单类型、会员等级、活动参与情况等）对应截然不同的结论且用户未提供该关键前提，可放入 gaps（kind="need_clarification"）作为候选澄清提示，同时提供面向用户的 clarificationQuestion 与 missingParams；若证据已覆盖通用规则或各适用分支，仍应保留对应 claims 交由后续审查终审。
                 6. 证据中的表格数据必须提炼为“字段名=值”的自然语言事实断言，不得直接照搬原始表头行。
                 7. 严格返回 JSON：{
                   "claims": [{"claimId":"c1","slotId":"s1","conclusion":"...","evidenceIds":["..."],"directEvidence":true}],
-                  "gaps": [{"slotId":"s2","reason":"...","kind":"missing|conflict|need_clarification","hint":"..."}]
+                  "gaps": [{"slotId":"s2","reason":"...","kind":"missing|conflict|need_clarification","hint":"...","clarificationQuestion":"","missingParams":[]}]
                 }""";
         var messages = List.of(
                 new Message("system", systemPrompt),
@@ -726,7 +738,11 @@ public class AgenticRagService {
                         default -> GapKind.MISSING;
                     };
                     String hint = node.path("hint").asText("").strip();
-                    validatedGaps.add(new SlotGap(slotId, reason, kind, hint));
+                    String clarifyQuestion = textField(node, "clarificationQuestion", "clarification_question");
+                    List<String> missingParams = extractStringList(node, "missingParams", "missing_params");
+                    validatedGaps.add(new SlotGap(slotId, reason, kind, hint,
+                            clarifyQuestion.isEmpty() ? null : clarifyQuestion,
+                            missingParams.isEmpty() ? null : missingParams));
                 }
             }
 
@@ -751,6 +767,8 @@ public class AgenticRagService {
         }
     }
 
+    private record ClarificationCandidate(String reason, String question, List<String> missingParams) {}
+
     private String runSca(AgenticState state, AgenticBudget budget, boolean online, CancellationToken cancel) {
         purgeUnauthorizedEvidence(state, cancel);
         var scaView = EvidenceViewSelector.selectScaView(state, properties);
@@ -760,15 +778,18 @@ public class AgenticRagService {
         // preserving ONLY passed claims with their valid evidenceIds and recording explicit failure reasons.
         var deterministic = new LinkedHashMap<String, SlotStatus>();
         var slotReasons = new LinkedHashMap<String, String>();
-        var draftClarify = new LinkedHashMap<String, String>();
+        var draftClarify = new LinkedHashMap<String, SlotGap>();
         var conflictSlotIds = new HashSet<String>();
         var perSlotVerified = new LinkedHashMap<String, List<VerifiedClaim>>();
         state.lastRoundFailures().clear();
         for (var g : state.gaps()) {
             if (g.kind() == GapKind.CONFLICT) {
                 conflictSlotIds.add(g.slotId());
-            } else if (g.kind() == GapKind.NEED_CLARIFICATION && g.reason() != null && !g.reason().isBlank()) {
-                draftClarify.putIfAbsent(g.slotId(), g.reason());
+            } else if (g.kind() == GapKind.NEED_CLARIFICATION
+                    && ((g.clarificationQuestion() != null && !g.clarificationQuestion().isBlank())
+                    || (g.reason() != null && !g.reason().isBlank())
+                    || (g.missingParams() != null && !g.missingParams().isEmpty()))) {
+                draftClarify.putIfAbsent(g.slotId(), g);
             }
         }
 
@@ -792,7 +813,7 @@ public class AgenticRagService {
         // 2. Optional semantic SCA check via LLM using ranked + compressed SCA view (Storage != Review).
         var semantic = new LinkedHashMap<String, SlotStatus>();
         var semanticHints = new LinkedHashMap<String, String>();
-        var semanticClarify = new LinkedHashMap<String, String>();
+        var semanticClarify = new LinkedHashMap<String, ClarificationCandidate>();
         var scopeResolvedSlots = new HashSet<String>();
         String semanticScaDegradeReason = null;
         if (state.claims().isEmpty()) {
@@ -823,9 +844,12 @@ public class AgenticRagService {
                     1. 严禁仅凭“发布日期更新”或“多数票”忽略冲突，必须依据明确的适用范围/生效日期/商品类别/规则版本来消歧。
                     2. 若存在冲突且可以通过检索具体消歧条件（如生效日期、适用范围、活动/会员条件、规则版本）进一步确认，请返回 status="conflict" 并在 rewriteHint 中给出具体的消歧检索词；若无法进一步检索消歧，rewriteHint 留空 ""。
                     3. 若冲突已由明确适用范围证据分别覆盖，且用户在询问通用规则对比（而非未指明前提的个人具体订单判定），返回 status="supported" 且 scopeResolved=true，并保留双方引用。
-                    4. 重要澄清判定：即使 deterministic="SUPPORTED" 且证据中已列出多条分支规则，只要用户是在询问**自身具体订单/当前个人场景能否享受某政策或具体时效**（例如“我买完东西现在想退货，能直接…吗”“我这笔订单取消后多久到账”），而不同适用条件（如是否已发货、是否属于活动商品、是否 VIP 会员、商品是否定制/生鲜等）会导向完全不同的结论且用户未提供该关键前提，**必须返回 status="need_clarification"** 并在 reason 中给出简洁明确的澄清问题，不得以罗列全部分支规则代替澄清。
-                    5. 若用户在询问通用的政策规则对比或已给出充分前提条件（例如明确指出了商品 SKU、订单类型或会员身份），不得误判为 need_clarification。
-                    严格返回 JSON：{"slots":[{"slotId":"s1","status":"supported|missing|conflict|need_clarification","reason":"...","rewriteHint":"","scopeResolved":false}]}""";
+                    4. 重要澄清判定：即使 deterministic="SUPPORTED" 且证据中已列出多条分支规则，只要用户是在询问**自身具体订单/当前个人场景能否享受某政策或具体时效**（例如“我买完东西现在想退货，能直接…吗”“我这笔订单取消后多久到账”），而不同适用条件（如是否已发货、是否属于活动商品、是否 VIP 会员、商品是否定制/生鲜等）会导向完全不同的结论且用户未提供该关键前提，**必须返回 status="need_clarification"**。此时必须严格分离：
+                       - reason：简短内部判断理由（<=40字，不直接给用户看）；
+                       - clarificationQuestion：直接面向用户的第二人称简洁提问（例如“请您确认订单是否已发货或已签收退货？”），严禁出现“用户询问的是…”“需先澄清”等第三人称内部分析话术；
+                       - missingParams：缺失的关键前提参数名数组（如 ["订单发货状态","是否VIP会员"]）。
+                    5. 若用户在询问通用的政策规则对比、已给出充分前提条件（例如明确指出了商品 SKU、订单类型、是否购买某服务或会员身份），或问题可通过陈述有依据的条件分支完整回答，不得误判为 need_clarification；对多槽位问题逐槽独立判断，不要因某一槽位需澄清而误伤其他已获充分证据支持的独立槽位。
+                    严格返回 JSON：{"slots":[{"slotId":"s1","status":"supported|missing|conflict|need_clarification","reason":"...","clarificationQuestion":"","missingParams":[],"rewriteHint":"","scopeResolved":false}]}""";
             String mockSca = buildMockScaJson(state, deterministic, slotReasons);
             var expectedSlotIds = state.slots().stream().map(Slot::slotId).collect(Collectors.toCollection(LinkedHashSet::new));
             String scaUserJson = ProviderHttp.json(scaInput);
@@ -858,7 +882,7 @@ public class AgenticRagService {
                     if (root != null && root.path("slots").isArray()) {
                         var attemptSemantic = new LinkedHashMap<String, SlotStatus>();
                         var attemptHints = new LinkedHashMap<String, String>();
-                        var attemptClarify = new LinkedHashMap<String, String>();
+                        var attemptClarify = new LinkedHashMap<String, ClarificationCandidate>();
                         var attemptReasons = new LinkedHashMap<String, String>();
                         var attemptScopeResolved = new HashSet<String>();
                         for (JsonNode node : root.path("slots")) {
@@ -869,7 +893,12 @@ public class AgenticRagService {
                             if (!reason.isEmpty()) attemptReasons.put(sid, reason);
                             if ("need_clarification".equals(st) || "clarification".equals(st)) {
                                 attemptSemantic.put(sid, SlotStatus.MISSING);
-                                attemptClarify.put(sid, !reason.isEmpty() ? reason : "请补充您的具体订单类型或适用前提条件。");
+                                String cq = textField(node, "clarificationQuestion", "clarification_question");
+                                List<String> mp = extractStringList(node, "missingParams", "missing_params");
+                                attemptClarify.put(sid, new ClarificationCandidate(
+                                        reason.isEmpty() ? "缺少用户关键前提条件，需进一步确认。" : reason,
+                                        cq,
+                                        mp));
                                 continue;
                             }
                             SlotStatus parsed = switch (st) {
@@ -915,9 +944,7 @@ public class AgenticRagService {
                     } else {
                         String schemaErr = root == null ? "empty_or_null_json" : "missing_slots_array";
                         JsonFailureType ft = classifyJsonFailure(call, null, schemaErr);
-                        semanticScaDegradeReason = (ft == JsonFailureType.OUTPUT_TRUNCATED || ft == JsonFailureType.SUSPECTED_TRUNCATED)
-                                ? "semantic_sca_invalid_json"
-                                : "semantic_sca_invalid_json";
+                        semanticScaDegradeReason = "semantic_sca_invalid_json";
                         recordStageDiagnostic(state, "sca", attempt + 1, call, ft, schemaErr);
                         LOG.warn("Semantic SCA invalid JSON structure on attempt {}: failureType={} detail={} finishReason={} outTok={}/{} contentChars={} reasoningTok={}",
                                 attempt + 1, ft, schemaErr, call.finishReason(), call.completionTokens(),
@@ -972,47 +999,68 @@ public class AgenticRagService {
             }
         }
 
-        // 3. Conservative combination: deterministic failure cannot be overridden by model self-report,
-        // and a slot with ZERO verified claims can NEVER be marked SUPPORTED (even if scopeResolved=true).
+        // 3. Conservative slot status merge (Priority P1 -> P6):
+        // - P1: det == FAILED -> FAILED
+        // - P2: semantic SCA explicitly returned need_clarification -> MISSING + NEED_CLARIFICATION (user-facing sanitized question)
+        // - P3: semantic SCA did NOT cover this slot (!semProvided) AND Draft flagged NEED_CLARIFICATION -> conservative NEED_CLARIFICATION
+        //       (never guess user's specific branch when semantic SCA failed; once semantic SCA covers the slot, Draft clarification is discarded!)
+        // - P4: hasVerifiedClaims && ((det == CONFLICT && !explicitScopeResolved) || sem == CONFLICT) -> CONFLICT
+        //       (unresolved conflict only counts when actual verified evidence exists!)
+        // - P5: hasVerifiedClaims && (det == SUPPORTED || explicitScopeResolved) && (!semProvided || sem == SUPPORTED) -> SUPPORTED
+        // - P6: otherwise -> MISSING
         var nextGaps = new ArrayList<SlotGap>();
         for (var slot : state.slots()) {
             SlotStatus det = deterministic.getOrDefault(slot.slotId(), SlotStatus.MISSING);
+            boolean semProvided = semantic.containsKey(slot.slotId());
             SlotStatus sem = semantic.get(slot.slotId());
-            String clarifyPrompt = semanticClarify.getOrDefault(slot.slotId(), draftClarify.get(slot.slotId()));
+            ClarificationCandidate semClar = semanticClarify.get(slot.slotId());
+            SlotGap draftClar = draftClarify.get(slot.slotId());
             boolean hasVerifiedClaims = !perSlotVerified.getOrDefault(slot.slotId(), List.of()).isEmpty();
-            SlotStatus finalStatus;
             boolean explicitScopeResolved = hasVerifiedClaims
                     && sem == SlotStatus.SUPPORTED
                     && scopeResolvedSlots.contains(slot.slotId())
                     && !conflictSlotIds.contains(slot.slotId());
+
+            SlotStatus finalStatus;
+            SlotGap slotGap = null;
             if (det == SlotStatus.FAILED) {
                 finalStatus = SlotStatus.FAILED;
-            } else if (clarifyPrompt != null) {
+                String hint = semanticHints.getOrDefault(slot.slotId(), slot.factQuestion());
+                slotGap = new SlotGap(slot.slotId(), slotReasons.getOrDefault(slot.slotId(), "检索异常"), GapKind.FAILED, hint);
+            } else if (semClar != null) {
                 finalStatus = SlotStatus.MISSING;
-            } else if ((det == SlotStatus.CONFLICT && !explicitScopeResolved) || sem == SlotStatus.CONFLICT) {
+                String userQ = resolveUserClarificationQuestion(semClar.question(), semClar.missingParams(), slot.factQuestion(), semClar.reason());
+                slotGap = new SlotGap(slot.slotId(), semClar.reason(), GapKind.NEED_CLARIFICATION, "",
+                        userQ, semClar.missingParams());
+                slotReasons.put(slot.slotId(), semClar.reason());
+            } else if (!semProvided && draftClar != null) {
+                finalStatus = SlotStatus.MISSING;
+                List<String> mp = draftClar.missingParams() == null ? List.of() : draftClar.missingParams();
+                String internalReason = (draftClar.reason() != null && !draftClar.reason().isBlank())
+                        ? draftClar.reason() : "语义审查未覆盖该槽位，保守保留草稿澄清建议。";
+                String userQ = resolveUserClarificationQuestion(draftClar.clarificationQuestion(), mp, slot.factQuestion(), draftClar.reason());
+                slotGap = new SlotGap(slot.slotId(), internalReason, GapKind.NEED_CLARIFICATION, "", userQ, mp);
+                slotReasons.put(slot.slotId(), internalReason);
+            } else if (hasVerifiedClaims && ((det == SlotStatus.CONFLICT && !explicitScopeResolved) || sem == SlotStatus.CONFLICT)) {
                 finalStatus = SlotStatus.CONFLICT;
-            } else if (hasVerifiedClaims && (det == SlotStatus.SUPPORTED || explicitScopeResolved) && (sem == null || sem == SlotStatus.SUPPORTED)) {
+                String hint = semanticHints.getOrDefault(slot.slotId(), "");
+                slotGap = new SlotGap(slot.slotId(), slotReasons.getOrDefault(slot.slotId(), "证据存在冲突"), GapKind.CONFLICT, hint);
+            } else if (hasVerifiedClaims && (det == SlotStatus.SUPPORTED || explicitScopeResolved) && (!semProvided || sem == SlotStatus.SUPPORTED)) {
                 finalStatus = SlotStatus.SUPPORTED;
             } else {
                 finalStatus = SlotStatus.MISSING;
                 if (!hasVerifiedClaims && sem == SlotStatus.SUPPORTED) {
                     slotReasons.put(slot.slotId(), "槽位缺少通过校验的有效断言，禁止仅凭语义或 scopeResolved 判为 SUPPORTED。");
+                } else if (!hasVerifiedClaims && sem == SlotStatus.CONFLICT) {
+                    slotReasons.put(slot.slotId(), "冲突槽位缺少通过校验的有效证据，暂无法并列呈现，按缺证处理。");
                 }
+                String hint = semanticHints.getOrDefault(slot.slotId(), slot.factQuestion());
+                slotGap = new SlotGap(slot.slotId(), slotReasons.getOrDefault(slot.slotId(), "证据不足"), GapKind.MISSING, hint);
             }
             slot.status(finalStatus);
             slot.note(slotReasons.get(slot.slotId()));
-            if (clarifyPrompt != null) {
-                nextGaps.add(new SlotGap(slot.slotId(), clarifyPrompt, GapKind.NEED_CLARIFICATION, ""));
-            } else if (finalStatus == SlotStatus.MISSING || finalStatus == SlotStatus.CONFLICT || finalStatus == SlotStatus.FAILED) {
-                GapKind kind = switch (finalStatus) {
-                    case CONFLICT -> GapKind.CONFLICT;
-                    case FAILED -> GapKind.FAILED;
-                    default -> GapKind.MISSING;
-                };
-                String hint = kind == GapKind.CONFLICT
-                        ? semanticHints.getOrDefault(slot.slotId(), "")
-                        : semanticHints.getOrDefault(slot.slotId(), slot.factQuestion());
-                nextGaps.add(new SlotGap(slot.slotId(), slotReasons.getOrDefault(slot.slotId(), "证据不足"), kind, hint));
+            if (slotGap != null) {
+                nextGaps.add(slotGap);
             }
         }
         state.gaps().clear();
@@ -1032,6 +1080,14 @@ public class AgenticRagService {
                     }
                 }
             }
+        }
+
+        // Refresh clarification state every round from current nextGaps (deduplicated; clears stale resolved clarifications!).
+        ClarificationInfo roundClarification = buildClarificationInfo(state, nextGaps, false);
+        if (roundClarification != null) {
+            state.setClarification(roundClarification);
+        } else {
+            state.clearClarification();
         }
 
         String finalViewId = EvidenceViewSelector.selectScaView(state, properties).viewId();
@@ -1278,6 +1334,14 @@ public class AgenticRagService {
                 : EvidenceViewSelector.selectAnswerSources(state, survivingClaims, properties);
         state.finalGenerationEvidence().clear();
         if (groundedSlotIds.isEmpty() || selectedEntries.isEmpty()) {
+            if (state.clarificationNeeded() && state.clarificationInfo() != null) {
+                // No grounded evidence survived (or all slots need user premise): fall back cleanly to pure clarification.
+                state.setClarification(state.clarificationInfo().withPartialAnswerProvided(false));
+                state.terminationReason("clarification_needed");
+                recordStage(progressSink, state, "answer", state.round(), elapsedMs(genStart),
+                        "缺少可用证据且存在待澄清前提，已返回澄清请求", "clarification_needed");
+                return buildClarificationOutcome(state, budget, startNanos);
+            }
             // No slot passed SCA grounding (neither SUPPORTED nor CONFLICT): refuse cleanly with zero unrelated citations.
             var gates = new Verification.Gates(GateResult.FAIL, GateResult.SKIPPED, GateResult.SKIPPED, GateResult.SKIPPED);
             String notice = state.failedSlots() > 0
@@ -1290,6 +1354,10 @@ public class AgenticRagService {
                     EvidenceLevel.REFUSED, state.relaxPass(), state.bm25Count(), state.vectorCount(), state.hydeCount(),
                     List.of(), AnswerVerifier.REFUSAL, List.of(), verification, summary(state, budget),
                     new ChatEvent.TimingsMs(retrieveTotalMs, 0, elapsedMs(genStart), elapsedMs(startNanos)));
+        }
+
+        if (state.clarificationNeeded() && state.clarificationInfo() != null) {
+            state.setClarification(state.clarificationInfo().withPartialAnswerProvided(true));
         }
 
         var finalSources = new ArrayList<RetrieveHit>(selectedEntries.size());
@@ -1379,7 +1447,7 @@ public class AgenticRagService {
                 imageUrls(finalSources, cancel), parsed.invalidCitation() > 0 || parsed.unsupported());
 
         String finalText = verified.answer();
-        String suffixNotice = buildGapNotice(state, finalText);
+        String suffixNotice = buildGapNotice(state, finalText, survivingClaims);
         if (!suffixNotice.isEmpty()) {
             if (finalText.isEmpty()) {
                 finalText = suffixNotice;
@@ -1394,6 +1462,9 @@ public class AgenticRagService {
         Verification verification = adjustVerification(verified.verification(), state, suffixNotice);
         if (verification.degradeLevel() == DegradeLevel.REFUSED) {
             state.finalGenerationEvidence().clear();
+            if (state.clarificationNeeded() && state.clarificationInfo() != null) {
+                state.setClarification(state.clarificationInfo().withPartialAnswerProvided(false));
+            }
         }
         verifySourcesAndDependencies(finalSources, state, cancel);
         double verifyMs = elapsedMs(verifyStart);
@@ -1407,10 +1478,41 @@ public class AgenticRagService {
     }
 
     private AgenticOutcome buildClarificationOutcome(AgenticState state, AgenticBudget budget, long startNanos) {
+        if (state.clarificationInfo() != null && state.clarificationInfo().partialAnswerProvided()) {
+            state.setClarification(state.clarificationInfo().withPartialAnswerProvided(false));
+        }
         var gates = new Verification.Gates(GateResult.SKIPPED, GateResult.SKIPPED, GateResult.SKIPPED, GateResult.SKIPPED);
         var verification = new Verification(DegradeLevel.PARTIAL_UNVERIFIED, gates, "需要用户补充前提条件后再继续检索。");
+        String userPrompt = state.clarificationInfo() != null && state.clarificationInfo().clarificationQuestion() != null
+                && !state.clarificationInfo().clarificationQuestion().isBlank()
+                ? state.clarificationInfo().clarificationQuestion()
+                : (state.clarificationPrompt() != null && !state.clarificationPrompt().isBlank()
+                        ? state.clarificationPrompt()
+                        : "为了给您提供准确结论，请您补充相关前提条件？");
+        // When no slot has grounded answerable evidence, still report independent MISSING/FAILED slots
+        // alongside the clarification question without duplicating NEED_CLARIFICATION slots.
+        var clarificationSlotIds = state.gaps().stream()
+                .filter(g -> g.kind() == GapKind.NEED_CLARIFICATION)
+                .map(SlotGap::slotId)
+                .collect(Collectors.toSet());
+        var missing = state.slots().stream()
+                .filter(s -> s.required() && (s.status() == SlotStatus.MISSING || s.status() == SlotStatus.UNKNOWN))
+                .filter(s -> !clarificationSlotIds.contains(s.slotId()))
+                .toList();
+        var failed = state.slots().stream()
+                .filter(s -> s.status() == SlotStatus.FAILED)
+                .toList();
+        var parts = new ArrayList<String>();
+        parts.add(userPrompt);
+        if (!missing.isEmpty()) {
+            parts.add("以下方面在当前授权文档中未能找到充分依据：" + missing.stream().map(Slot::factQuestion).collect(Collectors.joining("；")) + "。");
+        }
+        if (!failed.isEmpty()) {
+            parts.add("部分子查询执行异常未能核实：" + failed.stream().map(Slot::factQuestion).collect(Collectors.joining("；")) + "。");
+        }
+        String combinedAnswer = String.join("\n", parts);
         return new AgenticOutcome(false, null, state.route(), List.of(), EvidenceLevel.NORMAL, false, 0, 0, 0,
-                List.of(), state.clarificationPrompt(), List.of(), verification, summary(state, budget),
+                List.of(), combinedAnswer, List.of(), verification, summary(state, budget),
                 new ChatEvent.TimingsMs(0, 0, 0, elapsedMs(startNanos)));
     }
 
@@ -1908,6 +2010,149 @@ public class AgenticRagService {
         return state.slots().stream().filter(Slot::required).allMatch(s -> s.status() == SlotStatus.SUPPORTED);
     }
 
+    /**
+     * Returns true ONLY when at least one SUPPORTED or CONFLICT slot has an actual surviving VerifiedClaim
+     * bound to an authorized entry still present in the evidence pool (never treating an empty CONFLICT as answerable).
+     */
+    private static boolean hasAnswerableGroundedContent(AgenticState state) {
+        var groundedSlotIds = state.slots().stream()
+                .filter(s -> s.status() == SlotStatus.SUPPORTED || s.status() == SlotStatus.CONFLICT)
+                .map(Slot::slotId)
+                .collect(Collectors.toSet());
+        if (groundedSlotIds.isEmpty()) return false;
+        return state.verifiedClaims().stream()
+                .filter(vc -> groundedSlotIds.contains(vc.slotId()))
+                .anyMatch(vc -> vc.validEvidenceIds().stream().anyMatch(state.evidencePool()::containsKey));
+    }
+
+    private static List<String> extractStringList(JsonNode node, String... names) {
+        JsonNode arr = arrayField(node, names);
+        if (arr == null || !arr.isArray()) return List.of();
+        var seen = new LinkedHashSet<String>();
+        for (JsonNode item : arr) {
+            if (item != null && !item.isNull()) {
+                String text = clip(item.asText("").strip(), 120);
+                if (!text.isEmpty()) seen.add(text);
+            }
+        }
+        return List.copyOf(seen);
+    }
+
+    static String resolveUserClarificationQuestion(String rawQuestion, List<String> missingParams, String factQuestion) {
+        return resolveUserClarificationQuestion(rawQuestion, missingParams, factQuestion, null);
+    }
+
+    static String resolveUserClarificationQuestion(String rawQuestion, List<String> missingParams,
+                                                   String factQuestion, String legacyReasonFallback) {
+        String candidate = rawQuestion == null ? "" : rawQuestion.strip();
+        if (!candidate.isEmpty()) {
+            String cleaned = stripInternalAnalysisPrefix(candidate);
+            if (!cleaned.isEmpty() && !looksLikeInternalAnalysis(cleaned)) {
+                return cleaned;
+            }
+        }
+        if (missingParams != null && !missingParams.isEmpty()) {
+            var dedupParams = new LinkedHashSet<String>();
+            for (String p : missingParams) {
+                if (p != null && !p.isBlank()) dedupParams.add(p.strip());
+            }
+            if (!dedupParams.isEmpty()) {
+                return "请您补充确认以下信息，以便为您准确解答：" + String.join("、", dedupParams) + "？";
+            }
+        }
+        // Backward compatibility ONLY when both clarificationQuestion & missingParams are absent AND
+        // the legacy field is strictly a direct second-person user question (never third-person internal analysis!).
+        if (legacyReasonFallback != null && isStrictDirectUserQuestion(legacyReasonFallback.strip())) {
+            return legacyReasonFallback.strip();
+        }
+        String focus = (factQuestion == null || factQuestion.isBlank()) ? "您的问题" : clip(factQuestion.strip(), 80);
+        return "为了准确回答「" + focus + "」，请您补充相关的具体前提条件（如订单状态、适用类型或身份条件等）？";
+    }
+
+    private static boolean isStrictDirectUserQuestion(String text) {
+        if (text.isEmpty() || looksLikeInternalAnalysis(text)) return false;
+        boolean startsPolite = text.startsWith("请问") || text.startsWith("请您") || text.startsWith("请确认")
+                || text.startsWith("请补充") || text.startsWith("请说明") || text.startsWith("请告知")
+                || text.startsWith("请提供") || text.startsWith("您") || text.startsWith("你");
+        boolean endsQuestion = text.endsWith("？") || text.endsWith("?");
+        return startsPolite && endsQuestion;
+    }
+
+    private static String stripInternalAnalysisPrefix(String text) {
+        if (!startsWithInternalAnalysis(text)) return text;
+        for (String marker : List.of("请您确认", "请您补充", "请您说明", "请您告知", "请您提供", "请确认", "请补充", "请说明", "请告知", "请提供", "请问")) {
+            int idx = text.indexOf(marker);
+            if (idx > 0) {
+                return text.substring(idx).strip();
+            }
+        }
+        return "";
+    }
+
+    private static boolean startsWithInternalAnalysis(String text) {
+        for (String prefix : List.of("用户询问", "用户未提供", "用户没有提供", "用户的问题", "证据仅说明", "当前证据", "现有证据", "已有证据", "槽位", "草稿断言", "该槽位")) {
+            if (text.startsWith(prefix)) return true;
+        }
+        return false;
+    }
+
+    private static boolean looksLikeInternalAnalysis(String text) {
+        if (startsWithInternalAnalysis(text)) return true;
+        boolean hasInternalPhrase = text.contains("用户询问的是") || text.contains("用户未提供")
+                || text.contains("需先澄清") || text.contains("无法直接判定") || text.contains("证据仅说明");
+        boolean hasUserAddress = text.contains("请") || text.contains("您") || text.contains("你")
+                || text.contains("？") || text.contains("?");
+        return hasInternalPhrase && !hasUserAddress;
+    }
+
+    private static ClarificationInfo buildClarificationInfo(AgenticState state, List<SlotGap> gaps, boolean partialAnswerProvided) {
+        var clarGaps = gaps.stream()
+                .filter(g -> g.kind() == GapKind.NEED_CLARIFICATION)
+                .toList();
+        if (clarGaps.isEmpty()) return null;
+
+        var slotMap = state.slots().stream().collect(Collectors.toMap(Slot::slotId, s -> s, (a, b) -> a));
+        var items = new ArrayList<ClarificationItem>();
+        var mergedQuestions = new LinkedHashMap<String, String>();
+        var mergedParams = new LinkedHashMap<String, String>();
+        for (var gap : clarGaps) {
+            Slot slot = slotMap.get(gap.slotId());
+            String factQ = slot != null ? slot.factQuestion() : state.resolvedQuestion();
+            List<String> params = gap.missingParams() == null ? List.of() : gap.missingParams();
+            String userQ = resolveUserClarificationQuestion(gap.clarificationQuestion(), params, factQ, gap.reason());
+            String normQ = normalizeQuery(userQ);
+            if (!normQ.isEmpty()) {
+                mergedQuestions.putIfAbsent(normQ, userQ);
+            }
+            var itemParams = new ArrayList<String>();
+            for (String p : params) {
+                String normP = normalizeQuery(p);
+                if (!normP.isEmpty()) {
+                    mergedParams.putIfAbsent(normP, p.strip());
+                    if (!itemParams.contains(p.strip())) itemParams.add(p.strip());
+                }
+            }
+            items.add(new ClarificationItem(gap.slotId(), factQ, userQ, itemParams));
+        }
+
+        List<String> uniqueQuestions = List.copyOf(mergedQuestions.values());
+        String combinedQuestion;
+        if (uniqueQuestions.isEmpty()) {
+            combinedQuestion = resolveUserClarificationQuestion("", List.copyOf(mergedParams.values()), state.resolvedQuestion());
+        } else if (uniqueQuestions.size() == 1) {
+            combinedQuestion = uniqueQuestions.getFirst();
+        } else {
+            var sb = new StringBuilder("为了给您提供准确结论，请您补充确认以下信息：");
+            for (int i = 0; i < uniqueQuestions.size(); i++) {
+                if (i > 0) sb.append(" ");
+                sb.append(i + 1).append("）").append(uniqueQuestions.get(i));
+            }
+            combinedQuestion = sb.toString();
+        }
+        return new ClarificationInfo(true, partialAnswerProvided, combinedQuestion,
+                List.copyOf(mergedParams.values()), items);
+    }
+
     private static boolean hasRewritableGap(AgenticState state) {
         return state.gaps().stream().anyMatch(g ->
                 g.kind() == GapKind.MISSING || g.kind() == GapKind.FAILED || isActionableConflictGap(g, state));
@@ -1934,16 +2179,24 @@ public class AgenticRagService {
         return new Verification(level, base.gates(), combined);
     }
 
-    private static String buildGapNotice(AgenticState state, String finalText) {
+    private static String buildGapNotice(AgenticState state, String finalText, List<DraftClaim> survivingClaims) {
         String text = finalText == null ? "" : finalText;
         String normText = normalizeUnitsForGrounding(text);
         var parts = new ArrayList<String>();
+        var clarificationSlotIds = state.gaps().stream()
+                .filter(g -> g.kind() == GapKind.NEED_CLARIFICATION)
+                .map(SlotGap::slotId)
+                .collect(Collectors.toSet());
+        var groundedSlotIds = survivingClaims.stream()
+                .map(DraftClaim::slotId)
+                .collect(Collectors.toSet());
         var missing = state.slots().stream()
                 .filter(s -> s.required() && (s.status() == SlotStatus.MISSING || s.status() == SlotStatus.UNKNOWN))
+                .filter(s -> !clarificationSlotIds.contains(s.slotId()))
                 .filter(s -> !isSlotAlreadyAddressedInAnswer(s, text, normText))
                 .toList();
         var conflicts = state.slots().stream()
-                .filter(s -> s.status() == SlotStatus.CONFLICT)
+                .filter(s -> s.status() == SlotStatus.CONFLICT && groundedSlotIds.contains(s.slotId()))
                 .filter(s -> !text.contains("冲突") && !text.contains("不一致"))
                 .toList();
         var failed = state.slots().stream()
@@ -1958,7 +2211,13 @@ public class AgenticRagService {
         if (!failed.isEmpty()) {
             parts.add("部分子查询执行异常未能核实：" + failed.stream().map(Slot::factQuestion).collect(Collectors.joining("；")) + "。");
         }
-        return String.join(" ", parts);
+        if (state.clarificationNeeded() && state.clarificationInfo() != null) {
+            String clarifyQ = state.clarificationInfo().clarificationQuestion();
+            if (clarifyQ != null && !clarifyQ.isBlank() && !text.contains(clarifyQ)) {
+                parts.add("需要进一步确认：" + clarifyQ);
+            }
+        }
+        return String.join("\n", parts);
     }
 
     /**
@@ -1988,8 +2247,15 @@ public class AgenticRagService {
             sb.append("【上轮对话摘要】\n").append(historySummary).append("\n\n");
         }
         sb.append("【已核实槽位与断言】\n");
+        var clarificationSlotIds = state.gaps().stream()
+                .filter(g -> g.kind() == GapKind.NEED_CLARIFICATION)
+                .map(SlotGap::slotId)
+                .collect(Collectors.toSet());
         for (var slot : state.slots()) {
-            sb.append("- 槽位 ").append(slot.slotId()).append("（").append(slot.status().name()).append("）：")
+            String statusLabel = clarificationSlotIds.contains(slot.slotId())
+                    ? "NEED_CLARIFICATION（缺少用户前提，正文暂不对该槽位作结论或声称无依据，由系统统一向用户确认）"
+                    : slot.status().name();
+            sb.append("- 槽位 ").append(slot.slotId()).append("（").append(statusLabel).append("）：")
                     .append(slot.factQuestion()).append("\n");
             for (var claim : claims) {
                 if (!claim.slotId().equals(slot.slotId())) continue;
@@ -2001,6 +2267,8 @@ public class AgenticRagService {
                 sb.append("  * ").append(claim.conclusion()).append(refs).append("\n");
             }
         }
+        sb.append("\n【条件分支作答约束】\n")
+                .append("若已核实证据包含多个适用条件分支且用户未指明自身适用条件，只允许客观陈述有依据的条件分支并标注引用，严禁猜测用户具体适用哪一分支。\n");
         sb.append("\n【已核实可见原文】\n");
         var distinctDocs = new LinkedHashSet<String>();
         for (int i = 0; i < sources.size(); i++) {
@@ -2295,7 +2563,8 @@ public class AgenticRagService {
                 budget.actualCompletionTokens() > 0 ? budget.actualCompletionTokens() : null,
                 includeTrace && !state.roundTraces().isEmpty() ? List.copyOf(state.roundTraces()) : null,
                 includeTrace && !state.finalGenerationEvidence().isEmpty() ? List.copyOf(state.finalGenerationEvidence()) : null,
-                includeTrace && !state.stageCallDiagnostics().isEmpty() ? List.copyOf(state.stageCallDiagnostics()) : null);
+                includeTrace && !state.stageCallDiagnostics().isEmpty() ? List.copyOf(state.stageCallDiagnostics()) : null,
+                state.clarificationInfo());
     }
 
     private static boolean isDuplicateOrNearDuplicateQuery(String normCandidate, Set<String> executedQueries) {

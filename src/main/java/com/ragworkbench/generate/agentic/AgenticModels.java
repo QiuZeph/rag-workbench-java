@@ -191,7 +191,52 @@ public final class AgenticModels {
             @JsonInclude(JsonInclude.Include.NON_NULL) String failureDetail
     ) {}
 
-    public record SlotGap(String slotId, String reason, GapKind kind, String rewriteHint) {}
+    public record SlotGap(
+            String slotId,
+            String reason,
+            GapKind kind,
+            String rewriteHint,
+            @JsonInclude(JsonInclude.Include.NON_NULL) String clarificationQuestion,
+            @JsonInclude(JsonInclude.Include.NON_NULL) List<String> missingParams
+    ) {
+        public SlotGap {
+            missingParams = (missingParams == null || missingParams.isEmpty()) ? null : List.copyOf(missingParams);
+            clarificationQuestion = (clarificationQuestion == null || clarificationQuestion.isBlank())
+                    ? null : clarificationQuestion.strip();
+        }
+
+        public SlotGap(String slotId, String reason, GapKind kind, String rewriteHint) {
+            this(slotId, reason, kind, rewriteHint, null, null);
+        }
+    }
+
+    public record ClarificationItem(
+            String slotId,
+            String factQuestion,
+            String clarificationQuestion,
+            List<String> missingParams
+    ) {
+        public ClarificationItem {
+            missingParams = missingParams == null ? List.of() : List.copyOf(missingParams);
+        }
+    }
+
+    public record ClarificationInfo(
+            boolean required,
+            boolean partialAnswerProvided,
+            String clarificationQuestion,
+            List<String> missingParams,
+            List<ClarificationItem> items
+    ) {
+        public ClarificationInfo {
+            missingParams = missingParams == null ? List.of() : List.copyOf(missingParams);
+            items = items == null ? List.of() : List.copyOf(items);
+        }
+
+        public ClarificationInfo withPartialAnswerProvided(boolean provided) {
+            return new ClarificationInfo(required, provided, clarificationQuestion, missingParams, items);
+        }
+    }
 
     public record AttemptedQuery(String query, int round, int newPoolEntries, int newMissingSlotLinks) {}
 
@@ -242,7 +287,8 @@ public final class AgenticModels {
             @JsonInclude(JsonInclude.Include.NON_NULL) Long actualCompletionTokens,
             @JsonInclude(JsonInclude.Include.NON_NULL) List<RoundTrace> roundTraces,
             @JsonInclude(JsonInclude.Include.NON_NULL) List<FinalEvidenceTrace> finalGenerationEvidence,
-            @JsonInclude(JsonInclude.Include.NON_NULL) List<StageCallDiagnostic> stageCallDiagnostics
+            @JsonInclude(JsonInclude.Include.NON_NULL) List<StageCallDiagnostic> stageCallDiagnostics,
+            @JsonInclude(JsonInclude.Include.NON_NULL) ClarificationInfo clarification
     ) {
         public AgenticSummary(
                 String mode, int rounds, int totalSlots, int coveredSlots, int missingSlots,
@@ -251,7 +297,7 @@ public final class AgenticModels {
                 boolean degradedToBasic, String degradeReason, List<StageTrace> stages) {
             this(mode, rounds, totalSlots, coveredSlots, missingSlots, conflictSlots, failedSlots,
                     evidenceCount, retrievalsUsed, modelCalls, estimatedTokens, actualTokens,
-                    terminationReason, degradedToBasic, degradeReason, stages, null, null, null, null, null, null, null, null, null);
+                    terminationReason, degradedToBasic, degradeReason, stages, null, null, null, null, null, null, null, null, null, null);
         }
 
         public AgenticSummary(
@@ -262,7 +308,7 @@ public final class AgenticModels {
                 CompressionStats compression) {
             this(mode, rounds, totalSlots, coveredSlots, missingSlots, conflictSlots, failedSlots,
                     evidenceCount, retrievalsUsed, modelCalls, estimatedTokens, actualTokens,
-                    terminationReason, degradedToBasic, degradeReason, stages, compression, null, null, null, null, null, null, null, null);
+                    terminationReason, degradedToBasic, degradeReason, stages, compression, null, null, null, null, null, null, null, null, null);
         }
 
         public AgenticSummary(
@@ -274,7 +320,7 @@ public final class AgenticModels {
             this(mode, rounds, totalSlots, coveredSlots, missingSlots, conflictSlots, failedSlots,
                     evidenceCount, retrievalsUsed, modelCalls, estimatedTokens, actualTokens,
                     terminationReason, degradedToBasic, degradeReason, stages, compression, attemptedQueries,
-                    null, null, null, null, null, null, null);
+                    null, null, null, null, null, null, null, null);
         }
 
         public AgenticSummary(
@@ -287,7 +333,7 @@ public final class AgenticModels {
             this(mode, rounds, totalSlots, coveredSlots, missingSlots, conflictSlots, failedSlots,
                     evidenceCount, retrievalsUsed, modelCalls, estimatedTokens, actualTokens,
                     terminationReason, degradedToBasic, degradeReason, stages, compression, attemptedQueries,
-                    degradeStage, degradeErrorType, actualPromptTokens, actualCompletionTokens, null, null, null);
+                    degradeStage, degradeErrorType, actualPromptTokens, actualCompletionTokens, null, null, null, null);
         }
 
         public AgenticSummary(
@@ -302,7 +348,23 @@ public final class AgenticModels {
                     evidenceCount, retrievalsUsed, modelCalls, estimatedTokens, actualTokens,
                     terminationReason, degradedToBasic, degradeReason, stages, compression, attemptedQueries,
                     degradeStage, degradeErrorType, actualPromptTokens, actualCompletionTokens,
-                    roundTraces, finalGenerationEvidence, null);
+                    roundTraces, finalGenerationEvidence, null, null);
+        }
+
+        public AgenticSummary(
+                String mode, int rounds, int totalSlots, int coveredSlots, int missingSlots,
+                int conflictSlots, int failedSlots, int evidenceCount, int retrievalsUsed,
+                int modelCalls, long estimatedTokens, long actualTokens, String terminationReason,
+                boolean degradedToBasic, String degradeReason, List<StageTrace> stages,
+                CompressionStats compression, List<AttemptedQuery> attemptedQueries,
+                String degradeStage, String degradeErrorType, Long actualPromptTokens, Long actualCompletionTokens,
+                List<RoundTrace> roundTraces, List<FinalEvidenceTrace> finalGenerationEvidence,
+                List<StageCallDiagnostic> stageCallDiagnostics) {
+            this(mode, rounds, totalSlots, coveredSlots, missingSlots, conflictSlots, failedSlots,
+                    evidenceCount, retrievalsUsed, modelCalls, estimatedTokens, actualTokens,
+                    terminationReason, degradedToBasic, degradeReason, stages, compression, attemptedQueries,
+                    degradeStage, degradeErrorType, actualPromptTokens, actualCompletionTokens,
+                    roundTraces, finalGenerationEvidence, stageCallDiagnostics, null);
         }
     }
 
@@ -334,6 +396,7 @@ public final class AgenticModels {
         private boolean relaxPass;
         private boolean clarificationNeeded;
         private String clarificationPrompt;
+        private ClarificationInfo clarificationInfo;
         private String terminationReason = "completed";
         private boolean degradedToBasic;
         private String degradeReason;
@@ -391,10 +454,27 @@ public final class AgenticModels {
         public void markRelaxPass(boolean value) { this.relaxPass |= value; }
         public boolean clarificationNeeded() { return clarificationNeeded; }
         public void clarification(String prompt) {
+            String safe = prompt == null ? "" : prompt.strip();
             this.clarificationNeeded = true;
-            this.clarificationPrompt = prompt;
+            this.clarificationPrompt = safe;
+            this.clarificationInfo = new ClarificationInfo(true, false, safe, List.of(), List.of());
+        }
+        public void setClarification(ClarificationInfo info) {
+            if (info == null || !info.required()) {
+                clearClarification();
+                return;
+            }
+            this.clarificationNeeded = true;
+            this.clarificationPrompt = info.clarificationQuestion();
+            this.clarificationInfo = info;
+        }
+        public void clearClarification() {
+            this.clarificationNeeded = false;
+            this.clarificationPrompt = null;
+            this.clarificationInfo = null;
         }
         public String clarificationPrompt() { return clarificationPrompt; }
+        public ClarificationInfo clarificationInfo() { return clarificationInfo; }
         public String terminationReason() { return terminationReason; }
         public void terminationReason(String reason) { this.terminationReason = reason; }
         public boolean degradedToBasic() { return degradedToBasic; }

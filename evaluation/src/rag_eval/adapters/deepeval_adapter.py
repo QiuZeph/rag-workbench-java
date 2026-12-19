@@ -939,22 +939,45 @@ def compute_generalization_metrics(records: list[dict[str, Any]]) -> dict[str, A
     def _rate(num: int, den: int) -> float | None:
         return round(num / den, 4) if den > 0 else None
 
-    # 1. Over-clarification vs necessary clarification (distinguishing actual clarification behavior vs termination state)
+    # 1. Over-clarification vs necessary clarification:
+    # Explicitly distinguish 3 concepts while preserving legacy compatibility and necessary_clarification_recall:
+    #   (1) structured clarification request present (agentic.clarification.required / clarification_triggered)
+    #   (2) actual user-visible clarification behavior in answer text
+    #   (3) workflow terminated with actual_termination == "clarification_needed"
+    def _has_structured_clarification(rec: dict[str, Any]) -> bool:
+        ag = rec.get("agentic_summary") or {}
+        clar = ag.get("clarification") if isinstance(ag.get("clarification"), dict) else None
+        if clar is not None:
+            return bool(clar.get("required", False))
+        return bool(rec.get("clarification_triggered"))
+
+    def _terminated_with_clarification(rec: dict[str, Any]) -> bool:
+        if "actual_termination" in rec:
+            return str(rec.get("actual_termination") or "") == "clarification_needed"
+        ag = rec.get("agentic_summary") or {}
+        if "terminationReason" in ag:
+            return str(ag.get("terminationReason") or "") == "clarification_needed"
+        return bool(rec.get("clarification_triggered"))
+
+    def _has_actual_clarification_behavior(rec: dict[str, Any]) -> bool:
+        return (
+            bool(rec.get("actual_clarification_behavior"))
+            if "actual_clarification_behavior" in rec
+            else has_actual_clarification_behavior(rec.get("answer", ""))
+        )
+
     sufficient_cases = [r for r in records if r.get("expected_behavior") in ("answer", "conflict_resolved")]
     false_clarifications = sum(
         1 for r in sufficient_cases
-        if bool(r.get("clarification_triggered")) or has_actual_clarification_behavior(r.get("answer", ""))
+        if _has_structured_clarification(r) or _terminated_with_clarification(r) or _has_actual_clarification_behavior(r)
     )
     must_clarify_cases = [r for r in records if r.get("expected_behavior") == "clarify"]
-    termination_clarified = sum(1 for r in must_clarify_cases if bool(r.get("clarification_triggered")))
-    behavior_clarified = sum(
-        1 for r in must_clarify_cases
-        if (r.get("actual_clarification_behavior") if "actual_clarification_behavior" in r else has_actual_clarification_behavior(r.get("answer", "")))
-    )
+    structured_clarified = sum(1 for r in must_clarify_cases if _has_structured_clarification(r))
+    termination_clarified = sum(1 for r in must_clarify_cases if _terminated_with_clarification(r))
+    behavior_clarified = sum(1 for r in must_clarify_cases if _has_actual_clarification_behavior(r))
     necessary_clarified = sum(
         1 for r in must_clarify_cases
-        if bool(r.get("clarification_triggered"))
-        and (r.get("actual_clarification_behavior") if "actual_clarification_behavior" in r else has_actual_clarification_behavior(r.get("answer", "")))
+        if _terminated_with_clarification(r) and _has_actual_clarification_behavior(r)
     )
 
     # 2. Plan stability (deep mode records)
@@ -1016,6 +1039,7 @@ def compute_generalization_metrics(records: list[dict[str, Any]]) -> dict[str, A
             "must_clarify_count": len(must_clarify_cases),
             "necessary_clarification_hits": necessary_clarified,
             "necessary_clarification_recall": _rate(necessary_clarified, len(must_clarify_cases)),
+            "structured_clarification_hits": structured_clarified,
             "actual_clarification_behavior_hits": behavior_clarified,
             "termination_clarification_hits": termination_clarified,
         },
