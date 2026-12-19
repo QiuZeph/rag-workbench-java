@@ -219,6 +219,7 @@ class TestResumeRagasDeepEvalAndPreflight(unittest.TestCase):
         cfg = json.loads((EVAL_ROOT / "configs" / "default.json").read_text(encoding="utf-8"))
         models = json.loads((EVAL_ROOT / "configs" / "models.json").read_text(encoding="utf-8"))
         cfg["allow_live"] = True
+        cfg["restrict_to_corpus_docs"] = False
         with tempfile.TemporaryDirectory() as td:
             cfg["output_dir"] = str(Path(td) / "runs")
             cfg["cache_dir"] = str(Path(td) / "cache")
@@ -282,6 +283,7 @@ class TestResumeRagasDeepEvalAndPreflight(unittest.TestCase):
         cfg = json.loads((EVAL_ROOT / "configs" / "default.json").read_text(encoding="utf-8"))
         models = json.loads((EVAL_ROOT / "configs" / "models.json").read_text(encoding="utf-8"))
         cfg["allow_live"] = True
+        cfg["restrict_to_corpus_docs"] = False
         with mock.patch.dict(os.environ, {
             "RAG_EVAL_ALLOW_LIVE": "true",
             "RAG_EVAL_JUDGE_API_KEY": "sk-dummy",
@@ -297,6 +299,7 @@ class TestResumeRagasDeepEvalAndPreflight(unittest.TestCase):
         cfg = json.loads((EVAL_ROOT / "configs" / "default.json").read_text(encoding="utf-8"))
         models = json.loads((EVAL_ROOT / "configs" / "models.json").read_text(encoding="utf-8"))
         cfg["allow_live"] = True
+        cfg["restrict_to_corpus_docs"] = False
         with mock.patch.dict(os.environ, {"RAG_EVAL_ALLOW_LIVE": "true", "RAG_EVAL_JUDGE_API_KEY": "sk-dummy"}):
             pf_mock = run_preflight_checks(
                 config=cfg, models_cfg=models, repo_root=REPO_ROOT, check_java=True,
@@ -704,6 +707,7 @@ class TestBadCaseAndEndToEndOffline(unittest.TestCase):
         cfg = json.loads((EVAL_ROOT / "configs" / "default.json").read_text(encoding="utf-8"))
         models = json.loads((EVAL_ROOT / "configs" / "bailian_models.json").read_text(encoding="utf-8"))
         cfg["allow_live"] = True
+        cfg["restrict_to_corpus_docs"] = False
 
         class _FakeLiveClient:
             def retrieve_debug(self, **kwargs):
@@ -782,6 +786,7 @@ class TestBadCaseAndEndToEndOffline(unittest.TestCase):
         cfg = json.loads((EVAL_ROOT / "configs" / "default.json").read_text(encoding="utf-8"))
         models = json.loads((EVAL_ROOT / "configs" / "bailian_models.json").read_text(encoding="utf-8"))
         cfg["allow_live"] = True
+        cfg["restrict_to_corpus_docs"] = False
 
         class _FakeClient:
             def retrieve_debug(self, **kwargs):
@@ -884,6 +889,136 @@ class TestBadCaseAndEndToEndOffline(unittest.TestCase):
         py_ok = evaluate_task_completion(case, ok_ask, ask_mode="deep")
         self.assertTrue(py_ok.passed)
         self.assertEqual(py_ok.score, 1.0)
+
+    def test_corpus_scope_doc_ids_isolation_excludes_archived_and_unrelated_without_leakage(self) -> None:
+        from rag_eval.runner import resolve_corpus_scope_doc_ids
+
+        cfg = json.loads((EVAL_ROOT / "configs" / "default.json").read_text(encoding="utf-8"))
+        cfg["dataset_dir"] = "evaluation/datasets/v2.0.0"
+        cfg["corpus_dir"] = "evaluation/corpus/v1.0.0"
+        cfg["split"] = "val_select"
+        cfg["allow_live"] = True
+        cfg["restrict_to_corpus_docs"] = True
+        models = json.loads((EVAL_ROOT / "configs" / "bailian_models.json").read_text(encoding="utf-8"))
+
+        # Simulate Java /api/docs containing: 9 v1 INDEXED docs + 1 v1 ARCHIVED doc + 2 unrelated historical docs
+        fake_docs = {
+            "items": [
+                {"id": "uuid-as-v1", "name": "after_sales_policy_v1.md", "status": "archived"},
+                {"id": "uuid-as-v2", "name": "after_sales_policy_v2.md", "status": "indexed"},
+                {"id": "uuid-promo", "name": "promo_rules_2026_618.md", "status": "indexed"},
+                {"id": "uuid-scope", "name": "promo_scope_resolution.md", "status": "indexed"},
+                {"id": "uuid-logi", "name": "logistics_compensation.md", "status": "indexed"},
+                {"id": "uuid-faq", "name": "product_catalog_faq.md", "status": "indexed"},
+                {"id": "uuid-legal", "name": "internal_legal_sop.md", "status": "indexed"},
+                {"id": "uuid-csv", "name": "pricing_and_shipping.csv", "status": "indexed"},
+                {"id": "uuid-xlsx", "name": "pricing_and_shipping.xlsx", "status": "indexed"},
+                {"id": "uuid-pdf", "name": "after_sales_handbook.pdf", "status": "indexed"},
+                {"id": "uuid-hist-1", "name": "policy-service-rules.docx", "status": "indexed"},
+                {"id": "uuid-hist-2", "name": "格力电器：2025年年度审计报告.pdf", "status": "indexed"},
+            ]
+        }
+        scope = resolve_corpus_scope_doc_ids(REPO_ROOT, cfg, fake_docs)
+        self.assertTrue(scope["enabled"])
+        self.assertEqual(len(scope["scope_doc_ids"]), 9)
+        self.assertNotIn("uuid-as-v1", scope["scope_doc_ids"])
+        self.assertNotIn("uuid-hist-1", scope["scope_doc_ids"])
+        self.assertNotIn("uuid-hist-2", scope["scope_doc_ids"])
+        self.assertIn("uuid-csv", scope["scope_doc_ids"])
+        self.assertEqual(scope["excluded_archived_names"], ["after_sales_policy_v1.md"])
+        self.assertEqual(len(scope["excluded_unrelated_names"]), 2)
+        self.assertEqual(scope["missing_indexed_names"], [])
+
+        # Verify preflight split-aware corpus mapping passes for v2.0.0 val_select + v1.0.0 corpus
+        with mock.patch.dict(os.environ, {
+            "RAG_EVAL_ALLOW_LIVE": "true",
+            "RAG_EVAL_JUDGE_API_KEY": "sk-dummy",
+            "RAG_EVAL_JUDGE_BASE_URL": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+        }):
+            pf = run_preflight_checks(
+                config=cfg, models_cfg=models, repo_root=REPO_ROOT, check_java=True,
+                health_fn=lambda: {"status": "ready", "mode": "live", "indexedChunks": 100},
+                docs_fn=lambda: fake_docs,
+            )
+        self.assertTrue(pf["ready_for_live"], msg=str(pf["blockers"]))
+
+        # Verify EVERY case in live run receives the EXACT SAME uniform corpus-wide doc_ids (zero per-case leakage)
+        seen_ret_doc_ids: list[list[str]] = []
+        seen_ask_doc_ids: list[list[str]] = []
+
+        class _ScopedFakeClient:
+            def list_documents(self, *, allow_preflight: bool = False):
+                return fake_docs
+
+            def retrieve_debug(self, **kwargs):
+                seen_ret_doc_ids.append(list(kwargs.get("doc_ids") or []))
+                return {"bm25Top": [], "vectorTop": [], "finalTop": [], "cacheHit": False}
+
+            def ask(self, **kwargs):
+                seen_ask_doc_ids.append(list(kwargs.get("doc_ids") or []))
+                return {
+                    "answer": "测试回答[1]。", "evidenceLevel": "NORMAL",
+                    "citations": [{"docId": "uuid-as-v2", "chunkId": "c1", "snippet": "测试"}],
+                    "toolsCalled": ["retrieve"],
+                    "agentic": {"terminationReason": "all_slots_supported", "totalSlots": 1, "coveredSlots": 1, "retrievalsUsed": 1, "modelCalls": 1, "actualTokens": 100},
+                    "usage": {"promptTokens": 60, "completionTokens": 40, "totalTokens": 100, "modelCalls": 1},
+                    "timingsMs": {"retrieve": 10, "generate": 10, "verify": 1, "total": 21},
+                }
+
+        with tempfile.TemporaryDirectory() as td:
+            cfg["output_dir"] = str(Path(td) / "runs")
+            cfg["cache_dir"] = str(Path(td) / "cache")
+            with mock.patch.dict(os.environ, {"RAG_EVAL_ALLOW_LIVE": "true"}):
+                res = run_evaluation(
+                    config=cfg, models_cfg=models, mode="live", repo_root=REPO_ROOT,
+                    split="val_select", max_samples=3, run_id="scoped-val", allow_live_flag=True,
+                    skip_preflight=True, client_override=_ScopedFakeClient(),
+                    ragas_scorer_override=lambda m, r: (0.9, 100),
+                )
+        self.assertEqual(len(seen_ret_doc_ids), 3)
+        self.assertEqual(len(seen_ask_doc_ids), 3)
+        for d_list in seen_ret_doc_ids + seen_ask_doc_ids:
+            self.assertEqual(d_list, scope["scope_doc_ids"])
+        iso_meta = res["report"]["metadata"]["corpus_scope_isolation"]
+        self.assertTrue(iso_meta["enabled"])
+        self.assertEqual(iso_meta["scope_doc_count"], 9)
+        self.assertEqual(iso_meta["excluded_unrelated_count"], 2)
+
+        # Fail-closed tests: list_documents error / empty / missing / duplicate MUST abort immediately (never disable isolation!)
+        class _FailListClient(_ScopedFakeClient):
+            def list_documents(self, *, allow_preflight: bool = False):
+                raise ConnectionError("java /api/docs unreachable")
+
+        class _MissingDocClient(_ScopedFakeClient):
+            def list_documents(self, *, allow_preflight: bool = False):
+                return {"items": [d for d in fake_docs["items"] if d["name"] != "pricing_and_shipping.csv"]}
+
+        class _DupDocClient(_ScopedFakeClient):
+            def list_documents(self, *, allow_preflight: bool = False):
+                return {"items": fake_docs["items"] + [{"id": "uuid-csv-dup", "name": "pricing_and_shipping.csv", "status": "indexed"}]}
+
+        class _EmptyDocsClient(_ScopedFakeClient):
+            def list_documents(self, *, allow_preflight: bool = False):
+                return {"items": []}
+
+        with tempfile.TemporaryDirectory() as td:
+            cfg["output_dir"] = str(Path(td) / "runs")
+            cfg["cache_dir"] = str(Path(td) / "cache")
+            with mock.patch.dict(os.environ, {"RAG_EVAL_ALLOW_LIVE": "true"}):
+                for bad_cls, err_substr in (
+                    (_FailListClient, "could not fetch /api/docs"),
+                    (_MissingDocClient, "missing INDEXED manifest documents"),
+                    (_DupDocClient, "duplicate INDEXED manifest documents"),
+                    (_EmptyDocsClient, "missing INDEXED manifest documents"),
+                ):
+                    with self.assertRaises(RuntimeError) as ctx:
+                        run_evaluation(
+                            config=cfg, models_cfg=models, mode="live", repo_root=REPO_ROOT,
+                            split="val_select", max_samples=1, run_id="fail-closed", allow_live_flag=True,
+                            skip_preflight=True, client_override=bad_cls(),
+                            ragas_scorer_override=lambda m, r: (0.9, 100),
+                        )
+                    self.assertIn(err_substr, str(ctx.exception))
 
 
 if __name__ == "__main__":

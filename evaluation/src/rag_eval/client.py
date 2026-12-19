@@ -52,6 +52,7 @@ class JavaEvalClient:
         enable_rerank: bool = True,
         access_role: str | None = None,
         department: str | None = None,
+        doc_ids: list[str] | None = None,
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "query": query,
@@ -65,6 +66,8 @@ class JavaEvalClient:
             payload["accessRole"] = access_role
         if department:
             payload["department"] = department
+        if doc_ids:
+            payload["docIds"] = list(doc_ids)
         return self._request("POST", "/api/retrieve/debug", payload)
 
     def ask(
@@ -75,6 +78,7 @@ class JavaEvalClient:
         top_k: int = 5,
         access_role: str | None = None,
         department: str | None = None,
+        doc_ids: list[str] | None = None,
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "question": question,
@@ -86,4 +90,6 @@ class JavaEvalClient:
             payload["accessRole"] = access_role
         if department:
             payload["department"] = department
+        if doc_ids:
+            payload["docIds"] = list(doc_ids)
         return self._request("POST", "/api/chat/ask", payload)

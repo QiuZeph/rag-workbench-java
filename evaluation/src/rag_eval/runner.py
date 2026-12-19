@@ -72,6 +72,78 @@ def load_corpus_filename_map(repo_root: Path, config: dict[str, Any]) -> dict[st
         return {}
 
 
+def resolve_corpus_scope_doc_ids(
+    repo_root: Path,
+    config: dict[str, Any],
+    docs_resp: dict[str, Any] | list[Any],
+) -> dict[str, Any]:
+    """Resolve uniform corpus-wide Java `docIds` from `corpus_dir/manifest.json` + `/api/docs`.
+
+    Strictly includes ONLY manifest documents with `status=INDEXED` (never `ARCHIVED`, never unrelated
+    historical documents, and NEVER per-case `reference_document_ids`), guaranteeing both corpus
+    isolation and zero answer leakage.
+    """
+    mp = repo_root / config["corpus_dir"] / "manifest.json"
+    if not mp.is_file():
+        return {
+            "enabled": False,
+            "scope_doc_ids": [],
+            "included_names": [],
+            "excluded_archived_names": [],
+            "excluded_unrelated_names": [],
+            "missing_indexed_names": [],
+        }
+    manifest = json.loads(mp.read_text(encoding="utf-8"))
+    manifest_docs = manifest.get("documents", [])
+    expected_indexed = {
+        str(d["filename"])
+        for d in manifest_docs
+        if str(d.get("status", "INDEXED")).upper() == "INDEXED" and d.get("filename")
+    }
+    expected_archived = {
+        str(d["filename"])
+        for d in manifest_docs
+        if str(d.get("status", "")).upper() == "ARCHIVED" and d.get("filename")
+    }
+
+    items = docs_resp if isinstance(docs_resp, list) else (docs_resp.get("items") or docs_resp.get("documents") or [])
+    scope_ids: list[str] = []
+    included_names: list[str] = []
+    seen_indexed_counts: dict[str, int] = {}
+    excluded_archived: list[str] = []
+    excluded_unrelated: list[str] = []
+    for doc in items:
+        did = str(doc.get("id") or "")
+        name = str(doc.get("name") or doc.get("docName") or doc.get("filename") or "")
+        status = str(doc.get("status") or "").lower()
+        if not did or not name:
+            continue
+        if name in expected_indexed and status == "indexed":
+            seen_indexed_counts[name] = seen_indexed_counts.get(name, 0) + 1
+            scope_ids.append(did)
+            included_names.append(name)
+        elif name in expected_archived or status == "archived":
+            excluded_archived.append(name)
+        else:
+            excluded_unrelated.append(name)
+
+    # Sort deterministically for cache key stability
+    paired = sorted(zip(included_names, scope_ids), key=lambda p: (p[0], p[1]))
+    included_names = [p[0] for p in paired]
+    scope_ids = [p[1] for p in paired]
+    missing_indexed = sorted(expected_indexed - set(included_names))
+    duplicate_indexed = sorted(name for name, cnt in seen_indexed_counts.items() if cnt > 1)
+    return {
+        "enabled": len(scope_ids) > 0 and not missing_indexed and not duplicate_indexed,
+        "scope_doc_ids": scope_ids,
+        "included_names": included_names,
+        "excluded_archived_names": sorted(set(excluded_archived)),
+        "excluded_unrelated_names": sorted(set(excluded_unrelated)),
+        "missing_indexed_names": missing_indexed,
+        "duplicate_indexed_names": duplicate_indexed,
+    }
+
+
 def _canonicalize_hits(hits: list[dict[str, Any]], filename_map: dict[str, str]) -> list[dict[str, Any]]:
     if not filename_map:
         return hits
@@ -181,6 +253,39 @@ def run_evaluation(
 
     corpus_version = load_corpus_version(repo_root, config)
     filename_to_doc_id = load_corpus_filename_map(repo_root, config)
+    corpus_scope: dict[str, Any] = {
+        "enabled": False,
+        "scope_doc_ids": [],
+        "included_names": [],
+        "excluded_archived_names": [],
+        "excluded_unrelated_names": [],
+        "missing_indexed_names": [],
+        "duplicate_indexed_names": [],
+    }
+    enforce_corpus_scope = (
+        mode == "live"
+        and bool(config.get("restrict_to_corpus_docs", True))
+        and (client_override is None or hasattr(client, "list_documents") or bool(config.get("restrict_to_corpus_docs", False)))
+    )
+    if enforce_corpus_scope:
+        if not hasattr(client, "list_documents"):
+            raise RuntimeError("Corpus scope isolation failed: client does not expose list_documents().")
+        try:
+            docs_resp = client.list_documents(allow_preflight=True)
+        except Exception as exc:
+            raise RuntimeError(f"Corpus scope isolation failed: could not fetch /api/docs ({type(exc).__name__}: {exc})") from exc
+        corpus_scope = resolve_corpus_scope_doc_ids(repo_root, config, docs_resp)
+        if corpus_scope.get("missing_indexed_names"):
+            raise RuntimeError(
+                f"Corpus scope isolation failed: missing INDEXED manifest documents in Java index: {corpus_scope['missing_indexed_names']}"
+            )
+        if corpus_scope.get("duplicate_indexed_names"):
+            raise RuntimeError(
+                f"Corpus scope isolation failed: duplicate INDEXED manifest documents in Java index: {corpus_scope['duplicate_indexed_names']}"
+            )
+        if not corpus_scope.get("scope_doc_ids"):
+            raise RuntimeError("Corpus scope isolation failed: resolved scope_doc_ids is empty.")
+    scope_doc_ids: list[str] | None = corpus_scope["scope_doc_ids"] if corpus_scope.get("enabled") else None
     fixture_path = repo_root / config["fixture_path"]
     fixture_runs: dict[str, dict[str, Any]] = {}
     if mode == "offline":
@@ -242,6 +347,9 @@ def run_evaluation(
             reference_document_ids=case.reference_document_ids,
             user_context=case.user_context,
         )
+        cache_ret_cfg = dict(ret_cfg)
+        if scope_doc_ids:
+            cache_ret_cfg["corpus_scope_doc_ids"] = list(scope_doc_ids)
         cache_key = build_cache_key(
             mode=mode,
             data_source=data_source,
@@ -252,7 +360,7 @@ def run_evaluation(
             answer_model=ans_model,
             judge_model=judge_model,
             prompt_version=config.get("prompt_version", "v1"),
-            retrieval_config=ret_cfg,
+            retrieval_config=cache_ret_cfg,
             chunking_config=chunk_cfg,
             metric_version=metric_version,
             ask_mode=effective_ask_mode,
@@ -287,7 +395,7 @@ def run_evaluation(
             else:
                 est_ret = 200
                 budget.reserve(ans_model, est_ret)
-                ret_debug = client.retrieve_debug(
+                ret_kwargs: dict[str, Any] = dict(
                     query=case.question,
                     top_k=int(ret_cfg.get("top_k", 10)),
                     enable_glossary=bool(ret_cfg.get("enable_glossary", True)),
@@ -296,6 +404,9 @@ def run_evaluation(
                     access_role=case.user_context.get("access_role"),
                     department=case.user_context.get("department"),
                 )
+                if scope_doc_ids:
+                    ret_kwargs["doc_ids"] = scope_doc_ids
+                ret_debug = client.retrieve_debug(**ret_kwargs)
                 budget.record_actual(ans_model, est_ret, 0, role="retrieval_debug")
                 if not ret_debug.get("cacheHit"):
                     budget.record_aux_calls("embedding", 1)
@@ -304,13 +415,16 @@ def run_evaluation(
 
                 est_ask = 1400 if effective_ask_mode == "basic" else 2400
                 budget.reserve(ans_model, est_ask)
-                ask_res = client.ask(
+                ask_kwargs: dict[str, Any] = dict(
                     question=case.question,
                     mode=effective_ask_mode,
                     top_k=5,
                     access_role=case.user_context.get("access_role"),
                     department=case.user_context.get("department"),
                 )
+                if scope_doc_ids:
+                    ask_kwargs["doc_ids"] = scope_doc_ids
+                ask_res = client.ask(**ask_kwargs)
                 agentic_info = ask_res.get("agentic") or {}
                 usage_info = ask_res.get("usage") or {}
                 in_tok = usage_info.get("promptTokens") or agentic_info.get("actualPromptTokens")
@@ -457,6 +571,15 @@ def run_evaluation(
         "experiment_id": experiment_id,
         "data_source": data_source,
         "corpus_version": corpus_version,
+        "corpus_scope_isolation": {
+            "enabled": bool(corpus_scope.get("enabled")),
+            "scope_doc_count": len(corpus_scope.get("scope_doc_ids") or []),
+            "included_names": corpus_scope.get("included_names") or [],
+            "excluded_archived_names": corpus_scope.get("excluded_archived_names") or [],
+            "excluded_unrelated_count": len(corpus_scope.get("excluded_unrelated_names") or []),
+            "missing_indexed_names": corpus_scope.get("missing_indexed_names") or [],
+            "duplicate_indexed_names": corpus_scope.get("duplicate_indexed_names") or [],
+        },
         "config_version": config.get("config_version"),
         "dataset_version": config.get("dataset_version"),
         "split": effective_split,

@@ -125,7 +125,13 @@ def run_preflight_checks(
         cm = json.loads(corpus_manifest_path.read_text(encoding="utf-8"))
         known_ids = {d["doc_id"] for d in cm.get("documents", [])}
         missing_refs: set[str] = set()
-        for fn in ("dev_debug.jsonl", "test_holdout.jsonl"):
+        split_filter = str(config.get("split") or "all").strip().lower()
+        split_files = {
+            "dev_debug": ("dev_debug.jsonl",),
+            "val_select": ("val_select.jsonl",),
+            "test_holdout": ("test_holdout.jsonl",),
+        }.get(split_filter, ("dev_debug.jsonl", "val_select.jsonl", "test_holdout.jsonl"))
+        for fn in split_files:
             dp = repo_root / config["dataset_dir"] / fn
             if not dp.is_file():
                 continue
@@ -137,7 +143,7 @@ def run_preflight_checks(
                     if did not in known_ids:
                         missing_refs.add(did)
         add("dataset.corpus_mapping", len(missing_refs) == 0,
-            f"known_corpus_docs={len(known_ids)}, missing_refs={sorted(missing_refs)}", blocking=True)
+            f"split={split_filter}, known_corpus_docs={len(known_ids)}, missing_refs={sorted(missing_refs)}", blocking=True)
 
     # 5. Live Java service & corpus ingestion check
     if check_java:
