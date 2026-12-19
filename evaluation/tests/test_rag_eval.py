@@ -839,7 +839,7 @@ class TestBadCaseAndEndToEndOffline(unittest.TestCase):
             build_deepeval_custom_metric,
             evaluate_task_completion,
         )
-        self.assertEqual(METRIC_RULES_VERSION, "metrics-v1.3.0")
+        self.assertEqual(METRIC_RULES_VERSION, "metrics-v1.4.0")
 
         case = EvalCase(
             case_id="ec-comp", dataset_version="v2.0.0", question="规则A和规则B的期限分别是多少？",
@@ -889,6 +889,47 @@ class TestBadCaseAndEndToEndOffline(unittest.TestCase):
         py_ok = evaluate_task_completion(case, ok_ask, ask_mode="deep")
         self.assertTrue(py_ok.passed)
         self.assertEqual(py_ok.score, 1.0)
+
+        # 4) Raw Markdown table header leak -> must FAIL completeness
+        tbl_leak_ask = {
+            "answer": "非质量问题由买家承担运费[1]。 | SKU | 商品名称 | 类目 | 日常价 | 618价 | 包邮门槛 | 偏远加收运费 |[2]。",
+            "evidenceLevel": "NORMAL",
+            "citations": [{"docId": "doc-a", "chunkId": "c1"}],
+            "agentic": {"terminationReason": "all_slots_supported", "degradedToBasic": False},
+        }
+        py_tbl = evaluate_task_completion(case, tbl_leak_ask, ask_mode="deep")
+        self.assertFalse(py_tbl.passed)
+        self.assertEqual(py_tbl.score, 0.5)
+        self.assertEqual(py_tbl.details.get("completeness_issue"), "raw_table_header_leak")
+
+        # 5) Partial-evidence case: reference states part has no evidence, answer silently omits it -> must FAIL
+        partial_case = EvalCase(
+            case_id="ec-part", dataset_version="v2.0.0", question="运费谁承担？另外保价费怎么算？",
+            category="insufficient_evidence_refusal", difficulty="medium",
+            reference_answer="非质量问题由买家承担运费；关于保价费，知识库中无相关依据。",
+            reference_document_ids=["doc-a"], reference_evidence=[],
+            expected_behavior="answer", expected_tools=["retrieve"], expected_termination="no_new_evidence",
+        )
+        partial_bad = {
+            "answer": "非质量问题退货由买家承担运费[1]。",
+            "evidenceLevel": "NORMAL",
+            "citations": [{"docId": "doc-a", "chunkId": "c1"}],
+            "agentic": {"terminationReason": "all_slots_supported", "degradedToBasic": False},
+        }
+        py_pbad = evaluate_task_completion(partial_case, partial_bad, ask_mode="deep")
+        self.assertFalse(py_pbad.passed)
+        self.assertEqual(py_pbad.score, 0.5)
+        self.assertEqual(py_pbad.details.get("completeness_issue"), "missing_partial_refusal")
+
+        partial_good = {
+            "answer": "非质量问题退货由买家承担运费[1]；关于保价费，当前知识库中未找到相关依据。",
+            "evidenceLevel": "NORMAL",
+            "citations": [{"docId": "doc-a", "chunkId": "c1"}],
+            "agentic": {"terminationReason": "no_new_evidence", "degradedToBasic": False},
+        }
+        py_pgood = evaluate_task_completion(partial_case, partial_good, ask_mode="deep")
+        self.assertTrue(py_pgood.passed)
+        self.assertEqual(py_pgood.score, 1.0)
 
     def test_corpus_scope_doc_ids_isolation_excludes_archived_and_unrelated_without_leakage(self) -> None:
         from rag_eval.runner import resolve_corpus_scope_doc_ids

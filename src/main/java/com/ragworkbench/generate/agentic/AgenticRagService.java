@@ -532,11 +532,14 @@ public class AgenticRagService {
                 你是证据核验草稿生成器。请仅根据提供的授权证据为每个槽位生成内部结构化断言。
                 规则：
                 1. 每条断言必须绑定至少一个来自 evidence 列表中的真实 evidenceId，严禁编造或引用列表外 ID。
-                2. 若某槽位在证据中找不到依据，放入 gaps（kind="missing"）；若多条证据对同一槽位存在实质矛盾，放入 gaps（kind="conflict"）并同时保留引用双方证据的断言。
-                3. 当某槽位涉及不同规则、政策、版本或适用条件对比/冲突，且 evidence 中同时包含各方原始文档与汇总/适用范围说明时，必须在断言的 evidenceIds 中同时绑定各方原始文档的 evidenceId（及汇总说明，如有），不得仅绑定单一汇总说明。
-                4. 严格返回 JSON：{
+                2. 若某槽位在证据中找不到依据，放入 gaps（kind="missing"）；严禁将无关表头、表格分隔符或无关片段强行绑定到缺证槽位。
+                3. 若多条证据对同一槽位存在实质矛盾，放入 gaps（kind="conflict"）并同时保留引用双方证据的断言。
+                4. 当某槽位涉及不同规则、政策、版本或适用条件对比/冲突，且 evidence 中同时包含各方原始文档与汇总/适用范围说明时，必须在断言的 evidenceIds 中同时绑定各方原始文档的 evidenceId（及汇总说明，如有），不得仅绑定单一汇总说明。
+                5. 若用户针对自身具体情况/单笔订单发问（例如“我这笔订单/我买的商品能不能…”），而证据显示不同前提条件（如发货状态、订单类型、会员等级、活动参与情况等）对应截然不同的结论且用户未提供该关键前提，放入 gaps（kind="need_clarification"）并在 reason 中给出简洁澄清问题。
+                6. 证据中的表格数据必须提炼为“字段名=值”的自然语言事实断言，不得直接照搬原始表头行。
+                7. 严格返回 JSON：{
                   "claims": [{"claimId":"c1","slotId":"s1","conclusion":"...","evidenceIds":["..."],"directEvidence":true}],
-                  "gaps": [{"slotId":"s2","reason":"...","kind":"missing","hint":"..."}]
+                  "gaps": [{"slotId":"s2","reason":"...","kind":"missing|conflict|need_clarification","hint":"..."}]
                 }""";
         var messages = List.of(
                 new Message("system", systemPrompt),
@@ -548,13 +551,16 @@ public class AgenticRagService {
 
         String raw = null;
         try {
-            raw = invokeJsonModel(Tier.BALANCED, messages, 900, mockJson, budget, online, false, cancel);
+            raw = invokeJsonModel(Tier.BALANCED, messages, 1200, mockJson, budget, online, false, cancel);
         } catch (RuntimeException error) {
             rethrowNonDegradable(error, cancel);
             LOG.warn("Agentic draft model call failed, falling back to deterministic claim extraction: {}", error.getClass().getSimpleName());
         }
 
         if (raw == null || !parseAndValidateDraft(raw, state)) {
+            if (raw != null) {
+                LOG.warn("Agentic draft JSON validation failed, falling back to deterministic claim extraction");
+            }
             parseAndValidateDraft(mockJson, state);
         }
     }
@@ -690,9 +696,10 @@ public class AgenticRagService {
         }
 
         // Cross-slot duplicate-claim guard: if multiple distinct slots receive the exact same verbatim single-sentence
-        // conclusion, later slots cannot be marked SUPPORTED solely by that copied sentence.
+        // conclusion, later slots cannot be marked SUPPORTED solely by that copied sentence UNLESS the sentence
+        // independently covers the later slot's unique (non-shared) question terms (e.g. one dense spec sentence covering two attributes).
         if (state.slots().size() >= 2) {
-            var claimedConclusions = new HashMap<String, String>();
+            var claimedConclusions = new HashMap<String, Slot>();
             for (var slot : state.slots()) {
                 if (deterministic.get(slot.slotId()) != SlotStatus.SUPPORTED) continue;
                 var slotClaims = state.claims().stream()
@@ -700,13 +707,16 @@ public class AgenticRagService {
                         .filter(c -> !c.evidenceIds().isEmpty() && c.evidenceIds().stream().allMatch(state.evidencePool()::containsKey))
                         .toList();
                 if (slotClaims.size() == 1) {
-                    String normConclusion = normalizeQuery(slotClaims.getFirst().conclusion());
-                    String priorSlotQuestion = claimedConclusions.get(normConclusion);
-                    if (priorSlotQuestion != null && !priorSlotQuestion.equals(normalizeQuery(slot.factQuestion()))) {
-                        deterministic.put(slot.slotId(), SlotStatus.MISSING);
-                        slotReasons.put(slot.slotId(), "草稿断言与其他槽位完全重复，未独立覆盖当前槽位事实。");
+                    String rawConclusion = slotClaims.getFirst().conclusion();
+                    String normConclusion = normalizeQuery(rawConclusion);
+                    Slot priorSlot = claimedConclusions.get(normConclusion);
+                    if (priorSlot != null && !normalizeQuery(priorSlot.factQuestion()).equals(normalizeQuery(slot.factQuestion()))) {
+                        if (!coversUniqueSlotTerms(slot.factQuestion(), priorSlot.factQuestion(), rawConclusion)) {
+                            deterministic.put(slot.slotId(), SlotStatus.MISSING);
+                            slotReasons.put(slot.slotId(), "草稿断言与其他槽位完全重复，未独立覆盖当前槽位事实。");
+                        }
                     } else if (!normConclusion.isEmpty()) {
-                        claimedConclusions.put(normConclusion, normalizeQuery(slot.factQuestion()));
+                        claimedConclusions.put(normConclusion, slot);
                     }
                 }
             }
@@ -736,12 +746,13 @@ public class AgenticRagService {
                     "claims", state.claims(),
                     "evidence", scaEvidence);
             String systemPrompt = """
-                    你是充分性审查器（SCA）。请逐个槽位核验草稿断言是否被授权证据充分支持、是否满足原问题的所有条件约束、是否存在多来源冲突。
+                    你是充分性审查器（SCA）。请逐个槽位核验草稿断言是否被授权证据充分支持、是否满足原问题的所有条件约束、是否存在多来源冲突或缺失用户自身关键前提。
                     规则：
                     1. 严禁仅凭“发布日期更新”或“多数票”忽略冲突，必须依据明确的适用范围/生效日期/商品类别/规则版本来消歧。
                     2. 若存在冲突且可以通过检索具体消歧条件（如生效日期、适用范围、活动/会员条件、规则版本）进一步确认，请返回 status="conflict" 并在 rewriteHint 中给出具体的消歧检索词；若无法进一步检索消歧，rewriteHint 留空 ""。
-                    3. 若冲突已由明确适用范围证据分别覆盖，返回 status="supported" 且 scopeResolved=true，并保留双方引用。
-                    4. 若因缺少用户自身前提（如订单类型、会员等级、下单时间）导致无法确定适用规则，返回 status="need_clarification"，并在 reason 中给出简洁澄清问题。
+                    3. 若冲突已由明确适用范围证据分别覆盖，且用户在询问通用规则对比（而非未指明前提的个人具体订单判定），返回 status="supported" 且 scopeResolved=true，并保留双方引用。
+                    4. 重要澄清判定：即使 deterministic="SUPPORTED" 且证据中已列出多条分支规则，只要用户是在询问**自身具体订单/当前个人场景能否享受某政策或具体时效**（例如“我买完东西现在想退货，能直接…吗”“我这笔订单取消后多久到账”），而不同适用条件（如是否已发货、是否属于活动商品、是否 VIP 会员、商品是否定制/生鲜等）会导向完全不同的结论且用户未提供该关键前提，**必须返回 status="need_clarification"** 并在 reason 中给出简洁明确的澄清问题，不得以罗列全部分支规则代替澄清。
+                    5. 若用户在询问通用的政策规则对比或已给出充分前提条件（例如明确指出了商品 SKU、订单类型或会员身份），不得误判为 need_clarification。
                     严格返回 JSON：{"slots":[{"slotId":"s1","status":"supported|missing|conflict|need_clarification","reason":"...","rewriteHint":"","scopeResolved":false}]}""";
             String mockSca = buildMockScaJson(state, deterministic, slotReasons);
             try {
@@ -965,7 +976,7 @@ public class AgenticRagService {
         String mockAnswer = buildMockVerifiedAnswer(state, survivingClaims, idToIndex);
         String rawAnswer = mockAnswer;
         var messages = List.of(
-                new Message("system", "你是严谨的企业知识库问答助手。只能基于已核实断言和对应编号原文作答，每个事实结论句末必须用 [n] 标注对应引用编号。缺失项须明确说明未找到证据；涉及规则对比、版本差异或来源冲突时，若可见原文中同时包含各方原始文档与汇总/适用范围说明，必须同时引用各方原始文档编号（如 [1][2]）并辅以适用范围说明，不得仅引用单一汇总说明；若仍存在未解冲突则须并列呈现各方可见依据及引用，严禁编造或凭主观猜测选边。"),
+                new Message("system", "你是严谨的企业知识库问答助手。只能基于已核实断言和对应编号原文作答，每个事实结论句末必须用 [n] 标注对应引用编号。缺失项须明确说明未找到证据，不得遗漏任何子问题；当可见原文包含表格且问题涉及字段提取或数值差额/总计计算时，必须用自然语言准确写出对应字段数值（含单位）与计算结果，严禁直接堆砌原始表头或表格分隔符行；涉及规则对比、版本差异或来源冲突时，若可见原文中同时包含各方原始文档与汇总/适用范围说明，必须同时引用各方原始文档编号（如 [1][2]）并辅以适用范围说明，不得仅引用单一汇总说明；若仍存在未解冲突则须并列呈现各方可见依据及引用，严禁编造或凭主观猜测选边。"),
                 new Message("user", prompt));
 
         if (budget.tryReserveModel(messages, 900, true)) {
@@ -1379,20 +1390,248 @@ public class AgenticRagService {
         return result.text();
     }
 
+    private static final Pattern NUM_UNIT_PAIR = Pattern.compile(
+            "(\\d+(?:\\.\\d+)?)\\s*(mah|wh|ah|h|min|kg|g|ml|cm|mm|db|w|元|天|工作日|个月|年|%|折|寸|gb|tb|mb)");
+
     private static boolean isClaimSupportedByEvidence(String claim, EvidenceEntry entry) {
         if (entry == null || claim == null || claim.isBlank()) return false;
+        String normClaim = normalizeUnitsForGrounding(claim);
+        String normEvidence = normalizeUnitsForGrounding(entry.content());
+
+        // 1. Hard numeric, unit, and same-doc entity-number consistency gate BEFORE any lexical early return!
+        var claimNums = extractNumbers(normClaim);
+        if (!claimNums.isEmpty()) {
+            var evNums = extractNumbers(normEvidence);
+            for (String num : claimNums) {
+                if (!evNums.contains(num) && !isSimpleArithmeticOfEvidence(num, claimNums, evNums)) {
+                    return false;
+                }
+            }
+            if (!areUnitsConsistent(normClaim, normEvidence)) {
+                return false;
+            }
+            if (!areEntityNumbersCoLocated(normClaim, normEvidence, claimNums)) {
+                return false;
+            }
+        }
+
+        // 2. Lexical / n-gram / numeric-anchored grounding check
         double ngram = AnswerVerifier.supportScore(claim, entry.content());
         if (ngram >= 0.25) return true;
-        return RerankClient.termCoverage(claim, entry.content()) >= 0.35;
+        if (RerankClient.termCoverage(claim, entry.content()) >= 0.35) return true;
+        if (AnswerVerifier.supportScore(normClaim, normEvidence) >= 0.25) return true;
+        double normCov = RerankClient.termCoverage(normClaim, normEvidence);
+        if (normCov >= 0.30) return true;
+        return !claimNums.isEmpty() && normCov >= 0.18;
+    }
+
+    private static boolean isSimpleArithmeticOfEvidence(String targetStr, Set<String> claimNums, Set<String> evNums) {
+        double target;
+        try {
+            target = Double.parseDouble(targetStr);
+        } catch (NumberFormatException e) {
+            return false;
+        }
+        var shared = claimNums.stream().filter(evNums::contains).toList();
+        if (shared.size() < 2) return false;
+        for (int i = 0; i < shared.size(); i++) {
+            for (int j = i + 1; j < shared.size(); j++) {
+                try {
+                    double a = Double.parseDouble(shared.get(i));
+                    double b = Double.parseDouble(shared.get(j));
+                    if (Math.abs(Math.abs(a - b) - target) < 1e-6 || Math.abs((a + b) - target) < 1e-6) {
+                        return true;
+                    }
+                } catch (NumberFormatException ignored) {}
+            }
+        }
+        return false;
+    }
+
+    private static boolean areUnitsConsistent(String normClaim, String normEvidence) {
+        var claimPairs = extractNumUnitPairs(normClaim);
+        if (claimPairs.isEmpty()) return true;
+        var evPairs = extractNumUnitPairs(normEvidence);
+        for (var entry : claimPairs.entrySet()) {
+            String num = entry.getKey();
+            var evUnitsForNum = evPairs.get(num);
+            if (evUnitsForNum == null || evUnitsForNum.isEmpty()) continue;
+            for (String claimUnit : entry.getValue()) {
+                if (!evUnitsForNum.contains(claimUnit)) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    private static Map<String, Set<String>> extractNumUnitPairs(String normText) {
+        var map = new HashMap<String, Set<String>>();
+        var m = NUM_UNIT_PAIR.matcher(normText == null ? "" : normText);
+        while (m.find()) {
+            map.computeIfAbsent(m.group(1), k -> new HashSet<>()).add(m.group(2));
+        }
+        return map;
+    }
+
+    private static boolean areEntityNumbersCoLocated(String normClaim, String normEvidence, Set<String> claimNums) {
+        String[] lines = normEvidence.split("\\r?\\n");
+        if (lines.length < 2) return true;
+        // Identify distinct alphanumeric model/SKU/product codes (e.g. k87, bt01, sku-cup03) present in claim & evidence
+        var entityTokens = TextUtils.tokenize(normClaim).stream()
+                .filter(t -> t.matches(".*[a-z].*") && t.matches(".*\\d.*") && t.length() >= 2)
+                .filter(t -> !t.matches("\\d+(?:mah|wh|ah|h|min|kg|g|ml|cm|mm|db|w|gb|tb|mb)"))
+                .distinct()
+                .toList();
+        if (entityTokens.isEmpty()) return true;
+        var evNums = extractNumbers(normEvidence);
+        var directNums = claimNums.stream().filter(evNums::contains).toList();
+        if (directNums.isEmpty()) return true;
+
+        for (String entity : entityTokens) {
+            var entityLineIndices = new ArrayList<Integer>();
+            for (int i = 0; i < lines.length; i++) {
+                if (lines[i].contains(entity)) entityLineIndices.add(i);
+            }
+            if (entityLineIndices.isEmpty()) continue;
+            // Check whether each direct number appears on a line with this entity (or in the same non-sibling sub-block)
+            for (String num : directNums) {
+                boolean coLocated = false;
+                for (int idx : entityLineIndices) {
+                    if (extractNumbers(lines[idx]).contains(num)) {
+                        coLocated = true;
+                        break;
+                    }
+                    // Allow immediately following indented/detail line if it does not introduce a different model/SKU code
+                    if (idx + 1 < lines.length && !containsDifferentEntityCode(lines[idx + 1], entity)
+                            && extractNumbers(lines[idx + 1]).contains(num)) {
+                        coLocated = true;
+                        break;
+                    }
+                }
+                if (!coLocated) return false;
+            }
+        }
+        return true;
+    }
+
+    private static boolean containsDifferentEntityCode(String line, String targetEntity) {
+        return TextUtils.tokenize(line).stream()
+                .filter(t -> t.matches(".*[a-z].*") && t.matches(".*\\d.*") && t.length() >= 2)
+                .filter(t -> !t.matches("\\d+(?:mah|wh|ah|h|min|kg|g|ml|cm|mm|db|w|gb|tb|mb)"))
+                .anyMatch(t -> !t.equals(targetEntity));
     }
 
     private static boolean isClaimRelevantToSlot(String slotQuestion, String claim) {
         if (claim == null || claim.isBlank()) return false;
         if (slotQuestion == null || slotQuestion.isBlank()) return true;
-        var tokens = TextUtils.tokenize(slotQuestion);
+        if (isMarkdownTableHeaderOrSeparator(claim)) return false;
+        String normQ = normalizeUnitsForGrounding(slotQuestion);
+        String normC = normalizeUnitsForGrounding(claim);
+        var tokens = TextUtils.tokenize(normQ);
         if (tokens.isEmpty()) return true;
-        return RerankClient.termCoverage(slotQuestion, claim) >= 0.10
-                || AnswerVerifier.supportScore(slotQuestion, claim) >= 0.10;
+        return RerankClient.termCoverage(normQ, normC) >= 0.10
+                || AnswerVerifier.supportScore(normQ, normC) >= 0.10;
+    }
+
+    private static boolean coversUniqueSlotTerms(String currentSlotQ, String priorSlotQ, String conclusion) {
+        String normCur = normalizeUnitsForGrounding(currentSlotQ);
+        String normPrior = normalizeUnitsForGrounding(priorSlotQ);
+        String normConcl = normalizeUnitsForGrounding(conclusion);
+        var priorTokens = new HashSet<>(TextUtils.tokenize(normPrior));
+        var uniqueCur = TextUtils.tokenize(normCur).stream()
+                .filter(t -> !priorTokens.contains(t) && t.length() >= 2)
+                .distinct()
+                .toList();
+        if (uniqueCur.isEmpty()) return false;
+        var conclTokens = new HashSet<>(TextUtils.tokenize(normConcl));
+        long matched = uniqueCur.stream()
+                .filter(t -> conclTokens.contains(t) || normConcl.contains(t))
+                .count();
+        return (double) matched / uniqueCur.size() >= 0.35;
+    }
+
+    static String normalizeUnitsForGrounding(String text) {
+        if (text == null || text.isBlank()) return "";
+        String s = Normalizer.normalize(text, Normalizer.Form.NFKC).toLowerCase(Locale.ROOT);
+        // Normalize common measurement unit synonyms symmetrically (Chinese <-> Latin abbreviation)
+        s = s.replace("毫安时", " mah ")
+                .replace("毫安", " mah ")
+                .replace("小时", " h ")
+                .replace("分钟", " min ")
+                .replace("公斤", " kg ")
+                .replace("千克", " kg ")
+                .replace("毫升", " ml ")
+                .replace("厘米", " cm ")
+                .replace("毫米", " mm ")
+                .replace("分贝", " db ")
+                .replace("人民币", " 元 ");
+        // Split digits from immediately adjacent Latin letters (e.g. "4000mah" -> "4000 mah", "42db" -> "42 db"),
+        // preserving newline boundaries for multi-item co-location checks.
+        s = s.replaceAll("(\\d)([a-z]+)", "$1 $2");
+        return s.replaceAll("[ \\t]+", " ").strip();
+    }
+
+    private static Set<String> extractNumbers(String text) {
+        var nums = new HashSet<String>();
+        var m = NUMBER_PATTERN.matcher(text == null ? "" : text);
+        while (m.find()) nums.add(m.group());
+        return nums;
+    }
+
+    private static boolean isMarkdownTableHeaderOrSeparator(String line) {
+        if (line == null) return false;
+        String s = line.strip();
+        if (!s.startsWith("|") || !s.endsWith("|")) return false;
+        String inner = s.substring(1, s.length() - 1).strip();
+        if (inner.replaceAll("[\\s|\\-:]", "").isEmpty()) return true; // separator row | --- | --- |
+        // Header row heuristic: pipe-delimited row with >= 3 columns, zero pure-numeric cells, and short labels
+        String[] cells = inner.split("\\|");
+        if (cells.length >= 3) {
+            boolean hasPureNumeric = false;
+            boolean allShort = true;
+            for (String rawCell : cells) {
+                String c = rawCell.strip();
+                if (c.isEmpty()) continue;
+                if (c.matches("\\d+(?:\\.\\d+)?(?:\\s*(?:元|%|天|小时|个月|年|kg|g|ml|cm|mm))?")) {
+                    hasPureNumeric = true;
+                    break;
+                }
+                if (c.length() > 12) allShort = false;
+            }
+            if (!hasPureNumeric && allShort) return true;
+        }
+        return false;
+    }
+
+    private static String formatTableRowIfApplicable(String row, String fullContent) {
+        if (row == null) return "";
+        String s = row.strip();
+        if (!s.startsWith("|") || !s.endsWith("|")) return s;
+        String[] lines = fullContent.split("\\r?\\n");
+        String headerLine = null;
+        for (int i = 0; i < lines.length - 1; i++) {
+            String cur = lines[i].strip();
+            String nxt = lines[i + 1].strip();
+            if (cur.startsWith("|") && cur.endsWith("|") && nxt.startsWith("|")
+                    && nxt.replaceAll("[\\s|\\-:]", "").isEmpty()) {
+                headerLine = cur;
+                break;
+            }
+        }
+        if (headerLine == null) return s;
+        String[] headers = headerLine.substring(1, headerLine.length() - 1).split("\\|");
+        String[] values = s.substring(1, s.length() - 1).split("\\|");
+        if (headers.length != values.length) return s;
+        var pairs = new ArrayList<String>(headers.length);
+        for (int i = 0; i < headers.length; i++) {
+            String h = headers[i].strip();
+            String v = values[i].strip();
+            if (!h.isEmpty() && !v.isEmpty()) {
+                pairs.add(h + "：" + v);
+            }
+        }
+        return pairs.isEmpty() ? s : String.join("，", pairs);
     }
 
     private static List<CitationParser.CitedSentence> deduplicateSentences(List<CitationParser.CitedSentence> sentences) {
@@ -1600,19 +1839,29 @@ public class AgenticRagService {
             }
             // Pick the highest-coverage candidate that yields a fresh (non-duplicate) sentence for this slot.
             EvidenceEntry best = candidates.getFirst();
-            double bestCov = RerankClient.termCoverage(slot.factQuestion(), best.content());
-            if (bestCov < 0.15 && best.hit().scores().finalScore() < 0.25) {
+            double bestCov = RerankClient.termCoverage(
+                    normalizeUnitsForGrounding(slot.factQuestion()),
+                    normalizeUnitsForGrounding(best.content()));
+            if (bestCov < 0.12 || (bestCov < 0.18 && best.hit().scores().finalScore() < 0.45)) {
                 gaps.add(Map.of("slotId", slot.slotId(), "reason", "候选证据相关性不足", "kind", "missing", "hint", slot.factQuestion()));
                 continue;
             }
             String sentence = extractBestSentence(slot.factQuestion(), best.content(), usedSentences);
+            if (sentence == null || sentence.isBlank() || isMarkdownTableHeaderOrSeparator(sentence)) {
+                gaps.add(Map.of("slotId", slot.slotId(), "reason", "候选证据缺少有效事实句", "kind", "missing", "hint", slot.factQuestion()));
+                continue;
+            }
             if (usedSentences.contains(normalizeQuery(sentence)) && candidates.size() > 1) {
                 for (int i = 1; i < candidates.size(); i++) {
                     var alt = candidates.get(i);
-                    double altCov = RerankClient.termCoverage(slot.factQuestion(), alt.content());
+                    double altCov = RerankClient.termCoverage(
+                            normalizeUnitsForGrounding(slot.factQuestion()),
+                            normalizeUnitsForGrounding(alt.content()));
                     if (altCov < 0.15) continue;
                     String altSentence = extractBestSentence(slot.factQuestion(), alt.content(), usedSentences);
-                    if (!usedSentences.contains(normalizeQuery(altSentence))) {
+                    if (altSentence != null && !altSentence.isBlank()
+                            && !isMarkdownTableHeaderOrSeparator(altSentence)
+                            && !usedSentences.contains(normalizeQuery(altSentence))) {
                         best = alt;
                         sentence = altSentence;
                         break;
@@ -1675,22 +1924,24 @@ public class AgenticRagService {
     }
 
     private static String extractBestSentence(String query, String content, Set<String> usedSentences) {
+        String normQ = normalizeUnitsForGrounding(query);
         var parts = Arrays.stream(content.split("[。！？!?\\n]"))
                 .map(String::strip)
-                .filter(s -> !s.isEmpty())
+                .filter(s -> !s.isEmpty() && !isMarkdownTableHeaderOrSeparator(s))
+                .map(s -> formatTableRowIfApplicable(s, content))
                 .toList();
-        if (parts.isEmpty()) return clip(content, 160);
+        if (parts.isEmpty()) return "";
         if (usedSentences != null && !usedSentences.isEmpty()) {
             var fresh = parts.stream()
                     .filter(s -> !usedSentences.contains(normalizeQuery(s)))
-                    .max(Comparator.comparingDouble(s -> RerankClient.termCoverage(query, s)))
+                    .max(Comparator.comparingDouble(s -> RerankClient.termCoverage(normQ, normalizeUnitsForGrounding(s))))
                     .orElse(null);
-            if (fresh != null && RerankClient.termCoverage(query, fresh) >= 0.15) {
+            if (fresh != null && RerankClient.termCoverage(normQ, normalizeUnitsForGrounding(fresh)) >= 0.15) {
                 return fresh;
             }
         }
         return parts.stream()
-                .max(Comparator.comparingDouble(s -> RerankClient.termCoverage(query, s)))
+                .max(Comparator.comparingDouble(s -> RerankClient.termCoverage(normQ, normalizeUnitsForGrounding(s))))
                 .orElse(clip(content, 160));
     }
 

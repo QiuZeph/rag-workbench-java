@@ -51,11 +51,15 @@ CLARIFY_MARKERS = ("请问", "澄清", "补充", "普通订单", "是否", "哪�
 # - metrics-v1.1.0: RAGAS N/A for refuse/clarify, workflow_completed vs task_completion separation
 # - metrics-v1.2.0: DeepEval custom BaseMetric unified management for 5 business metrics
 # - metrics-v1.3.0: Answer completeness check (repetitive degeneration + key numeric-unit fact coverage) in task_completion
-METRIC_RULES_VERSION = "metrics-v1.3.0"
+# - metrics-v1.4.0: Raw Markdown table-header leak detection & partial-evidence unanswerable-part acknowledgement check
+METRIC_RULES_VERSION = "metrics-v1.4.0"
 
 _CITATION_TAG_RE = re.compile(r"\[\d+\]")
 _SENT_SPLIT_RE = re.compile(r"[。！？!?\n]+")
 _NON_ALNUM_CJK_RE = re.compile(r"[^\u4e00-\u9fffA-Za-z0-9]+")
+_RAW_TABLE_ROW_RE = re.compile(r"\|(?:[^|\n]+\|){3,}")
+_PARTIAL_REF_NO_EVIDENCE_MARKERS = ("无相关依据", "未提及", "未找到", "没有相关", "无依据", "未规定")
+_PARTIAL_ANS_ACK_MARKERS = ("未找到", "未提及", "无相关", "无依据", "未说明", "未规定", "没有相关", "不包含", "未涉及", "无法确认", "无法确定", "缺少")
 _NUMERIC_UNIT_FACT_RE = re.compile(
     r"(?<![vV\d])(\d+(?:\.\d+)?)\s*(天|小时|工作日|分钟|个月|年|元|%|折|件|次|寸|dB|kg|g|ml|cm|mm|GB|TB|MB)"
 )
@@ -65,9 +69,33 @@ def _norm_alnum_cjk(text: str) -> str:
     return _NON_ALNUM_CJK_RE.sub("", (text or "").lower())
 
 
+_PURE_NUMERIC_CELL_RE = re.compile(r"^\d+(?:\.\d+)?(?:\s*(?:元|%|天|小时|个月|年|kg|g|ml|cm|mm))?$")
+
+
+def _has_raw_table_header_leak(text: str) -> bool:
+    """Detect raw unrendered Markdown table header/separator rows leaked directly into prose answers."""
+    for m in _RAW_TABLE_ROW_RE.finditer(text or ""):
+        row = m.group(0).strip()
+        inner = row.strip("|").strip()
+        if not inner or re.fullmatch(r"[\s|\-:]+", inner):
+            return True
+        cells = [c.strip() for c in inner.split("|") if c.strip()]
+        if len(cells) >= 4:
+            pure_numeric_cells = sum(1 for c in cells if _PURE_NUMERIC_CELL_RE.match(c))
+            if pure_numeric_cells == 0 and all(len(c) <= 12 for c in cells):
+                return True
+    return False
+
+
 def _check_answer_completeness(answer: str, reference_answer: str) -> tuple[bool, str, dict[str, Any]]:
-    """Generic answer completeness check: detects degenerate repetition or missing key reference facts."""
+    """Generic answer completeness check: detects degenerate repetition, raw table header leaks, or missing key facts."""
     cleaned = _CITATION_TAG_RE.sub("", answer or "")
+    if _has_raw_table_header_leak(cleaned):
+        return (
+            False,
+            "Degenerate answer: contains raw unrendered Markdown table header/separator row",
+            {"completeness_issue": "raw_table_header_leak"},
+        )
     cleaned = re.sub(r"[*_`#>]+", "", cleaned)
     raw_sents = [s.strip(" -•\t") for s in _SENT_SPLIT_RE.split(cleaned)]
     norm_sents = [_norm_alnum_cjk(s) for s in raw_sents if len(_norm_alnum_cjk(s)) >= 6]
@@ -91,6 +119,16 @@ def _check_answer_completeness(answer: str, reference_answer: str) -> tuple[bool
     ref = (reference_answer or "").strip()
     if not ref:
         return True, "ok", {}
+
+    # Partial-evidence acknowledgement check: if reference explicitly states part of the query has no evidence,
+    # the answer must also acknowledge missing/unmentioned evidence rather than silently omitting that sub-question.
+    if any(m in ref for m in _PARTIAL_REF_NO_EVIDENCE_MARKERS):
+        if not any(m in cleaned for m in _PARTIAL_ANS_ACK_MARKERS):
+            return (
+                False,
+                "Incomplete partial-evidence answer: failed to acknowledge unanswerable/unmentioned sub-question",
+                {"completeness_issue": "missing_partial_refusal"},
+            )
 
     # Check key numeric+unit fact coverage when reference contains >= 2 distinct numeric+unit facts
     ref_facts = sorted({f"{m.group(1)}{m.group(2)}" for m in _NUMERIC_UNIT_FACT_RE.finditer(ref)})

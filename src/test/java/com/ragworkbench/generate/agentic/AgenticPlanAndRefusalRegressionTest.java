@@ -454,4 +454,220 @@ class AgenticPlanAndRefusalRegressionTest {
         // Final answer must deduplicate verbatim repeated sentences
         assertThat(resB.answer().split("方案甲的期限为7天", -1).length - 1).isEqualTo(1);
     }
+
+    @Test
+    void scaSupportsUnitSynonymsAndDraftFallbackSkipsTableHeadersAndTriggersClarification() {
+        // 1) Unit synonym grounding (毫安时 <-> mAh) + dense spec sentence covering 2 attributes
+        var harnessSpec = new Harness(defaultProps(), inv -> {
+            String sys = inv.messages().getFirst().content();
+            if (sys.contains("深度检索规划器")) {
+                return new ModelBackend.Result("""
+                        {"needsClarification":false,"clarificationQuestion":"",
+                         "subQuestions":[
+                           {"id":"q1","question":"无线鼠标支持哪些连接方式","constraints":[]},
+                           {"id":"q2","question":"无线鼠标电池容量是多少毫安时","constraints":[]}
+                         ],
+                         "slots":[
+                           {"slotId":"s1","subQuestionId":"q1","factQuestion":"无线鼠标连接方式","required":true,"queryHints":["无线鼠标 连接方式"]},
+                           {"slotId":"s2","subQuestionId":"q2","factQuestion":"无线鼠标电池容量是多少毫安时","required":true,"queryHints":["无线鼠标 电池容量"]}
+                         ]}
+                        """, 100, 70);
+            }
+            if (sys.contains("草稿生成器")) {
+                return new ModelBackend.Result("""
+                        {"claims":[
+                          {"claimId":"c1","slotId":"s1","conclusion":"无线鼠标支持蓝牙和2.4G双模连接","evidenceIds":["doc-spec:v1:c-m1"],"directEvidence":true},
+                          {"claimId":"c2","slotId":"s2","conclusion":"无线鼠标电池容量为 3000 毫安时","evidenceIds":["doc-spec:v1:c-m1"],"directEvidence":true}
+                        ],"gaps":[]}
+                        """, 120, 60);
+            }
+            if (sys.contains("充分性审查器")) {
+                return new ModelBackend.Result("""
+                        {"slots":[
+                          {"slotId":"s1","status":"supported","reason":"ok","rewriteHint":""},
+                          {"slotId":"s2","status":"supported","reason":"ok","rewriteHint":""}
+                        ]}
+                        """, 90, 40);
+            }
+            return new ModelBackend.Result("无线鼠标支持蓝牙和2.4G双模连接[1]。其内置电池容量为 3000mAh（3000 毫安时）[1]。", 140, 40);
+        });
+        harnessSpec.seedDoc("doc-spec", "device_spec.md", ChunkKind.TEXT,
+                Map.of("c-m1", "- 无线鼠标：双模连接（蓝牙/2.4G），电池容量 3000mAh，净重 85g。"));
+        var resSpec = harnessSpec.chat.ask(new AskRequest("无线鼠标支持哪些连接方式？电池容量是多少毫安时？",
+                false, null, null, null, null, 5, true, ChatMode.DEEP), new CancellationToken());
+        assertThat(resSpec.agentic()).isNotNull();
+        assertThat(resSpec.agentic().terminationReason()).isEqualTo("all_slots_supported");
+        assertThat(resSpec.agentic().coveredSlots()).isEqualTo(2);
+
+        // 2) Table fallback must NEVER emit bare Markdown table header row and must mark unmentioned slot as MISSING
+        var harnessTable = new Harness(defaultProps(), inv -> {
+            String sys = inv.messages().getFirst().content();
+            if (sys.contains("深度检索规划器")) {
+                return new ModelBackend.Result("""
+                        {"needsClarification":false,"clarificationQuestion":"",
+                         "subQuestions":[
+                           {"id":"q1","question":"编号P-01的活动价是多少","constraints":[]},
+                           {"id":"q2","question":"特殊保价险怎么收费","constraints":[]}
+                         ],
+                         "slots":[
+                           {"slotId":"s1","subQuestionId":"q1","factQuestion":"编号P-01的活动价","required":true,"queryHints":["P-01 活动价"]},
+                           {"slotId":"s2","subQuestionId":"q2","factQuestion":"特殊保价险怎么收费","required":true,"queryHints":["特殊保价险 收费"]}
+                         ]}
+                        """, 100, 70);
+            }
+            if (sys.contains("草稿生成器")) {
+                return new ModelBackend.Result("{ broken json", 80, 30);
+            }
+            if (sys.contains("充分性审查器")) {
+                return new ModelBackend.Result("""
+                        {"slots":[
+                          {"slotId":"s1","status":"supported","reason":"ok","rewriteHint":""},
+                          {"slotId":"s2","status":"missing","reason":"无保价险依据","rewriteHint":""}
+                        ]}
+                        """, 90, 40);
+            }
+            if (sys.contains("检索缺口改写器")) {
+                return new ModelBackend.Result("{\"queries\":[]}", 60, 20);
+            }
+            return new ModelBackend.Result("编号 P-01 的活动价为 149 元[1]。关于特殊保价险收费，知识库中未找到相关依据[1]。", 140, 40);
+        });
+        harnessTable.seedDoc("doc-tbl", "catalog.xlsx", ChunkKind.TABLE,
+                Map.of("t1", "| 编号 | 名称 | 类目 | 日常价 | 活动价 |\n| --- | --- | --- | --- | --- |\n| P-01 | 便携灯 | 家居 | 199 | 149 |"));
+        var resTbl = harnessTable.chat.ask(new AskRequest("编号P-01的活动价是多少？另外特殊保价险怎么收费？",
+                false, null, null, null, null, 5, true, ChatMode.DEEP), new CancellationToken());
+        assertThat(resTbl.answer()).doesNotContain("| 编号 | 名称 |");
+        assertThat(resTbl.agentic().missingSlots()).isEqualTo(1);
+
+        // 3) Clarification trigger via SCA even when deterministic slots are SUPPORTED
+        var scaPromptCaptured = new AtomicReference<String>("");
+        var harnessClarify = new Harness(defaultProps(), inv -> {
+            String sys = inv.messages().getFirst().content();
+            if (sys.contains("深度检索规划器")) {
+                return new ModelBackend.Result("""
+                        {"needsClarification":false,"clarificationQuestion":"",
+                         "subQuestions":[{"id":"q1","question":"我这笔订单取消后多久到账","constraints":[]}],
+                         "slots":[{"slotId":"s1","subQuestionId":"q1","factQuestion":"订单取消退款到账时间","required":true,"queryHints":["订单 退款 到账时间"]}]}
+                        """, 100, 60);
+            }
+            if (sys.contains("草稿生成器")) {
+                return new ModelBackend.Result("""
+                        {"claims":[{"claimId":"c1","slotId":"s1","conclusion":"未发货2小时内退回，已签收质检后3工作日退回","evidenceIds":["doc-ref:v1:c-r1"],"directEvidence":true}],"gaps":[]}
+                        """, 110, 60);
+            }
+            if (sys.contains("充分性审查器")) {
+                scaPromptCaptured.set(sys);
+                return new ModelBackend.Result("""
+                        {"slots":[{"slotId":"s1","status":"need_clarification","reason":"请问您的订单目前是未发货还是已签收退货？","rewriteHint":""}]}
+                        """, 90, 40);
+            }
+            if (sys.contains("企业知识库问答助手")) {
+                throw new AssertionError("Should return clarification directly without final answer generation");
+            }
+            return new ModelBackend.Result("{}", 20, 5);
+        });
+        harnessClarify.seedDoc("doc-ref", "refund_rules.md", ChunkKind.TEXT,
+                Map.of("c-r1", "未发货订单申请退款后 2 小时内退回；已签收退货包裹经质检通过后 3 个工作日内退回。"));
+        var resClar = harnessClarify.chat.ask(new AskRequest("我这笔订单取消后多久到账？",
+                false, null, null, null, null, 5, true, ChatMode.DEEP), new CancellationToken());
+        assertThat(scaPromptCaptured.get()).contains("need_clarification").contains("deterministic=\"SUPPORTED\"");
+        assertThat(resClar.agentic().terminationReason()).isEqualTo("clarification_needed");
+        assertThat(resClar.answer()).contains("请问");
+    }
+
+    @Test
+    void scaRejectsHallucinatedNumberUnitMismatchAndSameDocProductConfusionEvenWithHighTextOverlap() {
+        // Adversarial case 1: Wrong number (5000 vs 4000) despite high surrounding lexical overlap
+        var wrongNumHarness = new Harness(defaultProps(), inv -> {
+            String sys = inv.messages().getFirst().content();
+            if (sys.contains("深度检索规划器")) {
+                return new ModelBackend.Result("""
+                        {"needsClarification":false,"clarificationQuestion":"",
+                         "subQuestions":[{"id":"q1","question":"键盘X1电池容量是多少","constraints":[]}],
+                         "slots":[{"slotId":"s1","subQuestionId":"q1","factQuestion":"键盘X1电池容量","required":true,"queryHints":["键盘X1 电池容量"]}]}
+                        """, 90, 50);
+            }
+            if (sys.contains("草稿生成器")) {
+                return new ModelBackend.Result("""
+                        {"claims":[{"claimId":"c1","slotId":"s1","conclusion":"键盘X1电池容量为 5000 毫安时","evidenceIds":["doc-k:v1:c-k1"],"directEvidence":true}],"gaps":[]}
+                        """, 100, 50);
+            }
+            if (sys.contains("充分性审查器")) {
+                return new ModelBackend.Result("""
+                        {"slots":[{"slotId":"s1","status":"supported","reason":"ok","rewriteHint":""}]}
+                        """, 80, 40);
+            }
+            if (sys.contains("检索缺口改写器")) {
+                return new ModelBackend.Result("{\"queries\":[]}", 60, 20);
+            }
+            return new ModelBackend.Result("知识库中未找到相关内容。", 80, 20);
+        });
+        wrongNumHarness.seedDoc("doc-k", "kbd.md", ChunkKind.TEXT, Map.of("c-k1", "键盘X1支持三模连接，电池容量为 4000mAh。"));
+        var resWrongNum = wrongNumHarness.chat.ask(new AskRequest("键盘X1电池容量是多少？",
+                false, null, null, null, null, 5, true, ChatMode.DEEP), new CancellationToken());
+        assertThat(resWrongNum.agentic().coveredSlots()).isEqualTo(0);
+        assertThat(resWrongNum.evidenceLevel()).isEqualTo(EvidenceLevel.REFUSED);
+
+        // Adversarial case 2: Unit mismatch (4000Wh vs 4000mAh) despite identical number and high text overlap
+        var wrongUnitHarness = new Harness(defaultProps(), inv -> {
+            String sys = inv.messages().getFirst().content();
+            if (sys.contains("深度检索规划器")) {
+                return new ModelBackend.Result("""
+                        {"needsClarification":false,"clarificationQuestion":"",
+                         "subQuestions":[{"id":"q1","question":"键盘X1电池容量是多少","constraints":[]}],
+                         "slots":[{"slotId":"s1","subQuestionId":"q1","factQuestion":"键盘X1电池容量","required":true,"queryHints":["键盘X1 电池容量"]}]}
+                        """, 90, 50);
+            }
+            if (sys.contains("草稿生成器")) {
+                return new ModelBackend.Result("""
+                        {"claims":[{"claimId":"c1","slotId":"s1","conclusion":"键盘X1电池容量为 4000Wh","evidenceIds":["doc-k:v1:c-k1"],"directEvidence":true}],"gaps":[]}
+                        """, 100, 50);
+            }
+            if (sys.contains("充分性审查器")) {
+                return new ModelBackend.Result("""
+                        {"slots":[{"slotId":"s1","status":"supported","reason":"ok","rewriteHint":""}]}
+                        """, 80, 40);
+            }
+            if (sys.contains("检索缺口改写器")) {
+                return new ModelBackend.Result("{\"queries\":[]}", 60, 20);
+            }
+            return new ModelBackend.Result("知识库中未找到相关内容。", 80, 20);
+        });
+        wrongUnitHarness.seedDoc("doc-k", "kbd.md", ChunkKind.TEXT, Map.of("c-k1", "键盘X1支持三模连接，电池容量为 4000mAh。"));
+        var resWrongUnit = wrongUnitHarness.chat.ask(new AskRequest("键盘X1电池容量是多少？",
+                false, null, null, null, null, 5, true, ChatMode.DEEP), new CancellationToken());
+        assertThat(resWrongUnit.agentic().coveredSlots()).isEqualTo(0);
+        assertThat(resWrongUnit.evidenceLevel()).isEqualTo(EvidenceLevel.REFUSED);
+
+        // Adversarial case 3: Same-document multi-product numeric confusion (assigning B2's 5000mAh to A1)
+        var confusedProdHarness = new Harness(defaultProps(), inv -> {
+            String sys = inv.messages().getFirst().content();
+            if (sys.contains("深度检索规划器")) {
+                return new ModelBackend.Result("""
+                        {"needsClarification":false,"clarificationQuestion":"",
+                         "subQuestions":[{"id":"q1","question":"型号A1电池容量是多少","constraints":[]}],
+                         "slots":[{"slotId":"s1","subQuestionId":"q1","factQuestion":"型号A1电池容量","required":true,"queryHints":["型号A1 电池容量"]}]}
+                        """, 90, 50);
+            }
+            if (sys.contains("草稿生成器")) {
+                return new ModelBackend.Result("""
+                        {"claims":[{"claimId":"c1","slotId":"s1","conclusion":"型号A1的电池容量为 5000mAh","evidenceIds":["doc-multi:v1:c-m"],"directEvidence":true}],"gaps":[]}
+                        """, 100, 50);
+            }
+            if (sys.contains("充分性审查器")) {
+                return new ModelBackend.Result("""
+                        {"slots":[{"slotId":"s1","status":"supported","reason":"ok","rewriteHint":""}]}
+                        """, 80, 40);
+            }
+            if (sys.contains("检索缺口改写器")) {
+                return new ModelBackend.Result("{\"queries\":[]}", 60, 20);
+            }
+            return new ModelBackend.Result("知识库中未找到相关内容。", 80, 20);
+        });
+        confusedProdHarness.seedDoc("doc-multi", "multi_products.md", ChunkKind.TEXT,
+                Map.of("c-m", "- 型号A1：电池容量 2000mAh，售价 199 元。\n- 型号B2：电池容量 5000mAh，售价 499 元。"));
+        var resConfused = confusedProdHarness.chat.ask(new AskRequest("型号A1电池容量是多少？",
+                false, null, null, null, null, 5, true, ChatMode.DEEP), new CancellationToken());
+        assertThat(resConfused.agentic().coveredSlots()).isEqualTo(0);
+        assertThat(resConfused.evidenceLevel()).isEqualTo(EvidenceLevel.REFUSED);
+    }
 }
