@@ -513,6 +513,7 @@ def run_evaluation(
             generation_context_source = "retrieved_contexts_fallback"
         answer_text = ask_res.get("answer", "")
         round_traces = ag_meta.get("roundTraces") or []
+        stage_call_diagnostics = ag_meta.get("stageCallDiagnostics") or []
         tools_called = list(ask_res.get("toolsCalled") or [])
         if not tools_called:
             if ag_meta.get("retrievalsUsed", 0) > 0:
@@ -552,6 +553,7 @@ def run_evaluation(
             "generation_evidence_ids": generation_evidence_ids,
             "generation_context_source": generation_context_source,
             "round_traces": round_traces,
+            "stage_call_diagnostics": stage_call_diagnostics,
             "reference_answer": case.reference_answer,
             "tools_called": tools_called,
             "expected_tools": case.expected_tools,

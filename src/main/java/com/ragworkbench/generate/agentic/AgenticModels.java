@@ -178,6 +178,19 @@ public final class AgenticModels {
             String content
     ) {}
 
+    public record StageCallDiagnostic(
+            String stage,
+            int round,
+            int attempt,
+            @JsonInclude(JsonInclude.Include.NON_NULL) String finishReason,
+            long completionTokens,
+            int maxOutputTokens,
+            int contentChars,
+            @JsonInclude(JsonInclude.Include.NON_NULL) Long reasoningTokens,
+            @JsonInclude(JsonInclude.Include.NON_NULL) String failureType,
+            @JsonInclude(JsonInclude.Include.NON_NULL) String failureDetail
+    ) {}
+
     public record SlotGap(String slotId, String reason, GapKind kind, String rewriteHint) {}
 
     public record AttemptedQuery(String query, int round, int newPoolEntries, int newMissingSlotLinks) {}
@@ -228,7 +241,8 @@ public final class AgenticModels {
             @JsonInclude(JsonInclude.Include.NON_NULL) Long actualPromptTokens,
             @JsonInclude(JsonInclude.Include.NON_NULL) Long actualCompletionTokens,
             @JsonInclude(JsonInclude.Include.NON_NULL) List<RoundTrace> roundTraces,
-            @JsonInclude(JsonInclude.Include.NON_NULL) List<FinalEvidenceTrace> finalGenerationEvidence
+            @JsonInclude(JsonInclude.Include.NON_NULL) List<FinalEvidenceTrace> finalGenerationEvidence,
+            @JsonInclude(JsonInclude.Include.NON_NULL) List<StageCallDiagnostic> stageCallDiagnostics
     ) {
         public AgenticSummary(
                 String mode, int rounds, int totalSlots, int coveredSlots, int missingSlots,
@@ -237,7 +251,7 @@ public final class AgenticModels {
                 boolean degradedToBasic, String degradeReason, List<StageTrace> stages) {
             this(mode, rounds, totalSlots, coveredSlots, missingSlots, conflictSlots, failedSlots,
                     evidenceCount, retrievalsUsed, modelCalls, estimatedTokens, actualTokens,
-                    terminationReason, degradedToBasic, degradeReason, stages, null, null, null, null, null, null, null, null);
+                    terminationReason, degradedToBasic, degradeReason, stages, null, null, null, null, null, null, null, null, null);
         }
 
         public AgenticSummary(
@@ -248,7 +262,7 @@ public final class AgenticModels {
                 CompressionStats compression) {
             this(mode, rounds, totalSlots, coveredSlots, missingSlots, conflictSlots, failedSlots,
                     evidenceCount, retrievalsUsed, modelCalls, estimatedTokens, actualTokens,
-                    terminationReason, degradedToBasic, degradeReason, stages, compression, null, null, null, null, null, null, null);
+                    terminationReason, degradedToBasic, degradeReason, stages, compression, null, null, null, null, null, null, null, null);
         }
 
         public AgenticSummary(
@@ -260,7 +274,7 @@ public final class AgenticModels {
             this(mode, rounds, totalSlots, coveredSlots, missingSlots, conflictSlots, failedSlots,
                     evidenceCount, retrievalsUsed, modelCalls, estimatedTokens, actualTokens,
                     terminationReason, degradedToBasic, degradeReason, stages, compression, attemptedQueries,
-                    null, null, null, null, null, null);
+                    null, null, null, null, null, null, null);
         }
 
         public AgenticSummary(
@@ -273,7 +287,22 @@ public final class AgenticModels {
             this(mode, rounds, totalSlots, coveredSlots, missingSlots, conflictSlots, failedSlots,
                     evidenceCount, retrievalsUsed, modelCalls, estimatedTokens, actualTokens,
                     terminationReason, degradedToBasic, degradeReason, stages, compression, attemptedQueries,
-                    degradeStage, degradeErrorType, actualPromptTokens, actualCompletionTokens, null, null);
+                    degradeStage, degradeErrorType, actualPromptTokens, actualCompletionTokens, null, null, null);
+        }
+
+        public AgenticSummary(
+                String mode, int rounds, int totalSlots, int coveredSlots, int missingSlots,
+                int conflictSlots, int failedSlots, int evidenceCount, int retrievalsUsed,
+                int modelCalls, long estimatedTokens, long actualTokens, String terminationReason,
+                boolean degradedToBasic, String degradeReason, List<StageTrace> stages,
+                CompressionStats compression, List<AttemptedQuery> attemptedQueries,
+                String degradeStage, String degradeErrorType, Long actualPromptTokens, Long actualCompletionTokens,
+                List<RoundTrace> roundTraces, List<FinalEvidenceTrace> finalGenerationEvidence) {
+            this(mode, rounds, totalSlots, coveredSlots, missingSlots, conflictSlots, failedSlots,
+                    evidenceCount, retrievalsUsed, modelCalls, estimatedTokens, actualTokens,
+                    terminationReason, degradedToBasic, degradeReason, stages, compression, attemptedQueries,
+                    degradeStage, degradeErrorType, actualPromptTokens, actualCompletionTokens,
+                    roundTraces, finalGenerationEvidence, null);
         }
     }
 
@@ -291,6 +320,7 @@ public final class AgenticModels {
         private final List<ClaimFailureTrace> lastRoundFailures = new ArrayList<>();
         private final List<RoundTrace> roundTraces = new ArrayList<>();
         private final List<FinalEvidenceTrace> finalGenerationEvidence = new ArrayList<>();
+        private final List<StageCallDiagnostic> stageCallDiagnostics = new ArrayList<>();
         private final List<SlotGap> gaps = new ArrayList<>();
         private final LinkedHashSet<String> executedQueries = new LinkedHashSet<>();
         private final List<AttemptedQuery> attemptedQueries = new ArrayList<>();
@@ -342,6 +372,7 @@ public final class AgenticModels {
         public List<ClaimFailureTrace> lastRoundFailures() { return lastRoundFailures; }
         public List<RoundTrace> roundTraces() { return roundTraces; }
         public List<FinalEvidenceTrace> finalGenerationEvidence() { return finalGenerationEvidence; }
+        public List<StageCallDiagnostic> stageCallDiagnostics() { return stageCallDiagnostics; }
         public List<SlotGap> gaps() { return gaps; }
         public LinkedHashSet<String> executedQueries() { return executedQueries; }
         public List<AttemptedQuery> attemptedQueries() { return attemptedQueries; }

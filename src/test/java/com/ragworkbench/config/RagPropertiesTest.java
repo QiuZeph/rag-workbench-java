@@ -24,6 +24,7 @@ class RagPropertiesTest {
             assertThat(rag.evidence().rerank()).isEqualTo(new RagProperties.Thresholds(0.2, 0.35));
             assertThat(rag.evidence().local()).isEqualTo(new RagProperties.Thresholds(0.2, 0.35));
             assertThat(rag.llm().url()).isEqualTo("https://dashscope.aliyuncs.com/compatible-mode/v1");
+            assertThat(rag.llm().disableThinkingModelPrefixes()).containsExactly("deepseek");
             assertThat(rag.embed().dimensions()).isEqualTo(1024);
             assertThat(rag.embed().batch()).isEqualTo(16);
             assertThat(rag.rerank().candidates()).isEqualTo(20);
@@ -48,6 +49,21 @@ class RagPropertiesTest {
                     assertThat(rag.rerank().url()).isEqualTo("https://dashscope.aliyuncs.com/compatible-api/v1/reranks");
                     assertThat(rag.evidence().rerank()).isEqualTo(new RagProperties.Thresholds(0.60965718, 0.63426673));
                     assertThat(rag.evidence().local()).isEqualTo(new RagProperties.Thresholds(0.20882448, 0.3));
+                    assertThat(rag.llm().disableThinkingModelPrefixes()).containsExactly("deepseek");
+                });
+    }
+
+    @Test
+    void customDisableThinkingModelPrefixesBindCorrectly() {
+        context.withPropertyValues("rag.llm.disable-thinking-model-prefixes=deepseek,qwq")
+                .run(app -> {
+                    var rag = app.getBean(RagProperties.class);
+                    assertThat(rag.llm().disableThinkingModelPrefixes()).containsExactly("deepseek", "qwq");
+                });
+        context.withPropertyValues("rag.llm.disable-thinking-model-prefixes=")
+                .run(app -> {
+                    var rag = app.getBean(RagProperties.class);
+                    assertThat(rag.llm().disableThinkingModelPrefixes()).isEmpty();
                 });
     }
 

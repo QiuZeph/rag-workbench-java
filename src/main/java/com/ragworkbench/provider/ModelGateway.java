@@ -240,7 +240,15 @@ public final class ModelGateway implements LlmTextClient {
 
     ModelBackend.Invocation invocation(GatewayRequest request, Tier tier, String model, long timeoutMs) {
         String host = URI.create(properties.llm().url()).getHost();
-        boolean disable = isBailian(host) && tier == Tier.FAST && model.toLowerCase(Locale.ROOT).startsWith("qwen");
+        String lowerModel = model == null ? "" : model.toLowerCase(Locale.ROOT);
+        boolean disableFastQwen = isBailian(host) && tier == Tier.FAST && lowerModel.startsWith("qwen");
+        boolean disableConfiguredModel = isBailian(host)
+                && properties.llm().disableThinkingModelPrefixes() != null
+                && properties.llm().disableThinkingModelPrefixes().stream()
+                .filter(p -> p != null && !p.isBlank())
+                .map(p -> p.strip().toLowerCase(Locale.ROOT))
+                .anyMatch(lowerModel::startsWith);
+        boolean disable = disableFastQwen || disableConfiguredModel;
         return new ModelBackend.Invocation(tier, model, request.messages(), 0.0,
                 request.maxTokens() == null ? 1500 : request.maxTokens(), request.json(),
                 disable ? Map.of("enable_thinking", false) : Map.of(),

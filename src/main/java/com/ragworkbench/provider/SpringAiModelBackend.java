@@ -4,6 +4,7 @@ import com.alibaba.cloud.ai.dashscope.api.DashScopeApi;
 import com.alibaba.cloud.ai.dashscope.api.DashScopeResponseFormat;
 import com.alibaba.cloud.ai.dashscope.chat.DashScopeChatModel;
 import com.alibaba.cloud.ai.dashscope.chat.DashScopeChatOptions;
+import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.annotation.JsonAppend;
 import com.ragworkbench.config.RagProperties;
@@ -64,7 +65,8 @@ final class SpringAiModelBackend implements ModelBackend {
                 });
             }
         }
-        return new Result(output.text.toString(), output.promptTokens, output.completionTokens);
+        return new Result(output.text.toString(), output.promptTokens, output.completionTokens,
+                output.finishReason, output.reasoningTokens);
     }
 
     private ChatModel createModel(Invocation invocation, boolean streaming) {
@@ -96,8 +98,10 @@ final class SpringAiModelBackend implements ModelBackend {
         var api = OpenAiApi.builder().apiKey(config.key()).baseUrl(url).completionsPath("/chat/completions")
                 .restClientBuilder(rest).responseErrorHandler(errors);
         if (!invocation.extraBody().isEmpty()) {
-            // Spring AI 1.0.1 lacks extraBody. Extend only the completion request serializer.
-            var mapper = new ObjectMapper().addMixIn(OpenAiApi.ChatCompletionRequest.class, BailianRequest.class);
+            // Spring AI 1.0.1 lacks extraBody. Extend only the completion request serializer while keeping NON_NULL.
+            var mapper = new ObjectMapper()
+                    .setSerializationInclusion(JsonInclude.Include.NON_NULL)
+                    .addMixIn(OpenAiApi.ChatCompletionRequest.class, BailianRequest.class);
             mapper.setConfig(mapper.getSerializationConfig().withAttribute("enable_thinking",
                     invocation.extraBody().get("enable_thinking")));
             rest.messageConverters(converters -> converters.stream()
@@ -120,20 +124,54 @@ final class SpringAiModelBackend implements ModelBackend {
         private final StringBuilder text = new StringBuilder();
         private long promptTokens;
         private long completionTokens;
+        private String finishReason;
+        private Long reasoningTokens;
 
         void accept(ChatResponse response, Consumer<String> onDelta) {
             if (response.getMetadata() != null && response.getMetadata().getUsage() != null) {
                 var usage = response.getMetadata().getUsage();
                 if (usage.getPromptTokens() != null) promptTokens = Math.max(promptTokens, usage.getPromptTokens());
                 if (usage.getCompletionTokens() != null) completionTokens = Math.max(completionTokens, usage.getCompletionTokens());
-            }
-            if (response.getResult() != null && response.getResult().getOutput() != null) {
-                String delta = response.getResult().getOutput().getText();
-                if (delta != null && !delta.isEmpty()) {
-                    text.append(delta);
-                    if (onDelta != null) onDelta.accept(delta);
+                Long extractedReasoning = extractReasoningTokens(usage.getNativeUsage());
+                if (extractedReasoning != null) {
+                    reasoningTokens = reasoningTokens == null ? extractedReasoning : Math.max(reasoningTokens, extractedReasoning);
                 }
             }
+            if (response.getResult() != null) {
+                if (response.getResult().getMetadata() != null) {
+                    String fr = response.getResult().getMetadata().getFinishReason();
+                    if (fr != null && !fr.isBlank()) {
+                        finishReason = fr.strip().toLowerCase(java.util.Locale.ROOT);
+                    }
+                }
+                if (response.getResult().getOutput() != null) {
+                    String delta = response.getResult().getOutput().getText();
+                    if (delta != null && !delta.isEmpty()) {
+                        text.append(delta);
+                        if (onDelta != null) onDelta.accept(delta);
+                    }
+                }
+            }
+        }
+
+        private static Long extractReasoningTokens(Object nativeUsage) {
+            if (nativeUsage == null) return null;
+            if (nativeUsage instanceof OpenAiApi.Usage oau
+                    && oau.completionTokenDetails() != null
+                    && oau.completionTokenDetails().reasoningTokens() != null) {
+                return oau.completionTokenDetails().reasoningTokens().longValue();
+            }
+            if (nativeUsage instanceof java.util.Map<?, ?> map) {
+                Object details = map.get("completion_tokens_details");
+                if (details == null) details = map.get("output_tokens_details");
+                if (details instanceof java.util.Map<?, ?> dm) {
+                    Object rt = dm.get("reasoning_tokens");
+                    if (rt instanceof Number n) return n.longValue();
+                }
+                Object direct = map.get("reasoning_tokens");
+                if (direct instanceof Number n) return n.longValue();
+            }
+            return null;
         }
     }
 }

@@ -53,7 +53,8 @@ public record RagProperties(
     public RagProperties {
         if (dashscope != null) {
             llm = llm == null ? null : new Llm(
-                    nonBlankOr(llm.key(), dashscope.key()), nonBlankOr(llm.url(), dashscope.compatUrl()), llm.models());
+                    nonBlankOr(llm.key(), dashscope.key()), nonBlankOr(llm.url(), dashscope.compatUrl()),
+                    llm.models(), llm.disableThinkingModelPrefixes());
             embed = embed == null ? null : new Embed(
                     nonBlankOr(embed.key(), dashscope.key()), nonBlankOr(embed.url(), dashscope.compatUrl()),
                     embed.model(), embed.dimensions(), embed.batch());
@@ -78,7 +79,23 @@ public record RagProperties(
         }
     }
 
-    public record Llm(String key, @NotBlank String url, @NotNull @Valid LlmModels models) {}
+    public record Llm(
+            String key,
+            @NotBlank String url,
+            @NotNull @Valid LlmModels models,
+            @DefaultValue("deepseek") java.util.List<String> disableThinkingModelPrefixes
+    ) {
+        @ConstructorBinding
+        public Llm {
+            disableThinkingModelPrefixes = disableThinkingModelPrefixes == null
+                    ? java.util.List.of("deepseek")
+                    : java.util.List.copyOf(disableThinkingModelPrefixes);
+        }
+
+        public Llm(String key, String url, LlmModels models) {
+            this(key, url, models, java.util.List.of("deepseek"));
+        }
+    }
 
     public record LlmModels(@NotBlank String fast, @NotBlank String balanced, @NotBlank String premium) {}
 

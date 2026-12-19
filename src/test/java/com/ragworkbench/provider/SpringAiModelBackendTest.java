@@ -121,7 +121,7 @@ class SpringAiModelBackendTest {
             var backend = new SpringAiModelBackend(config.llm());
             var result = backend.invoke(new ModelBackend.Invocation(FAST, "qwen-fast", MESSAGES, 0, 120, true,
                     Map.of("enable_thinking", false), 5000), null, new CancellationToken());
-            assertThat(result).isEqualTo(new ModelBackend.Result("OK", 8, 2));
+            assertThat(result).isEqualTo(new ModelBackend.Result("OK", 8, 2, "stop", null));
             var body = received.remove();
             assertThat(body.path("model").asText()).isEqualTo("qwen-fast");
             assertThat(body.path("parameters").path("enable_thinking").isBoolean()).isTrue();
@@ -129,6 +129,40 @@ class SpringAiModelBackendTest {
             assertThat(body.path("parameters").path("temperature").asDouble(-1)).isZero();
             assertThat(body.path("parameters").path("max_tokens").asInt()).isEqualTo(120);
             assertThat(body.path("parameters").path("response_format").path("type").asText()).isEqualTo("json_object");
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    @Test
+    void extractsFinishReasonAndReasoningTokensWithoutRecordingReasoningText() throws Exception {
+        var received = new ConcurrentLinkedQueue<JsonNode>();
+        var server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/v1/chat/completions", exchange -> {
+            try (exchange) {
+                received.add(ProviderHttp.read(new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8)));
+                respond(exchange, 200, "application/json", """
+                        {"id":"stub","object":"chat.completion","created":1,"model":"deepseek-v4.1-flash-1214",
+                        "choices":[{"index":0,"message":{"role":"assistant","content":"{\\"ok\\":true}","reasoning_content":"SECRET_THOUGHT_NEVER_RECORD"},"finish_reason":"length"}],
+                        "usage":{"prompt_tokens":20,"completion_tokens":500,"total_tokens":520,"completion_tokens_details":{"reasoning_tokens":420}}}
+                        """);
+            }
+        });
+        server.start();
+        try {
+            String url = "http://127.0.0.1:" + server.getAddress().getPort() + "/v1";
+            var config = properties(RagMode.LIVE, url);
+            var backend = new SpringAiModelBackend(config.llm());
+            var result = backend.invoke(new ModelBackend.Invocation(BALANCED, "deepseek-v4.1-flash-1214", MESSAGES, 0, 500, true,
+                    Map.of("enable_thinking", false), 5000), null, new CancellationToken());
+            assertThat(result.text()).isEqualTo("{\"ok\":true}").doesNotContain("SECRET_THOUGHT_NEVER_RECORD");
+            assertThat(result.finishReason()).isEqualToIgnoringCase("length");
+            assertThat(result.reasoningTokens()).isEqualTo(420L);
+            assertThat(result.completionTokens()).isEqualTo(500L);
+            var reqBody = received.remove();
+            assertThat(reqBody.path("enable_thinking").isBoolean()).isTrue();
+            assertThat(reqBody.path("enable_thinking").booleanValue()).isFalse();
+            assertThat(reqBody.has("stop")).isFalse();
         } finally {
             server.stop(0);
         }

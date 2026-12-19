@@ -921,4 +921,90 @@ class AgenticPlanAndRefusalRegressionTest {
         assertThat(resNoClaim.agentic().coveredSlots()).isEqualTo(0);
         assertThat(resNoClaim.evidenceLevel()).isEqualTo(EvidenceLevel.REFUSED);
     }
+
+    @Test
+    void classifiesJsonFailuresPrioritizingFinishReasonRetriesDraftAndScaWithinBudgetAndRecordsDiagnostics() {
+        // 1) Unit check on classifyJsonFailure: finishReason takes precedence over completionTokens >= maxOutputTokens
+        var truncatedByFinishReason = new AgenticRagService.JsonCallOutcome("{\"claims\":[", 100, 480, 1000, "length", 200L, null);
+        assertThat(AgenticRagService.classifyJsonFailure(truncatedByFinishReason, new java.io.IOException("eof"), null))
+                .isEqualTo(AgenticRagService.JsonFailureType.OUTPUT_TRUNCATED);
+
+        var stopAtMaxTokensIsFormatError = new AgenticRagService.JsonCallOutcome("not json", 100, 1000, 1000, "stop", null, null);
+        assertThat(AgenticRagService.classifyJsonFailure(stopAtMaxTokensIsFormatError, new java.io.IOException("bad"), null))
+                .isEqualTo(AgenticRagService.JsonFailureType.FORMAT_ERROR);
+
+        var unknownFinishAtMaxTokensIsSuspected = new AgenticRagService.JsonCallOutcome("{\"claims\":[", 100, 1000, 1000, null, null, null);
+        assertThat(AgenticRagService.classifyJsonFailure(unknownFinishAtMaxTokensIsSuspected, new java.io.IOException("eof"), null))
+                .isEqualTo(AgenticRagService.JsonFailureType.SUSPECTED_TRUNCATED);
+
+        var schemaMissing = new AgenticRagService.JsonCallOutcome("{}", 100, 20, 1000, "stop", null, null);
+        assertThat(AgenticRagService.classifyJsonFailure(schemaMissing, null, "missing_slots_array"))
+                .isEqualTo(AgenticRagService.JsonFailureType.SCHEMA_MISSING_FIELDS);
+
+        var callError = new AgenticRagService.JsonCallOutcome(null, 0, 0, 1000, null, null, "TimeoutException");
+        assertThat(AgenticRagService.classifyJsonFailure(callError, null, null))
+                .isEqualTo(AgenticRagService.JsonFailureType.MODEL_CALL_ERROR);
+
+        // 2) End-to-end: Plan multi-subject prompt + SCA maxTokens=1000 + Answer maxTokens=900 + Draft & SCA 1-time repair retry + diagnostics
+        var planPrompt = new AtomicReference<String>("");
+        var scaMaxTokens = new AtomicInteger(0);
+        var answerMaxTokens = new AtomicInteger(0);
+        var draftAttempt = new AtomicInteger(0);
+        var scaAttempt = new AtomicInteger(0);
+        var traceProps = defaultProps().withVerificationOptions(AgenticProperties.VerificationProfile.STRICT, true);
+        var harness = new Harness(traceProps, inv -> {
+            String sys = inv.messages().getFirst().content();
+            if (sys.contains("深度检索规划器")) {
+                planPrompt.set(sys);
+                return new ModelBackend.Result("""
+                        {"needsClarification":false,"clarificationQuestion":"",
+                         "subQuestions":[{"id":"q1","question":"键盘K87电池容量是多少","constraints":[]}],
+                         "slots":[{"slotId":"s1","subQuestionId":"q1","factQuestion":"键盘K87电池容量","required":true,"queryHints":["键盘K87 电池容量"]}]}
+                        """, 90, 50, "stop", 0L);
+            }
+            if (sys.contains("草稿生成器")) {
+                if (draftAttempt.incrementAndGet() == 1) {
+                    return new ModelBackend.Result("{\"claims\":[{\"claimId\":\"c1\"", 100, 1200, "length", 320L);
+                }
+                return new ModelBackend.Result("""
+                        {"claims":[{"claimId":"c1","slotId":"s1","conclusion":"键盘K87电池容量为 4000mAh","evidenceIds":["doc-k:v1:c-k1"],"directEvidence":true}],"gaps":[]}
+                        """, 110, 60, "stop", 0L);
+            }
+            if (sys.contains("充分性审查器")) {
+                scaMaxTokens.set(inv.maxTokens());
+                if (scaAttempt.incrementAndGet() == 1) {
+                    return new ModelBackend.Result("{\"slots\":[]}", 80, 15, "stop", 0L);
+                }
+                return new ModelBackend.Result("""
+                        {"slots":[{"slotId":"s1","status":"supported","reason":"已充分核实","rewriteHint":""}]}
+                        """, 85, 35, "stop", 0L);
+            }
+            answerMaxTokens.set(inv.maxTokens());
+            return new ModelBackend.Result("机械键盘 K87 电池容量为 4000mAh[1]。", 120, 30, "stop", 0L);
+        });
+        harness.seedDoc("doc-k", "kbd.md", ChunkKind.TEXT, Map.of("c-k1", "### 2. 机械键盘 K87\n- 电池容量：4000mAh"));
+        var res = harness.chat.ask(new AskRequest("机械键盘K87电池容量是多少？",
+                false, null, null, null, null, 5, true, ChatMode.DEEP), new CancellationToken());
+
+        assertThat(planPrompt.get()).contains("主体 × 维度");
+        assertThat(scaMaxTokens.get()).isEqualTo(1000);
+        assertThat(answerMaxTokens.get()).isEqualTo(900);
+        assertThat(draftAttempt.get()).isEqualTo(2);
+        assertThat(scaAttempt.get()).isEqualTo(2);
+        assertThat(res.agentic().terminationReason()).isEqualTo("all_slots_supported");
+        assertThat(res.agentic().stageCallDiagnostics()).isNotNull();
+        assertThat(res.agentic().stageCallDiagnostics()).anySatisfy(d -> {
+            assertThat(d.stage()).isEqualTo("draft");
+            assertThat(d.attempt()).isEqualTo(1);
+            assertThat(d.finishReason()).isEqualTo("length");
+            assertThat(d.reasoningTokens()).isEqualTo(320L);
+            assertThat(d.failureType()).isEqualTo("OUTPUT_TRUNCATED");
+        });
+        assertThat(res.agentic().stageCallDiagnostics()).anySatisfy(d -> {
+            assertThat(d.stage()).isEqualTo("sca");
+            assertThat(d.attempt()).isEqualTo(1);
+            assertThat(d.finishReason()).isEqualTo("stop");
+            assertThat(d.failureType()).isEqualTo("SCHEMA_MISSING_FIELDS");
+        });
+    }
 }

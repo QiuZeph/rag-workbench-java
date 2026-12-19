@@ -56,6 +56,45 @@ class ModelGatewayAndRerankTest {
                 .containsExactly(Map.of("enable_thinking", false), Map.of(), Map.of(), Map.of(), Map.of());
     }
 
+    @Test
+    void disablesThinkingForConfiguredBailianModelPrefixesWithoutAffectingOtherModelsOrHosts() {
+        var calls = new ConcurrentLinkedQueue<ModelBackend.Invocation>();
+        ModelBackend backend = (invocation, sink, cancel) -> {
+            calls.add(invocation);
+            return new ModelBackend.Result("OK", 4, 2, "stop", 0L);
+        };
+
+        // 1) Bailian + default prefix ["deepseek"]: disables thinking for deepseek across BALANCED/PREMIUM and both json=true/false
+        var bailianDeepseek = properties(RagMode.LIVE);
+        when(bailianDeepseek.llm()).thenReturn(new RagProperties.Llm("stub-key", BAILIAN,
+                new RagProperties.LlmModels("qwen4-35b-a3b", "deepseek-v4.1-flash-1214", "deepseek-v4.1-flash-1214")));
+        var gw = new ModelGateway(bailianDeepseek, ignored -> {}, meters, backend);
+        gw.complete(new GatewayRequest(BALANCED, List.of(new LlmCompletionRequest.Message("user", "plan")), true, 1200, "", null, false, 5000), new CancellationToken());
+        gw.complete(new GatewayRequest(PREMIUM, List.of(new LlmCompletionRequest.Message("user", "answer")), false, 900, "", null, false, 5000), new CancellationToken());
+
+        // 2) Non-Bailian host + deepseek: must NOT inject enable_thinking
+        var otherHost = properties(RagMode.LIVE, "https://other.example/v1");
+        when(otherHost.llm()).thenReturn(new RagProperties.Llm("stub-key", "https://other.example/v1",
+                new RagProperties.LlmModels("qwen4-35b-a3b", "deepseek-v4.1-flash-1214", "deepseek-v4.1-flash-1214")));
+        new ModelGateway(otherHost, ignored -> {}, meters, backend)
+                .complete(request(BALANCED, null, false, null), new CancellationToken());
+
+        // 3) Explicitly empty disableThinkingModelPrefixes on Bailian: must NOT inject enable_thinking for deepseek
+        var disabledCfg = properties(RagMode.LIVE);
+        when(disabledCfg.llm()).thenReturn(new RagProperties.Llm("stub-key", BAILIAN,
+                new RagProperties.LlmModels("qwen4-35b-a3b", "deepseek-v4.1-flash-1214", "deepseek-v4.1-flash-1214"),
+                List.of()));
+        new ModelGateway(disabledCfg, ignored -> {}, meters, backend)
+                .complete(request(BALANCED, null, false, null), new CancellationToken());
+
+        assertThat(calls).extracting(ModelBackend.Invocation::extraBody)
+                .containsExactly(
+                        Map.of("enable_thinking", false),
+                        Map.of("enable_thinking", false),
+                        Map.of(),
+                        Map.of());
+    }
+
     @ParameterizedTest
     @ValueSource(ints = {429, 502, 504})
     void fallsBackBeforeStreamingAndRecordsUsage(int status) {

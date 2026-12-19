@@ -243,16 +243,72 @@ public class AgenticRagService {
         }
     }
 
-    private record PlanParseResult(boolean valid, String errorType, String repairHint) {
-        static PlanParseResult ok() { return new PlanParseResult(true, null, null); }
-        static PlanParseResult fail(String errorType, String repairHint) { return new PlanParseResult(false, errorType, repairHint); }
+    enum JsonFailureType {
+        OUTPUT_TRUNCATED,
+        SUSPECTED_TRUNCATED,
+        FORMAT_ERROR,
+        SCHEMA_MISSING_FIELDS,
+        MODEL_CALL_ERROR
+    }
+
+    record JsonCallOutcome(
+            String text,
+            long promptTokens,
+            long completionTokens,
+            int maxOutputTokens,
+            String finishReason,
+            Long reasoningTokens,
+            String callError
+    ) {
+        int contentChars() {
+            return text == null ? 0 : text.length();
+        }
+
+        boolean isFinishReasonTruncated() {
+            if (finishReason == null || finishReason.isBlank()) return false;
+            String norm = finishReason.strip().toLowerCase(Locale.ROOT);
+            return "length".equals(norm) || "max_tokens".equals(norm);
+        }
+
+        boolean isSuspectedTruncation() {
+            // Prioritize finishReason: token reaching max is ONLY a suspected truncation signal when finishReason is absent/unknown.
+            if (isFinishReasonTruncated()) return false;
+            if (finishReason != null && !finishReason.isBlank()) return false;
+            return maxOutputTokens > 0 && completionTokens >= maxOutputTokens;
+        }
+    }
+
+    static JsonFailureType classifyJsonFailure(JsonCallOutcome call, Throwable parseError, String schemaError) {
+        if (call == null || call.callError() != null) {
+            return JsonFailureType.MODEL_CALL_ERROR;
+        }
+        boolean emptyOrParseError = parseError != null || call.text() == null || call.text().isBlank();
+        if (call.isFinishReasonTruncated() && (emptyOrParseError || schemaError != null)) {
+            return JsonFailureType.OUTPUT_TRUNCATED;
+        }
+        if (call.isSuspectedTruncation() && emptyOrParseError) {
+            return JsonFailureType.SUSPECTED_TRUNCATED;
+        }
+        if (emptyOrParseError) {
+            return JsonFailureType.FORMAT_ERROR;
+        }
+        if (schemaError != null) {
+            return JsonFailureType.SCHEMA_MISSING_FIELDS;
+        }
+        return null;
+    }
+
+    private record PlanParseResult(boolean valid, String errorType, String repairHint, Throwable parseError) {
+        static PlanParseResult ok() { return new PlanParseResult(true, null, null, null); }
+        static PlanParseResult fail(String errorType, String repairHint) { return new PlanParseResult(false, errorType, repairHint, null); }
+        static PlanParseResult fail(String errorType, String repairHint, Throwable parseError) { return new PlanParseResult(false, errorType, repairHint, parseError); }
     }
 
     private boolean runPlanAndSlots(AgenticState state, AgenticBudget budget, boolean online, CancellationToken cancel) {
         String systemPrompt = """
                 你是电商知识库深度检索规划器。请将用户问题拆解为 1 至 %d 个子问题与对应需要核实的事实槽位（slots）。
                 规则：
-                1. 简单单事实问题保留 1 个子问题与 1 个槽位即可；复合问题按独立事实点拆解为 2 至 %d 个槽位，不得为了凑数拆分，不得预设结论。
+                1. 简单单事实问题保留 1 个子问题与 1 个槽位即可；复合问题按独立事实点拆解为 2 至 %d 个槽位，不得为了凑数拆分，不得预设结论。若问题要求对多个独立主体/对象进行并列对比（例如同时对比两个商品的多项指标），必须按“主体 × 维度”拆分为单主体原子槽位（总量不超过 %d 个），禁止将多个对比主体合并在同一个槽位中。
                 2. 保留原问题中的商品、日期、金额、数量、否定条件、版本和范围约束。
                 3. 仅在完全无法确定检索对象（例如孤立的“这个呢”）时设置 needsClarification=true、missingSubject=true 并给出 clarificationQuestion。其他问题先检索，不得猜测缺少年份或支付方式等条件，检索后再根据证据决定是否澄清。
                 4. 严格返回单个 JSON 对象（不要输出额外解释文字）：{
@@ -260,7 +316,7 @@ public class AgenticRagService {
                   "clarificationQuestion": "",
                   "subQuestions": [{"id": "q1", "question": "...", "constraints": ["..."]}],
                   "slots": [{"slotId": "s1", "subQuestionId": "q1", "factQuestion": "...", "required": true, "queryHints": ["..."]}]
-                }""".formatted(properties.maxSubQuestions(), properties.maxSubQuestions());
+                }""".formatted(properties.maxSubQuestions(), properties.maxSubQuestions(), properties.maxSubQuestions());
 
         var messages = List.of(
                 new Message("system", systemPrompt),
@@ -270,33 +326,44 @@ public class AgenticRagService {
         String lastErrorType = "plan_invalid_output";
         String lastRepairHint = "请确保输出单个合法 JSON 对象，并包含非空的 subQuestions 与 slots 数组。";
         for (int attempt = 0; attempt < 2; attempt++) {
+            if (attempt > 0 && (budget.isExhausted() || !budget.hasResearchTimeBudget())) {
+                break;
+            }
             List<Message> callMessages = attempt == 0 ? messages : List.of(
-                    new Message("system", systemPrompt + "\n上一次输出校验失败（" + lastErrorType + "）：" + lastRepairHint + " 请仅输出修正后的单个 JSON 对象。"),
+                    new Message("system", systemPrompt + "\n上一次输出校验失败（" + lastErrorType + "）：" + lastRepairHint + " 请仅输出精简完整的单个 JSON 对象。"),
                     new Message("user", ProviderHttp.json(Map.of("question", state.resolvedQuestion(), "repair", true, "previousError", lastErrorType))));
-            try {
-                String raw = invokeJsonModel(Tier.BALANCED, callMessages, 1200, mockJson, budget, online, false, cancel);
-                if (raw == null) {
-                    LOG.warn("Agentic plan degraded to basic mode: stage=plan reason=plan_budget_exhausted");
-                    state.markDegraded("plan_budget_exhausted", "plan", "BudgetExhausted");
-                    return false;
-                }
-                var parsed = parseAndValidatePlan(raw, state);
-                if (parsed.valid()) {
-                    return true;
-                }
-                lastErrorType = parsed.errorType();
-                lastRepairHint = parsed.repairHint();
-                LOG.warn("Agentic plan validation failed on attempt {}: errorType={} hint={}", attempt + 1, lastErrorType, lastRepairHint);
-            } catch (RuntimeException error) {
-                rethrowNonDegradable(error, cancel);
-                lastErrorType = error.getClass().getSimpleName();
+            JsonCallOutcome call = invokeJsonModelDetailed(Tier.BALANCED, callMessages, 1200, mockJson, budget, online, false, cancel);
+            if ("budget_exhausted".equals(call.callError())) {
+                recordStageDiagnostic(state, "plan", attempt + 1, call, JsonFailureType.MODEL_CALL_ERROR, "plan_budget_exhausted");
+                LOG.warn("Agentic plan degraded to basic mode: stage=plan reason=plan_budget_exhausted");
+                state.markDegraded("plan_budget_exhausted", "plan", "BudgetExhausted");
+                return false;
+            }
+            if (call.callError() != null) {
+                lastErrorType = call.callError();
                 lastRepairHint = "上一次模型调用异常，请重新输出精简合法的 JSON 规划。";
-                if (attempt == 1) {
+                recordStageDiagnostic(state, "plan", attempt + 1, call, JsonFailureType.MODEL_CALL_ERROR, lastErrorType);
+                if (attempt == 1 || budget.isExhausted() || !budget.hasResearchTimeBudget()) {
                     LOG.warn("Agentic plan failed and degraded to basic mode: stage=plan errorType={}", lastErrorType);
                     state.markDegraded("plan_failed", "plan", lastErrorType);
                     return false;
                 }
+                continue;
             }
+            var parsed = parseAndValidatePlan(call.text(), state);
+            if (parsed.valid()) {
+                recordStageDiagnostic(state, "plan", attempt + 1, call, null, null);
+                return true;
+            }
+            JsonFailureType failureType = classifyJsonFailure(call, parsed.parseError(), parsed.errorType());
+            lastErrorType = parsed.errorType();
+            lastRepairHint = (failureType == JsonFailureType.OUTPUT_TRUNCATED || failureType == JsonFailureType.SUSPECTED_TRUNCATED)
+                    ? "上一次输出疑似被截断，请缩短文本并输出完整闭合的单个 JSON 对象。"
+                    : parsed.repairHint();
+            recordStageDiagnostic(state, "plan", attempt + 1, call, failureType, lastErrorType);
+            LOG.warn("Agentic plan validation failed on attempt {}: failureType={} errorType={} finishReason={} outTok={}/{} contentChars={} reasoningTok={} hint={}",
+                    attempt + 1, failureType, lastErrorType, call.finishReason(), call.completionTokens(),
+                    call.maxOutputTokens(), call.contentChars(), call.reasoningTokens(), lastRepairHint);
         }
         LOG.warn("Agentic plan degraded to basic mode after retries: stage=plan reason=plan_invalid_output errorType={}", lastErrorType);
         state.markDegraded("plan_invalid_output", "plan", lastErrorType);
@@ -423,7 +490,7 @@ public class AgenticRagService {
             state.slots().addAll(slots);
             return PlanParseResult.ok();
         } catch (IOException e) {
-            return PlanParseResult.fail("plan_invalid_json", "JSON 解析失败（可能被截断或包含非法语法），请缩短文本并输出完整 JSON");
+            return PlanParseResult.fail("plan_invalid_json", "JSON 解析失败（可能被截断或包含非法语法），请缩短文本并输出完整 JSON", e);
         }
     }
 
@@ -557,26 +624,59 @@ public class AgenticRagService {
                         "evidence", evidenceViews))));
         String mockJson = buildMockDraftJson(state);
 
-        String raw = null;
-        try {
-            raw = invokeJsonModel(Tier.BALANCED, messages, 1200, mockJson, budget, online, false, cancel);
-        } catch (RuntimeException error) {
-            rethrowNonDegradable(error, cancel);
-            LOG.warn("Agentic draft model call failed, falling back to deterministic claim extraction: {}", error.getClass().getSimpleName());
+        boolean draftAccepted = false;
+        String lastRepairHint = "请输出包含 claims 和 gaps 数组的单个合法 JSON 对象。";
+        for (int attempt = 0; attempt < 2; attempt++) {
+            if (attempt > 0 && (budget.isExhausted() || !budget.hasResearchTimeBudget())) {
+                break;
+            }
+            List<Message> callMessages = attempt == 0 ? messages : List.of(
+                    new Message("system", systemPrompt + "\n上一次草稿输出校验失败：" + lastRepairHint + " 请精简表述并仅输出完整闭合的单个 JSON 对象。"),
+                    messages.get(1));
+            JsonCallOutcome call = invokeJsonModelDetailed(Tier.BALANCED, callMessages, 1200, mockJson, budget, online, false, cancel);
+            if (call.callError() != null) {
+                recordStageDiagnostic(state, "draft", attempt + 1, call, JsonFailureType.MODEL_CALL_ERROR, call.callError());
+                LOG.warn("Agentic draft model call failed on attempt {}: error={} finishReason={} outTok={}/{}",
+                        attempt + 1, call.callError(), call.finishReason(), call.completionTokens(), call.maxOutputTokens());
+                if ("budget_exhausted".equals(call.callError())) break;
+                lastRepairHint = "上一次模型调用异常，请重新输出精简完整的 JSON。";
+                continue;
+            }
+            var draftCheck = parseAndValidateDraftDetailed(call.text(), state);
+            if (draftCheck.valid()) {
+                recordStageDiagnostic(state, "draft", attempt + 1, call, null, null);
+                draftAccepted = true;
+                break;
+            }
+            JsonFailureType ft = classifyJsonFailure(call, draftCheck.parseError(), draftCheck.schemaError());
+            recordStageDiagnostic(state, "draft", attempt + 1, call, ft, draftCheck.detail());
+            lastRepairHint = (ft == JsonFailureType.OUTPUT_TRUNCATED || ft == JsonFailureType.SUSPECTED_TRUNCATED)
+                    ? "上一次输出被截断，请大幅缩短每条 conclusion，确保完整闭合 JSON"
+                    : "上一次输出缺少有效 JSON 或缺少 claims/gaps 数组，请严格返回合法 JSON 对象";
+            LOG.warn("Agentic draft JSON validation failed on attempt {}: failureType={} finishReason={} outTok={}/{} contentChars={} reasoningTok={} detail={}",
+                    attempt + 1, ft, call.finishReason(), call.completionTokens(), call.maxOutputTokens(),
+                    call.contentChars(), call.reasoningTokens(), draftCheck.detail());
         }
 
-        if (raw == null || !parseAndValidateDraft(raw, state)) {
-            if (raw != null) {
-                LOG.warn("Agentic draft JSON validation failed, falling back to deterministic claim extraction");
-            }
-            parseAndValidateDraft(mockJson, state);
+        if (!draftAccepted) {
+            LOG.warn("Agentic draft JSON validation failed, falling back to deterministic claim extraction");
+            parseAndValidateDraftDetailed(mockJson, state);
         }
     }
 
-    private boolean parseAndValidateDraft(String raw, AgenticState state) {
+    private record DraftParseResult(boolean valid, Throwable parseError, String schemaError, String detail) {
+        static DraftParseResult ok() { return new DraftParseResult(true, null, null, null); }
+    }
+
+    private DraftParseResult parseAndValidateDraftDetailed(String raw, AgenticState state) {
         try {
             JsonNode root = parseJsonLenient(raw);
-            if (root == null || !root.isObject()) return false;
+            if (root == null || !root.isObject()) {
+                return new DraftParseResult(false, null, "draft_not_json_object", "draft_not_json_object");
+            }
+            if (!root.path("claims").isArray() && !root.path("gaps").isArray()) {
+                return new DraftParseResult(false, null, "draft_missing_claims_and_gaps", "draft_missing_claims_and_gaps");
+            }
             var validSlotIds = state.slots().stream().map(Slot::slotId).collect(Collectors.toSet());
             var authorizedIds = state.evidencePool().keySet();
 
@@ -645,9 +745,9 @@ public class AgenticRagService {
             }
             state.gaps().clear();
             state.gaps().addAll(validatedGaps);
-            return true;
+            return DraftParseResult.ok();
         } catch (IOException e) {
-            return false;
+            return new DraftParseResult(false, e, null, e.getClass().getSimpleName());
         }
     }
 
@@ -727,24 +827,49 @@ public class AgenticRagService {
                     5. 若用户在询问通用的政策规则对比或已给出充分前提条件（例如明确指出了商品 SKU、订单类型或会员身份），不得误判为 need_clarification。
                     严格返回 JSON：{"slots":[{"slotId":"s1","status":"supported|missing|conflict|need_clarification","reason":"...","rewriteHint":"","scopeResolved":false}]}""";
             String mockSca = buildMockScaJson(state, deterministic, slotReasons);
-            try {
-                String raw = invokeJsonModel(Tier.BALANCED, List.of(
-                        new Message("system", systemPrompt),
-                        new Message("user", ProviderHttp.json(scaInput))), 500, mockSca, budget, online, false, cancel);
-                if (raw == null) {
-                    semanticScaDegradeReason = "semantic_sca_budget_or_null_response";
-                } else {
-                    JsonNode root = parseJsonLenient(raw);
+            var expectedSlotIds = state.slots().stream().map(Slot::slotId).collect(Collectors.toCollection(LinkedHashSet::new));
+            String scaUserJson = ProviderHttp.json(scaInput);
+            String lastScaRepairHint = "请输出完整合法 JSON 并覆盖全部 slotId，每条 reason 控制在 40 字以内。";
+            for (int attempt = 0; attempt < 2; attempt++) {
+                if (attempt > 0 && (budget.isExhausted() || !budget.hasResearchTimeBudget())) {
+                    break;
+                }
+                List<Message> scaMessages = attempt == 0
+                        ? List.of(new Message("system", systemPrompt), new Message("user", scaUserJson))
+                        : List.of(new Message("system", systemPrompt + "\n上一次审查输出校验失败：" + lastScaRepairHint + " 请仅输出精简完整的单个 JSON 对象。"),
+                                new Message("user", scaUserJson));
+                // SCA maxOutputTokens raised from 500 -> 1000 while keeping thinking disabled on configured Bailian models.
+                JsonCallOutcome call = invokeJsonModelDetailed(Tier.BALANCED, scaMessages, 1000, mockSca, budget, online, false, cancel);
+                if (call.callError() != null) {
+                    JsonFailureType ft = JsonFailureType.MODEL_CALL_ERROR;
+                    recordStageDiagnostic(state, "sca", attempt + 1, call, ft, call.callError());
+                    if ("budget_exhausted".equals(call.callError())) {
+                        semanticScaDegradeReason = "semantic_sca_budget_or_null_response";
+                        break;
+                    }
+                    semanticScaDegradeReason = "semantic_sca_call_failed:" + call.callError();
+                    LOG.warn("Semantic SCA invocation failed on attempt {}: failureType={} error={} finishReason={} outTok={}/{}",
+                            attempt + 1, ft, call.callError(), call.finishReason(), call.completionTokens(), call.maxOutputTokens());
+                    lastScaRepairHint = "上一次模型调用异常，请重新输出精简完整的 JSON 审查结果。";
+                    continue;
+                }
+                try {
+                    JsonNode root = parseJsonLenient(call.text());
                     if (root != null && root.path("slots").isArray()) {
+                        var attemptSemantic = new LinkedHashMap<String, SlotStatus>();
+                        var attemptHints = new LinkedHashMap<String, String>();
+                        var attemptClarify = new LinkedHashMap<String, String>();
+                        var attemptReasons = new LinkedHashMap<String, String>();
+                        var attemptScopeResolved = new HashSet<String>();
                         for (JsonNode node : root.path("slots")) {
                             String sid = node.path("slotId").asText("").strip();
                             if (sid.isEmpty()) continue;
                             String st = node.path("status").asText("").strip().toLowerCase(Locale.ROOT);
                             String reason = node.path("reason").asText("").strip();
-                            if (!reason.isEmpty()) slotReasons.put(sid, reason);
+                            if (!reason.isEmpty()) attemptReasons.put(sid, reason);
                             if ("need_clarification".equals(st) || "clarification".equals(st)) {
-                                semantic.put(sid, SlotStatus.MISSING);
-                                semanticClarify.put(sid, !reason.isEmpty() ? reason : "请补充您的具体订单类型或适用前提条件。");
+                                attemptSemantic.put(sid, SlotStatus.MISSING);
+                                attemptClarify.put(sid, !reason.isEmpty() ? reason : "请补充您的具体订单类型或适用前提条件。");
                                 continue;
                             }
                             SlotStatus parsed = switch (st) {
@@ -752,21 +877,66 @@ public class AgenticRagService {
                                 case "conflict" -> SlotStatus.CONFLICT;
                                 default -> SlotStatus.MISSING;
                             };
-                            semantic.put(sid, parsed);
+                            attemptSemantic.put(sid, parsed);
                             if (parsed == SlotStatus.SUPPORTED && node.path("scopeResolved").asBoolean(false)) {
-                                scopeResolvedSlots.add(sid);
+                                attemptScopeResolved.add(sid);
                             }
                             String hint = node.path("rewriteHint").asText("").strip();
-                            if (!hint.isEmpty()) semanticHints.put(sid, hint);
+                            if (!hint.isEmpty()) attemptHints.put(sid, hint);
                         }
+                        var missingSids = expectedSlotIds.stream().filter(id -> !attemptSemantic.containsKey(id)).toList();
+                        if (missingSids.isEmpty()) {
+                            semantic.clear();
+                            semantic.putAll(attemptSemantic);
+                            semanticHints.clear();
+                            semanticHints.putAll(attemptHints);
+                            semanticClarify.clear();
+                            semanticClarify.putAll(attemptClarify);
+                            slotReasons.putAll(attemptReasons);
+                            scopeResolvedSlots.clear();
+                            scopeResolvedSlots.addAll(attemptScopeResolved);
+                            semanticScaDegradeReason = null;
+                            recordStageDiagnostic(state, "sca", attempt + 1, call, null, null);
+                            break;
+                        }
+                        // Partial/omitted slots: retain parsed slots, classify as SCHEMA_MISSING_FIELDS, and retry once if budget permits.
+                        semantic.putAll(attemptSemantic);
+                        semanticHints.putAll(attemptHints);
+                        semanticClarify.putAll(attemptClarify);
+                        slotReasons.putAll(attemptReasons);
+                        scopeResolvedSlots.addAll(attemptScopeResolved);
+                        String schemaErr = "omitted_slots:" + String.join(",", missingSids);
+                        JsonFailureType ft = classifyJsonFailure(call, null, schemaErr);
+                        recordStageDiagnostic(state, "sca", attempt + 1, call, ft, schemaErr);
+                        LOG.warn("Semantic SCA omitted slots on attempt {}: failureType={} missingSlots={} finishReason={} outTok={}/{} contentChars={} reasoningTok={}",
+                                attempt + 1, ft, missingSids, call.finishReason(), call.completionTokens(),
+                                call.maxOutputTokens(), call.contentChars(), call.reasoningTokens());
+                        lastScaRepairHint = "必须完整覆盖以下遗漏槽位 " + missingSids + "，并保持 reason 简短。";
                     } else {
-                        semanticScaDegradeReason = "semantic_sca_invalid_json";
+                        String schemaErr = root == null ? "empty_or_null_json" : "missing_slots_array";
+                        JsonFailureType ft = classifyJsonFailure(call, null, schemaErr);
+                        semanticScaDegradeReason = (ft == JsonFailureType.OUTPUT_TRUNCATED || ft == JsonFailureType.SUSPECTED_TRUNCATED)
+                                ? "semantic_sca_invalid_json"
+                                : "semantic_sca_invalid_json";
+                        recordStageDiagnostic(state, "sca", attempt + 1, call, ft, schemaErr);
+                        LOG.warn("Semantic SCA invalid JSON structure on attempt {}: failureType={} detail={} finishReason={} outTok={}/{} contentChars={} reasoningTok={}",
+                                attempt + 1, ft, schemaErr, call.finishReason(), call.completionTokens(),
+                                call.maxOutputTokens(), call.contentChars(), call.reasoningTokens());
+                        lastScaRepairHint = (ft == JsonFailureType.OUTPUT_TRUNCATED || ft == JsonFailureType.SUSPECTED_TRUNCATED)
+                                ? "上一次输出被截断，请缩短 reason（每条<=30字）并输出完整 JSON"
+                                : "必须返回包含 slots 数组的合法 JSON 对象";
                     }
+                } catch (IOException parseErr) {
+                    JsonFailureType ft = classifyJsonFailure(call, parseErr, null);
+                    semanticScaDegradeReason = "semantic_sca_call_failed:" + parseErr.getClass().getSimpleName();
+                    recordStageDiagnostic(state, "sca", attempt + 1, call, ft, parseErr.getClass().getSimpleName());
+                    LOG.warn("Semantic SCA invocation/parsing failed on attempt {}: failureType={} error={} finishReason={} outTok={}/{} contentChars={} reasoningTok={}",
+                            attempt + 1, ft, parseErr.getClass().getSimpleName(), call.finishReason(),
+                            call.completionTokens(), call.maxOutputTokens(), call.contentChars(), call.reasoningTokens());
+                    lastScaRepairHint = (ft == JsonFailureType.OUTPUT_TRUNCATED || ft == JsonFailureType.SUSPECTED_TRUNCATED)
+                            ? "上一次输出被截断，请大幅缩短 reason（每条<=30字）并确保 JSON 完整闭合"
+                            : "上一次输出存在 JSON 语法错误，请严格仅输出合法 JSON 对象";
                 }
-            } catch (RuntimeException | IOException error) {
-                if (error instanceof RuntimeException re) rethrowNonDegradable(re, cancel);
-                semanticScaDegradeReason = "semantic_sca_call_failed:" + error.getClass().getSimpleName();
-                LOG.warn("Semantic SCA invocation/parsing failed: {}", semanticScaDegradeReason);
             }
         }
 
@@ -1027,13 +1197,16 @@ public class AgenticRagService {
         String mockRewrite = buildMockRewriteJson(state, missingGaps);
 
         var rewriteTasks = new ArrayList<QueryTask>();
-        try {
-            String raw = invokeJsonModel(Tier.FAST, List.of(
-                    new Message("system", systemPrompt),
-                    new Message("user", ProviderHttp.json(payload))), 400, mockRewrite, budget, online, false, cancel);
-            if (raw != null) {
-                JsonNode root = parseJsonLenient(raw);
+        JsonCallOutcome rewriteCall = invokeJsonModelDetailed(Tier.FAST, List.of(
+                new Message("system", systemPrompt),
+                new Message("user", ProviderHttp.json(payload))), 400, mockRewrite, budget, online, false, cancel);
+        if (rewriteCall.callError() != null) {
+            recordStageDiagnostic(state, "rewrite", 1, rewriteCall, JsonFailureType.MODEL_CALL_ERROR, rewriteCall.callError());
+        } else {
+            try {
+                JsonNode root = parseJsonLenient(rewriteCall.text());
                 if (root != null && root.path("queries").isArray()) {
+                    recordStageDiagnostic(state, "rewrite", 1, rewriteCall, null, null);
                     var validSlots = state.slots().stream().collect(Collectors.toMap(Slot::slotId, s -> s));
                     var seenNew = new LinkedHashMap<String, QueryTask>();
                     for (JsonNode node : root.path("queries")) {
@@ -1055,10 +1228,14 @@ public class AgenticRagService {
                         }
                     }
                     rewriteTasks.addAll(seenNew.values());
+                } else {
+                    JsonFailureType ft = classifyJsonFailure(rewriteCall, null, "missing_queries_array");
+                    recordStageDiagnostic(state, "rewrite", 1, rewriteCall, ft, "missing_queries_array");
                 }
+            } catch (IOException parseErr) {
+                JsonFailureType ft = classifyJsonFailure(rewriteCall, parseErr, null);
+                recordStageDiagnostic(state, "rewrite", 1, rewriteCall, ft, parseErr.getClass().getSimpleName());
             }
-        } catch (RuntimeException | IOException error) {
-            if (error instanceof RuntimeException re) rethrowNonDegradable(re, cancel);
         }
 
         if (rewriteTasks.isEmpty()) {
@@ -1151,11 +1328,26 @@ public class AgenticRagService {
                 var result = gateway.completeDetailed(new GatewayRequest(Tier.PREMIUM, messages, false, 900,
                         mockAnswer, null, online, budget.boundedTimeoutMs(properties.answerTimeoutMs())), cancel);
                 budget.reconcileActual(est, result.promptTokens(), result.completionTokens());
+                var ansCall = new JsonCallOutcome(result.text(), result.promptTokens(), result.completionTokens(),
+                        900, result.finishReason(), result.reasoningTokens(), null);
+                JsonFailureType ansFlag = ansCall.isFinishReasonTruncated()
+                        ? JsonFailureType.OUTPUT_TRUNCATED
+                        : (ansCall.isSuspectedTruncation() ? JsonFailureType.SUSPECTED_TRUNCATED : null);
+                recordStageDiagnostic(state, "answer", 1, ansCall, ansFlag,
+                        ansFlag == null ? null : "final_answer_truncated");
+                if (ansFlag != null) {
+                    LOG.warn("Agentic final answer truncation signal: failureType={} finishReason={} outTok={}/{} contentChars={} reasoningTok={}",
+                            ansFlag, result.finishReason(), result.completionTokens(), 900,
+                            ansCall.contentChars(), result.reasoningTokens());
+                }
                 if (result.text() != null && !result.text().isBlank()) {
                     rawAnswer = result.text();
                 }
             } catch (RuntimeException error) {
                 rethrowNonDegradable(error, cancel);
+                recordStageDiagnostic(state, "answer", 1,
+                        new JsonCallOutcome(null, 0, 0, 900, null, null, error.getClass().getSimpleName()),
+                        JsonFailureType.MODEL_CALL_ERROR, error.getClass().getSimpleName());
                 LOG.warn("Agentic answer generation failed, falling back to verified claim synthesis");
             }
         }
@@ -1546,19 +1738,41 @@ public class AgenticRagService {
                 && AccessPolicy.permits(AccessPolicy.indexedAccess(doc), filters);
     }
 
-    private String invokeJsonModel(Tier tier, List<Message> messages, int maxOutputTokens, String mockResponse,
-                                   AgenticBudget budget, boolean online, boolean forFinalAnswer, CancellationToken cancel) {
+    private JsonCallOutcome invokeJsonModelDetailed(Tier tier, List<Message> messages, int maxOutputTokens, String mockResponse,
+                                                    AgenticBudget budget, boolean online, boolean forFinalAnswer, CancellationToken cancel) {
         if (!budget.tryReserveModel(messages, maxOutputTokens, forFinalAnswer)) {
-            return null;
+            return new JsonCallOutcome(null, 0, 0, maxOutputTokens, null, null, "budget_exhausted");
         }
         long estimated = AgenticBudget.estimatePromptTokens(messages) + maxOutputTokens;
         var req = new GatewayRequest(tier, messages, true, maxOutputTokens, mockResponse, null, online,
                 forFinalAnswer
                         ? budget.boundedTimeoutMs(properties.answerTimeoutMs())
                         : budget.boundedResearchTimeoutMs(properties.jsonCallTimeoutMs()));
-        var result = gateway.completeDetailed(req, cancel);
-        budget.reconcileActual(estimated, result.promptTokens(), result.completionTokens());
-        return result.text();
+        try {
+            var result = gateway.completeDetailed(req, cancel);
+            budget.reconcileActual(estimated, result.promptTokens(), result.completionTokens());
+            return new JsonCallOutcome(result.text(), result.promptTokens(), result.completionTokens(),
+                    maxOutputTokens, result.finishReason(), result.reasoningTokens(), null);
+        } catch (RuntimeException error) {
+            rethrowNonDegradable(error, cancel);
+            return new JsonCallOutcome(null, 0, 0, maxOutputTokens, null, null, error.getClass().getSimpleName());
+        }
+    }
+
+    private static void recordStageDiagnostic(AgenticState state, String stage, int attempt, JsonCallOutcome call,
+                                              JsonFailureType failureType, String detail) {
+        if (call == null) return;
+        state.stageCallDiagnostics().add(new StageCallDiagnostic(
+                stage,
+                state.round(),
+                attempt,
+                call.finishReason(),
+                call.completionTokens(),
+                call.maxOutputTokens(),
+                call.contentChars(),
+                call.reasoningTokens(),
+                failureType == null ? null : failureType.name(),
+                detail));
     }
 
     private static boolean isClaimRelevantToSlot(String slotQuestion, String claim) {
@@ -2080,7 +2294,8 @@ public class AgenticRagService {
                 budget.actualPromptTokens() > 0 ? budget.actualPromptTokens() : null,
                 budget.actualCompletionTokens() > 0 ? budget.actualCompletionTokens() : null,
                 includeTrace && !state.roundTraces().isEmpty() ? List.copyOf(state.roundTraces()) : null,
-                includeTrace && !state.finalGenerationEvidence().isEmpty() ? List.copyOf(state.finalGenerationEvidence()) : null);
+                includeTrace && !state.finalGenerationEvidence().isEmpty() ? List.copyOf(state.finalGenerationEvidence()) : null,
+                includeTrace && !state.stageCallDiagnostics().isEmpty() ? List.copyOf(state.stageCallDiagnostics()) : null);
     }
 
     private static boolean isDuplicateOrNearDuplicateQuery(String normCandidate, Set<String> executedQueries) {
