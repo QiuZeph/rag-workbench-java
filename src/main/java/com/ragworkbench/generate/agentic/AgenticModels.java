@@ -116,6 +116,68 @@ public final class AgenticModels {
         }
     }
 
+    public record VerifiedClaim(String claimId, String slotId, String conclusion, List<String> validEvidenceIds, boolean directEvidence) {
+        public VerifiedClaim {
+            validEvidenceIds = validEvidenceIds == null ? List.of() : List.copyOf(validEvidenceIds);
+        }
+
+        public DraftClaim toDraftClaim() {
+            return new DraftClaim(claimId, slotId, conclusion, validEvidenceIds, directEvidence);
+        }
+    }
+
+    public record RoundSlotTrace(
+            String slotId,
+            String factQuestion,
+            String status,
+            @JsonInclude(JsonInclude.Include.NON_NULL) String reason,
+            List<String> evidenceIds
+    ) {
+        public RoundSlotTrace {
+            evidenceIds = evidenceIds == null ? List.of() : List.copyOf(evidenceIds);
+        }
+    }
+
+    public record CandidateClaimTrace(String claimId, String slotId, String conclusion, List<String> evidenceIds) {
+        public CandidateClaimTrace {
+            evidenceIds = evidenceIds == null ? List.of() : List.copyOf(evidenceIds);
+        }
+    }
+
+    public record VerifiedClaimTrace(String claimId, String slotId, String conclusion, List<String> validEvidenceIds) {
+        public VerifiedClaimTrace {
+            validEvidenceIds = validEvidenceIds == null ? List.of() : List.copyOf(validEvidenceIds);
+        }
+    }
+
+    public record ClaimFailureTrace(String claimId, String slotId, String conclusion, String reason) {}
+
+    public record RoundTrace(
+            int round,
+            List<RoundSlotTrace> slots,
+            List<CandidateClaimTrace> candidateClaims,
+            List<VerifiedClaimTrace> verifiedClaims,
+            List<ClaimFailureTrace> verificationFailures,
+            @JsonInclude(JsonInclude.Include.NON_NULL) String rewriteReason,
+            @JsonInclude(JsonInclude.Include.NON_NULL) List<String> rewriteQueries
+    ) {
+        public RoundTrace {
+            slots = slots == null ? List.of() : List.copyOf(slots);
+            candidateClaims = candidateClaims == null ? List.of() : List.copyOf(candidateClaims);
+            verifiedClaims = verifiedClaims == null ? List.of() : List.copyOf(verifiedClaims);
+            verificationFailures = verificationFailures == null ? List.of() : List.copyOf(verificationFailures);
+            rewriteQueries = rewriteQueries == null ? null : List.copyOf(rewriteQueries);
+        }
+    }
+
+    public record FinalEvidenceTrace(
+            String evidenceId,
+            String docId,
+            String docName,
+            String chunkId,
+            String content
+    ) {}
+
     public record SlotGap(String slotId, String reason, GapKind kind, String rewriteHint) {}
 
     public record AttemptedQuery(String query, int round, int newPoolEntries, int newMissingSlotLinks) {}
@@ -164,7 +226,9 @@ public final class AgenticModels {
             @JsonInclude(JsonInclude.Include.NON_NULL) String degradeStage,
             @JsonInclude(JsonInclude.Include.NON_NULL) String degradeErrorType,
             @JsonInclude(JsonInclude.Include.NON_NULL) Long actualPromptTokens,
-            @JsonInclude(JsonInclude.Include.NON_NULL) Long actualCompletionTokens
+            @JsonInclude(JsonInclude.Include.NON_NULL) Long actualCompletionTokens,
+            @JsonInclude(JsonInclude.Include.NON_NULL) List<RoundTrace> roundTraces,
+            @JsonInclude(JsonInclude.Include.NON_NULL) List<FinalEvidenceTrace> finalGenerationEvidence
     ) {
         public AgenticSummary(
                 String mode, int rounds, int totalSlots, int coveredSlots, int missingSlots,
@@ -173,7 +237,7 @@ public final class AgenticModels {
                 boolean degradedToBasic, String degradeReason, List<StageTrace> stages) {
             this(mode, rounds, totalSlots, coveredSlots, missingSlots, conflictSlots, failedSlots,
                     evidenceCount, retrievalsUsed, modelCalls, estimatedTokens, actualTokens,
-                    terminationReason, degradedToBasic, degradeReason, stages, null, null, null, null, null, null);
+                    terminationReason, degradedToBasic, degradeReason, stages, null, null, null, null, null, null, null, null);
         }
 
         public AgenticSummary(
@@ -184,7 +248,7 @@ public final class AgenticModels {
                 CompressionStats compression) {
             this(mode, rounds, totalSlots, coveredSlots, missingSlots, conflictSlots, failedSlots,
                     evidenceCount, retrievalsUsed, modelCalls, estimatedTokens, actualTokens,
-                    terminationReason, degradedToBasic, degradeReason, stages, compression, null, null, null, null, null);
+                    terminationReason, degradedToBasic, degradeReason, stages, compression, null, null, null, null, null, null, null);
         }
 
         public AgenticSummary(
@@ -196,7 +260,20 @@ public final class AgenticModels {
             this(mode, rounds, totalSlots, coveredSlots, missingSlots, conflictSlots, failedSlots,
                     evidenceCount, retrievalsUsed, modelCalls, estimatedTokens, actualTokens,
                     terminationReason, degradedToBasic, degradeReason, stages, compression, attemptedQueries,
-                    null, null, null, null);
+                    null, null, null, null, null, null);
+        }
+
+        public AgenticSummary(
+                String mode, int rounds, int totalSlots, int coveredSlots, int missingSlots,
+                int conflictSlots, int failedSlots, int evidenceCount, int retrievalsUsed,
+                int modelCalls, long estimatedTokens, long actualTokens, String terminationReason,
+                boolean degradedToBasic, String degradeReason, List<StageTrace> stages,
+                CompressionStats compression, List<AttemptedQuery> attemptedQueries,
+                String degradeStage, String degradeErrorType, Long actualPromptTokens, Long actualCompletionTokens) {
+            this(mode, rounds, totalSlots, coveredSlots, missingSlots, conflictSlots, failedSlots,
+                    evidenceCount, retrievalsUsed, modelCalls, estimatedTokens, actualTokens,
+                    terminationReason, degradedToBasic, degradeReason, stages, compression, attemptedQueries,
+                    degradeStage, degradeErrorType, actualPromptTokens, actualCompletionTokens, null, null);
         }
     }
 
@@ -210,6 +287,10 @@ public final class AgenticModels {
         private final List<Slot> slots = new ArrayList<>();
         private final LinkedHashMap<String, EvidenceEntry> evidencePool = new LinkedHashMap<>();
         private final List<DraftClaim> claims = new ArrayList<>();
+        private final List<VerifiedClaim> verifiedClaims = new ArrayList<>();
+        private final List<ClaimFailureTrace> lastRoundFailures = new ArrayList<>();
+        private final List<RoundTrace> roundTraces = new ArrayList<>();
+        private final List<FinalEvidenceTrace> finalGenerationEvidence = new ArrayList<>();
         private final List<SlotGap> gaps = new ArrayList<>();
         private final LinkedHashSet<String> executedQueries = new LinkedHashSet<>();
         private final List<AttemptedQuery> attemptedQueries = new ArrayList<>();
@@ -257,6 +338,10 @@ public final class AgenticModels {
         public List<Slot> slots() { return slots; }
         public LinkedHashMap<String, EvidenceEntry> evidencePool() { return evidencePool; }
         public List<DraftClaim> claims() { return claims; }
+        public List<VerifiedClaim> verifiedClaims() { return verifiedClaims; }
+        public List<ClaimFailureTrace> lastRoundFailures() { return lastRoundFailures; }
+        public List<RoundTrace> roundTraces() { return roundTraces; }
+        public List<FinalEvidenceTrace> finalGenerationEvidence() { return finalGenerationEvidence; }
         public List<SlotGap> gaps() { return gaps; }
         public LinkedHashSet<String> executedQueries() { return executedQueries; }
         public List<AttemptedQuery> attemptedQueries() { return attemptedQueries; }

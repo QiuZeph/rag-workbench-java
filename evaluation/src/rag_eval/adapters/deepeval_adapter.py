@@ -45,14 +45,58 @@ COMPLEX_AGENTIC_CATEGORIES = {
 }
 
 REFUSAL_MARKERS = ("未找到", "无法回答", "无相关依据", "抱歉", "无法给出可靠结论", "没有足够")
-CLARIFY_MARKERS = ("请问", "澄清", "补充", "普通订单", "是否", "哪一种", "前提")
+# Legacy (<= metrics-v1.4.0) broad markers kept strictly for historical replay compatibility.
+LEGACY_CLARIFY_MARKERS = ("请问", "澄清", "补充", "普通订单", "是否", "哪一种", "前提")
+# Strict (metrics-v1.5.0+) user-directed clarification prompts (never matches declarative "普通订单" or "是否").
+CLARIFY_MARKERS = (
+    "请补充",
+    "请确认",
+    "请告知",
+    "请提供",
+    "请问您",
+    "请问这笔",
+    "请问该",
+    "需要您先确认",
+    "需要您补充",
+    "请先说明",
+    "请先确认",
+    "请明确",
+)
+_CLARIFY_QUESTION_CUES = ("请问", "补充", "确认", "告知", "提供", "哪一种", "属于哪种", "您")
 
 # Metric rule version changelog:
 # - metrics-v1.1.0: RAGAS N/A for refuse/clarify, workflow_completed vs task_completion separation
 # - metrics-v1.2.0: DeepEval custom BaseMetric unified management for 5 business metrics
 # - metrics-v1.3.0: Answer completeness check (repetitive degeneration + key numeric-unit fact coverage) in task_completion
 # - metrics-v1.4.0: Raw Markdown table-header leak detection & partial-evidence unanswerable-part acknowledgement check
-METRIC_RULES_VERSION = "metrics-v1.4.0"
+# - metrics-v1.5.0: Strict clarification behavior detection (fix broad markers) & separation of actual clarification behavior vs workflow termination state
+METRIC_RULES_VERSION = "metrics-v1.5.0"
+
+
+def _is_legacy_clarify_version(metric_version: str | None) -> bool:
+    if not metric_version:
+        return False
+    v = metric_version.strip().lower()
+    return v in {"v1", "metrics-v1.0.0", "metrics-v1.1.0", "metrics-v1.2.0", "metrics-v1.3.0", "metrics-v1.4.0"}
+
+
+_GAP_NOTICE_RE = re.compile(r"以下方面在当前授权文档中未能找到充分依据：.*$", re.DOTALL)
+_CLARIFY_QUESTION_CUES = ("请问", "请补充", "请确认", "请告知", "请提供", "哪一种", "属于哪种", "您")
+
+
+def has_actual_clarification_behavior(answer: str) -> bool:
+    """Detect genuine user-directed clarification prompts without false positives on declarative policy answers."""
+    text = _GAP_NOTICE_RE.sub("", (answer or "").strip()).strip()
+    if not text:
+        return False
+    if any(phrase in text for phrase in CLARIFY_MARKERS):
+        return True
+    # Require the question mark AND the user-directed clarification cue to appear in the SAME sentence.
+    for seg in re.split(r"[。\n!！]+", text):
+        s = seg.strip()
+        if ("？" in s or "?" in s) and any(cue in s for cue in _CLARIFY_QUESTION_CUES):
+            return True
+    return False
 
 _CITATION_TAG_RE = re.compile(r"\[\d+\]")
 _SENT_SPLIT_RE = re.compile(r"[。！？!?\n]+")
@@ -215,7 +259,13 @@ def evaluate_workflow_completed(case: EvalCase, ask_res: dict[str, Any]) -> Metr
     )
 
 
-def evaluate_task_completion(case: EvalCase, ask_res: dict[str, Any], *, ask_mode: str = "deep") -> MetricResult:
+def evaluate_task_completion(
+    case: EvalCase,
+    ask_res: dict[str, Any],
+    *,
+    ask_mode: str = "deep",
+    metric_version: str = METRIC_RULES_VERSION,
+) -> MetricResult:
     """Python rule 2: Business task completion (strictly distinguishes safe fallback from full complex task completion)."""
     answer = ask_res.get("answer") or ""
     level = (ask_res.get("evidenceLevel") or "").upper()
@@ -235,9 +285,40 @@ def evaluate_task_completion(case: EvalCase, ask_res: dict[str, Any], *, ask_mod
         return MetricResult("task_completion", 1.0 if ok else 0.0, ok, 1.0,
                             "Correctly refused" if ok else f"Expected refusal, got level={level}", "python_rule")
     if exp == "clarify":
-        ok = term == "clarification_needed" or any(m in answer for m in CLARIFY_MARKERS)
-        return MetricResult("task_completion", 1.0 if ok else 0.0, ok, 1.0,
-                            "Correctly asked clarification" if ok else f"Expected clarification, got term={term}", "python_rule")
+        if _is_legacy_clarify_version(metric_version):
+            ok = term == "clarification_needed" or any(m in answer for m in LEGACY_CLARIFY_MARKERS)
+            return MetricResult("task_completion", 1.0 if ok else 0.0, ok, 1.0,
+                                "Correctly asked clarification" if ok else f"Expected clarification, got term={term}", "python_rule")
+        actual_clarify = has_actual_clarification_behavior(answer)
+        term_clarify = term == "clarification_needed"
+        details = {
+            "actual_clarification_behavior": actual_clarify,
+            "termination_is_clarification": term_clarify,
+            "termination_reason": term,
+        }
+        if actual_clarify and term_clarify:
+            return MetricResult(
+                "task_completion", 1.0, True, 1.0,
+                "Correctly asked clarification (behavior=True, term=clarification_needed)",
+                "python_rule", details=details,
+            )
+        if actual_clarify and not term_clarify:
+            return MetricResult(
+                "task_completion", 0.5, False, 1.0,
+                f"Clarification prompt present in answer but workflow did not terminate with clarification_needed (term={term})",
+                "python_rule", details=details,
+            )
+        if not actual_clarify and term_clarify:
+            return MetricResult(
+                "task_completion", 0.5, False, 1.0,
+                "Workflow terminated with clarification_needed but answer lacks explicit user clarification prompt",
+                "python_rule", details=details,
+            )
+        return MetricResult(
+            "task_completion", 0.0, False, 1.0,
+            f"Expected clarification, got behavior=False, term={term}",
+            "python_rule", details=details,
+        )
     has_grounded = bool(answer.strip()) and level != "REFUSED"
     if not has_grounded:
         return MetricResult("task_completion", 0.0, False, 1.0, "Empty or erroneously refused answer", "python_rule")
@@ -336,7 +417,12 @@ def evaluate_ineffective_retrieval_ratio(case: EvalCase, ask_res: dict[str, Any]
                         details={"ineffective_ratio": round(ratio, 6), "total_queries": len(attempted)})
 
 
-def evaluate_conflict_and_clarification(case: EvalCase, ask_res: dict[str, Any]) -> MetricResult:
+def evaluate_conflict_and_clarification(
+    case: EvalCase,
+    ask_res: dict[str, Any],
+    *,
+    metric_version: str = METRIC_RULES_VERSION,
+) -> MetricResult:
     """Python rule 7: Conflict dual-citation & clarification correctness."""
     if case.expected_behavior == "conflict_resolved":
         citations = ask_res.get("citations") or []
@@ -346,9 +432,26 @@ def evaluate_conflict_and_clarification(case: EvalCase, ask_res: dict[str, Any])
                             f"conflict cited {len(doc_ids)} distinct docs", "python_rule")
     if case.expected_behavior == "clarify":
         term = (ask_res.get("agentic") or {}).get("terminationReason") or ""
-        ok = term == "clarification_needed"
-        return MetricResult("conflict_and_clarification", 1.0 if ok else 0.0, ok, 1.0,
-                            f"clarify term={term}", "python_rule")
+        if _is_legacy_clarify_version(metric_version):
+            ok = term == "clarification_needed"
+            return MetricResult("conflict_and_clarification", 1.0 if ok else 0.0, ok, 1.0,
+                                f"clarify term={term}", "python_rule")
+        answer = ask_res.get("answer") or ""
+        actual_clarify = has_actual_clarification_behavior(answer)
+        term_clarify = term == "clarification_needed"
+        details = {
+            "actual_clarification_behavior": actual_clarify,
+            "termination_is_clarification": term_clarify,
+            "termination_reason": term,
+        }
+        if actual_clarify and term_clarify:
+            return MetricResult("conflict_and_clarification", 1.0, True, 1.0,
+                                "clarify behavior=True, term=clarification_needed", "python_rule", details=details)
+        if actual_clarify or term_clarify:
+            return MetricResult("conflict_and_clarification", 0.5, False, 1.0,
+                                f"partial clarify (behavior={actual_clarify}, term={term})", "python_rule", details=details)
+        return MetricResult("conflict_and_clarification", 0.0, False, 1.0,
+                            f"clarify missed (behavior=False, term={term})", "python_rule", details=details)
     return MetricResult("conflict_and_clarification", 1.0, True, 1.0, "Non-conflict/non-clarify case", "python_rule")
 
 
@@ -402,7 +505,13 @@ def evaluate_auxiliary_rules(case: EvalCase, ask_res: dict[str, Any], *, ask_mod
     ]
 
 
-def evaluate_agentic_case(case: EvalCase, ask_res: dict[str, Any], *, ask_mode: str = "deep") -> list[MetricResult]:
+def evaluate_agentic_case(
+    case: EvalCase,
+    ask_res: dict[str, Any],
+    *,
+    ask_mode: str = "deep",
+    metric_version: str = METRIC_RULES_VERSION,
+) -> list[MetricResult]:
     """Run all deterministic Python rule metrics on a single case (standalone offline-capable path)."""
     aux = evaluate_auxiliary_rules(case, ask_res, ask_mode=ask_mode)
     # Preserve canonical ordering: workflow_completed, tool_correctness, task_completion, termination_reason,
@@ -410,12 +519,12 @@ def evaluate_agentic_case(case: EvalCase, ask_res: dict[str, Any], *, ask_mode: 
     return [
         aux[0],
         aux[1],
-        evaluate_task_completion(case, ask_res, ask_mode=ask_mode),
+        evaluate_task_completion(case, ask_res, ask_mode=ask_mode, metric_version=metric_version),
         evaluate_termination_reason(case, ask_res, ask_mode=ask_mode),
         evaluate_slot_coverage(case, ask_res, ask_mode=ask_mode),
         evaluate_citation_validity(case, ask_res),
         aux[2],
-        evaluate_conflict_and_clarification(case, ask_res),
+        evaluate_conflict_and_clarification(case, ask_res, metric_version=metric_version),
         aux[3],
     ]
 
@@ -474,16 +583,17 @@ def _evaluate_custom_business_rule(
     ask_res: dict[str, Any],
     *,
     ask_mode: str = "deep",
+    metric_version: str = METRIC_RULES_VERSION,
 ) -> MetricResult:
     """Single source of truth: delegate directly to the existing standalone Python scoring function."""
     if metric_name == "task_completion_custom":
-        return evaluate_task_completion(case, ask_res, ask_mode=ask_mode)
+        return evaluate_task_completion(case, ask_res, ask_mode=ask_mode, metric_version=metric_version)
     if metric_name == "slot_coverage_custom":
         return evaluate_slot_coverage(case, ask_res, ask_mode=ask_mode)
     if metric_name == "citation_validity_custom":
         return evaluate_citation_validity(case, ask_res)
     if metric_name == "conflict_and_clarification_custom":
-        return evaluate_conflict_and_clarification(case, ask_res)
+        return evaluate_conflict_and_clarification(case, ask_res, metric_version=metric_version)
     if metric_name == "termination_rationality_custom":
         return evaluate_termination_reason(case, ask_res, ask_mode=ask_mode)
     raise ValueError(f"Unsupported DeepEval custom business metric: {metric_name}")
@@ -540,6 +650,7 @@ def build_deepeval_custom_metric(
     ask_res: dict[str, Any],
     *,
     ask_mode: str = "deep",
+    metric_version: str = METRIC_RULES_VERSION,
 ) -> Any:
     """Instantiate an official `deepeval.metrics.BaseMetric` subclass backed by the existing Python scoring function."""
     if not DEEPEVAL_INSTALLED:
@@ -564,7 +675,7 @@ def build_deepeval_custom_metric(
             self._result: MetricResult | None = None
 
         def measure(self, test_case: Any) -> float:
-            res = _evaluate_custom_business_rule(metric_name, case, ask_res, ask_mode=ask_mode)
+            res = _evaluate_custom_business_rule(metric_name, case, ask_res, ask_mode=ask_mode, metric_version=metric_version)
             self._result = res
             self.score = float(res.score)
             self.threshold = float(res.threshold)
@@ -608,7 +719,7 @@ def evaluate_with_deepeval_live(
     *,
     mode: str = "offline",
     judge_cache: EvalCache | None = None,
-    metric_version: str = "metrics-v1.0.0",
+    metric_version: str = METRIC_RULES_VERSION,
     scorer_override: Callable[[str, dict[str, Any]], Any] | None = None,
 ) -> dict[str, Any]:
     """Run DeepEval built-in & custom business metrics in LIVE mode with per-metric cache and N/A parity.
@@ -670,7 +781,9 @@ def evaluate_with_deepeval_live(
                 }, 0
 
             case, ask_res, ask_mode = reconstruct_eval_inputs_from_record(rec)
-            metric_obj = build_deepeval_custom_metric(metric_name, case, ask_res, ask_mode=ask_mode)
+            metric_obj = build_deepeval_custom_metric(
+                metric_name, case, ask_res, ask_mode=ask_mode, metric_version=metric_version
+            )
             metric_obj.measure(tc)
             mr = metric_obj.to_metric_result()
             return {
@@ -826,11 +939,23 @@ def compute_generalization_metrics(records: list[dict[str, Any]]) -> dict[str, A
     def _rate(num: int, den: int) -> float | None:
         return round(num / den, 4) if den > 0 else None
 
-    # 1. Over-clarification vs necessary clarification
+    # 1. Over-clarification vs necessary clarification (distinguishing actual clarification behavior vs termination state)
     sufficient_cases = [r for r in records if r.get("expected_behavior") in ("answer", "conflict_resolved")]
-    false_clarifications = sum(1 for r in sufficient_cases if r.get("clarification_triggered"))
+    false_clarifications = sum(
+        1 for r in sufficient_cases
+        if bool(r.get("clarification_triggered")) or has_actual_clarification_behavior(r.get("answer", ""))
+    )
     must_clarify_cases = [r for r in records if r.get("expected_behavior") == "clarify"]
-    necessary_clarified = sum(1 for r in must_clarify_cases if r.get("clarification_triggered"))
+    termination_clarified = sum(1 for r in must_clarify_cases if bool(r.get("clarification_triggered")))
+    behavior_clarified = sum(
+        1 for r in must_clarify_cases
+        if (r.get("actual_clarification_behavior") if "actual_clarification_behavior" in r else has_actual_clarification_behavior(r.get("answer", "")))
+    )
+    necessary_clarified = sum(
+        1 for r in must_clarify_cases
+        if bool(r.get("clarification_triggered"))
+        and (r.get("actual_clarification_behavior") if "actual_clarification_behavior" in r else has_actual_clarification_behavior(r.get("answer", "")))
+    )
 
     # 2. Plan stability (deep mode records)
     deep_records = [r for r in records if r.get("ask_mode", "deep") == "deep"]
@@ -891,6 +1016,8 @@ def compute_generalization_metrics(records: list[dict[str, Any]]) -> dict[str, A
             "must_clarify_count": len(must_clarify_cases),
             "necessary_clarification_hits": necessary_clarified,
             "necessary_clarification_recall": _rate(necessary_clarified, len(must_clarify_cases)),
+            "actual_clarification_behavior_hits": behavior_clarified,
+            "termination_clarification_hits": termination_clarified,
         },
         "plan_stability": {
             "deep_cases_count": len(deep_records),

@@ -180,7 +180,8 @@ public final class EvidenceViewSelector {
         int cap = Math.max(2, props.answerCiteCap());
         var selected = new LinkedHashMap<String, EvidenceEntry>();
 
-        // 1. Primary: all surviving claim-cited evidence in deterministic claim order
+        // 1. Primary and ONLY source of truth: evidence explicitly validated and cited by surviving verified claims.
+        // Never re-introduce unverified pool entries solely based on slot status!
         for (var claim : survivingClaims) {
             for (String eid : claim.evidenceIds()) {
                 var e = pool.get(eid);
@@ -190,60 +191,8 @@ public final class EvidenceViewSelector {
         if (selected.isEmpty()) {
             return List.of();
         }
-        // 2. Secondary: complementary distinct-document evidence directly linked to grounded (SUPPORTED/CONFLICT) slots
-        // so original source documents remain visible alongside any summary/applicability snippet.
-        var groundedSlotIds = state.slots().stream()
-                .filter(s -> s.status() == SlotStatus.SUPPORTED || s.status() == SlotStatus.CONFLICT)
-                .map(Slot::slotId).collect(Collectors.toSet());
-        if (selected.size() < cap && !groundedSlotIds.isEmpty()) {
-            var presentDocIds = selected.values().stream()
-                    .map(e -> e.hit().docId())
-                    .collect(Collectors.toCollection(HashSet::new));
-            var slotMap = state.slots().stream().collect(Collectors.toMap(Slot::slotId, s -> s));
-            int complementaryAdded = 0;
-            int complementaryCap = Math.min(3, cap - selected.size());
-            var ranked = rankPool(pool.values(), state.resolvedQuestion(), state.round());
-            for (var e : ranked) {
-                if (selected.size() >= cap || complementaryAdded >= complementaryCap) break;
-                if (selected.containsKey(e.evidenceId()) || presentDocIds.contains(e.hit().docId())) continue;
-                var matchingGroundedSlots = e.slotIds().stream().filter(groundedSlotIds::contains).toList();
-                if (matchingGroundedSlots.isEmpty()) continue;
-                double maxSlotCov = matchingGroundedSlots.stream()
-                        .map(slotMap::get)
-                        .filter(Objects::nonNull)
-                        .mapToDouble(s -> RerankClient.termCoverage(s.factQuestion(), e.content()))
-                        .max().orElse(0.0);
-                if (maxSlotCov >= 0.25 || entryRelevance(e) >= 0.50) {
-                    if (selected.putIfAbsent(e.evidenceId(), e) == null) {
-                        presentDocIds.add(e.hit().docId());
-                        complementaryAdded++;
-                    }
-                }
-            }
-        }
-        // 3. Tertiary: authorized table chunks directly attached to SUPPORTED/CONFLICT slots only (never MISSING/FAILED)
-        int tables = (int) selected.values().stream().filter(e -> e.hit().kind() == ChunkKind.TABLE).count();
-        if (tables < props.answerTableCap() && selected.size() < cap) {
-            var ranked = rankPool(pool.values(), state.resolvedQuestion(), state.round());
-            for (var e : ranked) {
-                if (selected.size() >= cap || tables >= props.answerTableCap()) break;
-                if (e.hit().kind() == ChunkKind.TABLE && e.slotIds().stream().anyMatch(groundedSlotIds::contains)) {
-                    if (selected.putIfAbsent(e.evidenceId(), e) == null) tables++;
-                }
-            }
-        }
-        // Preserve all explicitly cited sources if they exceed cap only by trimming non-cited extras first.
         if (selected.size() > cap) {
-            var cited = survivingClaims.stream().flatMap(c -> c.evidenceIds().stream()).collect(Collectors.toSet());
-            var trimmed = new ArrayList<EvidenceEntry>(cap);
-            for (var e : selected.values()) {
-                if (cited.contains(e.evidenceId())) trimmed.add(e);
-            }
-            for (var e : selected.values()) {
-                if (trimmed.size() >= cap) break;
-                if (!cited.contains(e.evidenceId())) trimmed.add(e);
-            }
-            return List.copyOf(trimmed);
+            return List.copyOf(selected.values().stream().limit(cap).toList());
         }
         return List.copyOf(selected.values());
     }

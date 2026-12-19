@@ -12,7 +12,7 @@
   "output_dir": "evaluation/runs",
   "cache_dir": "evaluation/cache",
   "fixture_path": "evaluation/fixtures/offline_sample_runs.json",
-  "metric_version": "metrics-v1.4.0",
+  "metric_version": "metrics-v1.5.0",
   "prompt_version": "plan-retrieve-first-v6",
   "chunking_config": {
     "parent_target": 800,

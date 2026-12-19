@@ -224,7 +224,8 @@ RAGAS_METRIC_SPECS: list[dict[str, Any]] = [
     {
         "name": "faithfulness",
         "class": "ragas.metrics.Faithfulness",
-        "inputs": ["user_input", "response", "retrieved_contexts"],
+        "inputs": ["user_input", "response", "generation_contexts"],
+        "context_field": "generation_contexts",
         "requires_llm": True,
         "requires_embeddings": False,
         "requires_reference": False,
@@ -234,6 +235,7 @@ RAGAS_METRIC_SPECS: list[dict[str, Any]] = [
         "name": "answer_relevancy",
         "class": "ragas.metrics.ResponseRelevancy",
         "inputs": ["user_input", "response"],
+        "context_field": None,
         "requires_llm": True,
         "requires_embeddings": True,
         "requires_reference": False,
@@ -243,6 +245,7 @@ RAGAS_METRIC_SPECS: list[dict[str, Any]] = [
         "name": "context_precision",
         "class": "ragas.metrics.LLMContextPrecisionWithReference",
         "inputs": ["user_input", "retrieved_contexts", "reference"],
+        "context_field": "retrieved_contexts",
         "requires_llm": True,
         "requires_embeddings": False,
         "requires_reference": True,
@@ -252,12 +255,40 @@ RAGAS_METRIC_SPECS: list[dict[str, Any]] = [
         "name": "context_recall",
         "class": "ragas.metrics.LLMContextRecall",
         "inputs": ["user_input", "retrieved_contexts", "reference"],
+        "context_field": "retrieved_contexts",
         "requires_llm": True,
         "requires_embeddings": False,
         "requires_reference": True,
         "est_tokens_per_sample": 750,
     },
 ]
+
+
+def resolve_ragas_contexts(metric_name: str, rec: dict[str, Any]) -> list[str]:
+    """Separate final answer generation context (used by Faithfulness) from base retrieval context (used by CP/CR).
+
+    Strictly distinguishes:
+      - `generation_contexts` explicitly present (including empty list `[]`): NEVER falls back to `retrieved_contexts`.
+      - `generation_contexts` key absent or `None` (legacy historical records): preserves compatibility by falling back to `retrieved_contexts`.
+    """
+    if metric_name == "faithfulness":
+        if "generation_contexts" in rec and rec["generation_contexts"] is not None:
+            gen = rec["generation_contexts"]
+            if isinstance(gen, list):
+                return [str(x) for x in gen if str(x).strip()]
+            return []
+    ret = rec.get("retrieved_contexts") or []
+    return [str(x) for x in ret if str(x).strip()]
+
+
+def is_explicitly_missing_generation_context(rec: dict[str, Any]) -> bool:
+    """Return True iff `generation_contexts` is explicitly present on `rec` yet empty (no fallback allowed)."""
+    if "generation_contexts" not in rec or rec["generation_contexts"] is None:
+        return False
+    gen = rec["generation_contexts"]
+    if not isinstance(gen, list):
+        return True
+    return not any(str(x).strip() for x in gen)
 
 
 def is_ragas_installed() -> bool:
@@ -378,7 +409,7 @@ def evaluate_with_ragas(
             sample = SingleTurnSample(
                 user_input=rec["question"],
                 response=rec["answer"],
-                retrieved_contexts=rec.get("retrieved_contexts") or [],
+                retrieved_contexts=resolve_ragas_contexts(metric_name, rec),
                 reference=rec.get("reference_answer", ""),
             )
             val = float(metric_objs[metric_name].single_turn_score(sample))
@@ -406,6 +437,9 @@ def evaluate_with_ragas(
         applicable_count = 0
         na_count = 0
         na_cases: list[dict[str, str]] = []
+        missing_generation_context_count = 0
+        missing_generation_context_cases: list[dict[str, str]] = []
+        legacy_context_fallback_count = 0
         cached_count = 0
         json_repaired_count = 0
         parse_failed_count = 0
@@ -418,6 +452,19 @@ def evaluate_with_ragas(
                 na_cases.append({"case_id": rec["case_id"], "reason": na_reason})
                 continue
             applicable_count += 1
+            if m_name == "faithfulness":
+                if is_explicitly_missing_generation_context(rec):
+                    missing_generation_context_count += 1
+                    missing_generation_context_cases.append({
+                        "case_id": rec["case_id"],
+                        "reason": (
+                            f"generation_contexts is explicitly empty "
+                            f"(source={rec.get('generation_context_source') or 'unspecified'}); fallback to retrieved_contexts is forbidden"
+                        ),
+                    })
+                    continue
+                if "generation_contexts" not in rec or rec["generation_contexts"] is None:
+                    legacy_context_fallback_count += 1
             j_key = build_judge_cache_key(
                 exec_cache_key=rec["cache_key"],
                 framework="ragas",
@@ -480,7 +527,8 @@ def evaluate_with_ragas(
                     "failure_type": failure_type,
                     "error": f"{type(exc).__name__}: {exc}",
                 })
-        summary[m_name] = {
+        metric_summary: dict[str, Any] = {
+            "context_source": spec.get("context_field"),
             "mean_score": round(sum(scores) / len(scores), 6) if scores else None,
             "applicable_count": applicable_count,
             "na_count": na_count,
@@ -494,6 +542,11 @@ def evaluate_with_ragas(
             "runtime_failed_count": runtime_failed_count,
             "failed_cases": failed_cases,
         }
+        if m_name == "faithfulness":
+            metric_summary["missing_generation_context_count"] = missing_generation_context_count
+            metric_summary["missing_generation_context_cases"] = missing_generation_context_cases
+            metric_summary["legacy_context_fallback_count"] = legacy_context_fallback_count
+        summary[m_name] = metric_summary
     return {
         "status": "partial_budget_stopped" if stopped_due_to_budget else "completed",
         "framework": "ragas",

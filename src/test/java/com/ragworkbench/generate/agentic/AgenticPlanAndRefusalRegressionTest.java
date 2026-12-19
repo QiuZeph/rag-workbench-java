@@ -670,4 +670,255 @@ class AgenticPlanAndRefusalRegressionTest {
         assertThat(resConfused.agentic().coveredSlots()).isEqualTo(0);
         assertThat(resConfused.evidenceLevel()).isEqualTo(EvidenceLevel.REFUSED);
     }
+
+    @Test
+    void scaPassesOnlyVerifiedClaimsAndValidEvidenceToAnswerWithFullRoundObservability() {
+        // 1) Default properties (evalTraceEnabled=false): MUST NOT expose internal roundTraces or finalGenerationEvidence!
+        var defaultHarness = new Harness(defaultProps(), inv -> {
+            String sys = inv.messages().getFirst().content();
+            if (sys.contains("深度检索规划器")) {
+                return new ModelBackend.Result("""
+                        {"needsClarification":false,"clarificationQuestion":"",
+                         "subQuestions":[{"id":"q1","question":"键盘K87的电池容量是多少","constraints":[]}],
+                         "slots":[{"slotId":"s1","subQuestionId":"q1","factQuestion":"键盘K87电池容量","required":true,"queryHints":["键盘K87 电池容量"]}]}
+                        """, 90, 50);
+            }
+            if (sys.contains("草稿生成器")) {
+                return new ModelBackend.Result("""
+                        {"claims":[{"claimId":"c1","slotId":"s1","conclusion":"键盘K87电池容量为 4000mAh","evidenceIds":["doc-good:v1:c-good"],"directEvidence":true}],"gaps":[]}
+                        """, 100, 50);
+            }
+            if (sys.contains("充分性审查器")) {
+                return new ModelBackend.Result("""
+                        {"slots":[{"slotId":"s1","status":"supported","reason":"ok","rewriteHint":""}]}
+                        """, 80, 40);
+            }
+            return new ModelBackend.Result("键盘K87的内置电池容量为 4000mAh[1]。", 120, 30);
+        });
+        defaultHarness.seedDoc("doc-good", "kbd_good.md", ChunkKind.TEXT, Map.of("c-good", "### 2. 机械键盘 K87\n- 电池容量：4000mAh"));
+        var defaultRes = defaultHarness.chat.ask(new AskRequest("键盘K87的电池容量是多少？",
+                false, null, null, null, null, 5, true, ChatMode.DEEP), new CancellationToken());
+        assertThat(defaultRes.agentic()).isNotNull();
+        assertThat(defaultRes.agentic().roundTraces()).isNull();
+        assertThat(defaultRes.agentic().finalGenerationEvidence()).isNull();
+
+        // 2) Eval-trace enabled: verified-only transfer, exact compressed generation excerpt, and full round observability
+        var answerPromptCaptured = new AtomicReference<String>("");
+        var traceProps = defaultProps().withVerificationOptions(AgenticProperties.VerificationProfile.STRICT, true);
+        var harness = new Harness(traceProps, inv -> {
+            String sys = inv.messages().getFirst().content();
+            if (sys.contains("深度检索规划器")) {
+                return new ModelBackend.Result("""
+                        {"needsClarification":false,"clarificationQuestion":"",
+                         "subQuestions":[{"id":"q1","question":"键盘K87的电池容量是多少","constraints":[]}],
+                         "slots":[{"slotId":"s1","subQuestionId":"q1","factQuestion":"键盘K87电池容量","required":true,"queryHints":["键盘K87 电池容量"]}]}
+                        """, 90, 50);
+            }
+            if (sys.contains("草稿生成器")) {
+                // c1 is valid (doc-good:v1:c-good), c2 has a fabricated number 9999mAh on doc-bad:v1:c-bad
+                return new ModelBackend.Result("""
+                        {"claims":[
+                          {"claimId":"c1","slotId":"s1","conclusion":"键盘K87电池容量为 4000mAh","evidenceIds":["doc-good:v1:c-good"],"directEvidence":true},
+                          {"claimId":"c2","slotId":"s1","conclusion":"键盘K87电池容量为 9999mAh","evidenceIds":["doc-bad:v1:c-bad"],"directEvidence":true}
+                        ],"gaps":[]}
+                        """, 110, 60);
+            }
+            if (sys.contains("充分性审查器")) {
+                return new ModelBackend.Result("""
+                        {"slots":[{"slotId":"s1","status":"supported","reason":"ok","rewriteHint":""}]}
+                        """, 80, 40);
+            }
+            if (sys.contains("企业知识库问答助手")) {
+                answerPromptCaptured.set(inv.messages().get(1).content());
+                return new ModelBackend.Result("键盘K87的内置电池容量为 4000mAh[1]。", 120, 30);
+            }
+            return new ModelBackend.Result("{}", 20, 5);
+        });
+        harness.seedDoc("doc-good", "kbd_good.md", ChunkKind.TEXT, Map.of("c-good", "### 2. 机械键盘 K87\n- 电池容量：4000mAh"));
+        harness.seedDoc("doc-bad", "kbd_other.md", ChunkKind.TEXT, Map.of("c-bad", "### 3. 键盘 K87 外观说明\n- 配色：黑色"));
+        var res = harness.chat.ask(new AskRequest("键盘K87的电池容量是多少？",
+                false, null, null, null, null, 5, true, ChatMode.DEEP), new CancellationToken());
+
+        assertThat(res.agentic()).isNotNull();
+        assertThat(res.agentic().terminationReason()).isEqualTo("all_slots_supported");
+        // Final answer prompt & finalGenerationEvidence MUST NOT contain rejected claim c2 (9999mAh) or doc-bad!
+        assertThat(answerPromptCaptured.get()).contains("4000mAh").doesNotContain("9999mAh").doesNotContain("kbd_other.md");
+        assertThat(res.agentic().finalGenerationEvidence()).isNotNull().hasSize(1);
+        assertThat(res.agentic().finalGenerationEvidence().getFirst().evidenceId()).isEqualTo("doc-good:v1:c-good");
+        // finalGenerationEvidence content must match what was actually injected into the prompt
+        assertThat(answerPromptCaptured.get()).contains(res.agentic().finalGenerationEvidence().getFirst().content());
+        // Per-round observability must record candidateClaims, verifiedClaims, and c2 verificationFailures!
+        assertThat(res.agentic().roundTraces()).isNotNull().hasSize(1);
+        var rt = res.agentic().roundTraces().getFirst();
+        assertThat(rt.candidateClaims()).hasSize(2);
+        assertThat(rt.verifiedClaims()).hasSize(1);
+        assertThat(rt.verifiedClaims().getFirst().claimId()).isEqualTo("c1");
+        assertThat(rt.verificationFailures()).hasSize(1);
+        assertThat(rt.verificationFailures().getFirst().claimId()).isEqualTo("c2");
+        assertThat(rt.verificationFailures().getFirst().reason()).contains("unsupported_number:9999");
+
+        // 3) Ablation Group A (STRICT) vs Group B (LEAN): low-lexical paraphrase blocked in A, passed in B, while numeric error still blocked in B
+        var leanProps = defaultProps().withVerificationOptions(AgenticProperties.VerificationProfile.LEAN, true);
+        var leanHarness = new Harness(leanProps, inv -> {
+            String sys = inv.messages().getFirst().content();
+            if (sys.contains("深度检索规划器")) {
+                return new ModelBackend.Result("""
+                        {"needsClarification":false,"clarificationQuestion":"",
+                         "subQuestions":[{"id":"q1","question":"回邮谁付","constraints":[]}],
+                         "slots":[{"slotId":"s1","subQuestionId":"q1","factQuestion":"回邮承担方式","required":true,"queryHints":["包裹 物流开支 赔付"]}]}
+                        """, 90, 50);
+            }
+            if (sys.contains("草稿生成器")) {
+                return new ModelBackend.Result("""
+                        {"claims":[{"claimId":"c1","slotId":"s1","conclusion":"顾客自付回邮，险种封顶 12 元","evidenceIds":["doc-f:v1:c-f1"],"directEvidence":true}],"gaps":[]}
+                        """, 100, 50);
+            }
+            if (sys.contains("充分性审查器")) {
+                return new ModelBackend.Result("""
+                        {"slots":[{"slotId":"s1","status":"supported","reason":"语义充分","rewriteHint":""}]}
+                        """, 80, 40);
+            }
+            return new ModelBackend.Result("顾客自付回邮，险种封顶 12 元[1]。", 120, 30);
+        });
+        leanHarness.seedDoc("doc-f", "freight.md", ChunkKind.TEXT,
+                Map.of("c-f1", "非质量瑕疵寄回包裹时物流开支须由消费者自行承担，若已投保则按保单限额赔付 12 元。"));
+        var leanRes = leanHarness.chat.ask(new AskRequest("回邮谁付？",
+                false, null, null, null, null, 5, true, ChatMode.DEEP), new CancellationToken());
+        assertThat(leanRes.agentic().terminationReason()).isEqualTo("all_slots_supported");
+        assertThat(leanRes.agentic().coveredSlots()).isEqualTo(1);
+    }
+
+    @Test
+    void leanModeFallsBackToStrictWhenSemanticScaFailsOrOmitsSlotAndScopeResolvedRequiresVerifiedClaims() {
+        var leanProps = defaultProps().withVerificationOptions(AgenticProperties.VerificationProfile.LEAN, true);
+        String evText = "非质量瑕疵寄回包裹时物流开支须由消费者自行承担，若已投保则按保单限额赔付 12 元。";
+        String lowLexicalClaim = "个人主观反悔发还货件时来回快递费归购方自理，买过险则最多补 12 块";
+
+        // 1) LEAN mode + semantic SCA call throws -> MUST fall back to STRICT (reject low-lexical claim & record fallback reason)
+        var scaErrorHarness = new Harness(leanProps, inv -> {
+            String sys = inv.messages().getFirst().content();
+            if (sys.contains("深度检索规划器")) {
+                return new ModelBackend.Result("""
+                        {"needsClarification":false,"clarificationQuestion":"",
+                         "subQuestions":[{"id":"q1","question":"回邮谁付","constraints":[]}],
+                         "slots":[{"slotId":"s1","subQuestionId":"q1","factQuestion":"回邮承担方式","required":true,"queryHints":["包裹 物流开支 赔付"]}]}
+                        """, 90, 50);
+            }
+            if (sys.contains("草稿生成器")) {
+                return new ModelBackend.Result(String.format("""
+                        {"claims":[{"claimId":"c1","slotId":"s1","conclusion":"%s","evidenceIds":["doc-f:v1:c-f1"],"directEvidence":true}],"gaps":[]}
+                        """, lowLexicalClaim), 100, 50);
+            }
+            if (sys.contains("充分性审查器")) {
+                throw new RuntimeException("simulated semantic SCA outage");
+            }
+            if (sys.contains("检索缺口改写器")) {
+                return new ModelBackend.Result("{\"queries\":[]}", 40, 10);
+            }
+            return new ModelBackend.Result("知识库中未找到相关内容。", 50, 10);
+        });
+        scaErrorHarness.seedDoc("doc-f", "freight.md", ChunkKind.TEXT, Map.of("c-f1", evText));
+        var resErr = scaErrorHarness.chat.ask(new AskRequest("回邮谁付？",
+                false, null, null, null, null, 5, true, ChatMode.DEEP), new CancellationToken());
+        assertThat(resErr.agentic().coveredSlots()).isEqualTo(0);
+        assertThat(resErr.evidenceLevel()).isEqualTo(EvidenceLevel.REFUSED);
+        assertThat(resErr.agentic().roundTraces()).isNotNull().isNotEmpty();
+        assertThat(resErr.agentic().roundTraces().getFirst().verificationFailures())
+                .anyMatch(f -> f.reason().contains("lean_fallback_to_strict:semantic_sca_call_failed"));
+
+        // 2) LEAN mode + semantic SCA returns malformed JSON -> MUST fall back to STRICT
+        var scaBadJsonHarness = new Harness(leanProps, inv -> {
+            String sys = inv.messages().getFirst().content();
+            if (sys.contains("深度检索规划器")) {
+                return new ModelBackend.Result("""
+                        {"needsClarification":false,"clarificationQuestion":"",
+                         "subQuestions":[{"id":"q1","question":"回邮谁付","constraints":[]}],
+                         "slots":[{"slotId":"s1","subQuestionId":"q1","factQuestion":"回邮承担方式","required":true,"queryHints":["包裹 物流开支 赔付"]}]}
+                        """, 90, 50);
+            }
+            if (sys.contains("草稿生成器")) {
+                return new ModelBackend.Result(String.format("""
+                        {"claims":[{"claimId":"c1","slotId":"s1","conclusion":"%s","evidenceIds":["doc-f:v1:c-f1"],"directEvidence":true}],"gaps":[]}
+                        """, lowLexicalClaim), 100, 50);
+            }
+            if (sys.contains("充分性审查器")) {
+                return new ModelBackend.Result("{ invalid json", 40, 10);
+            }
+            if (sys.contains("检索缺口改写器")) {
+                return new ModelBackend.Result("{\"queries\":[]}", 40, 10);
+            }
+            return new ModelBackend.Result("知识库中未找到相关内容。", 50, 10);
+        });
+        scaBadJsonHarness.seedDoc("doc-f", "freight.md", ChunkKind.TEXT, Map.of("c-f1", evText));
+        var resBadJson = scaBadJsonHarness.chat.ask(new AskRequest("回邮谁付？",
+                false, null, null, null, null, 5, true, ChatMode.DEEP), new CancellationToken());
+        assertThat(resBadJson.agentic().coveredSlots()).isEqualTo(0);
+        assertThat(resBadJson.evidenceLevel()).isEqualTo(EvidenceLevel.REFUSED);
+        assertThat(resBadJson.agentic().roundTraces().getFirst().verificationFailures())
+                .anyMatch(f -> f.reason().contains("lean_fallback_to_strict:semantic_sca_call_failed")
+                        || f.reason().contains("lean_fallback_to_strict:semantic_sca_invalid_json"));
+
+        // 3) LEAN mode + semantic SCA omits slot s1 -> MUST fall back to STRICT and record semantic_sca_slot_omitted
+        var scaOmitHarness = new Harness(leanProps, inv -> {
+            String sys = inv.messages().getFirst().content();
+            if (sys.contains("深度检索规划器")) {
+                return new ModelBackend.Result("""
+                        {"needsClarification":false,"clarificationQuestion":"",
+                         "subQuestions":[{"id":"q1","question":"回邮谁付","constraints":[]}],
+                         "slots":[{"slotId":"s1","subQuestionId":"q1","factQuestion":"回邮承担方式","required":true,"queryHints":["包裹 物流开支 赔付"]}]}
+                        """, 90, 50);
+            }
+            if (sys.contains("草稿生成器")) {
+                return new ModelBackend.Result(String.format("""
+                        {"claims":[{"claimId":"c1","slotId":"s1","conclusion":"%s","evidenceIds":["doc-f:v1:c-f1"],"directEvidence":true}],"gaps":[]}
+                        """, lowLexicalClaim), 100, 50);
+            }
+            if (sys.contains("充分性审查器")) {
+                return new ModelBackend.Result("{\"slots\":[]}", 40, 10);
+            }
+            if (sys.contains("检索缺口改写器")) {
+                return new ModelBackend.Result("{\"queries\":[]}", 40, 10);
+            }
+            return new ModelBackend.Result("知识库中未找到相关内容。", 50, 10);
+        });
+        scaOmitHarness.seedDoc("doc-f", "freight.md", ChunkKind.TEXT, Map.of("c-f1", evText));
+        var resOmit = scaOmitHarness.chat.ask(new AskRequest("回邮谁付？",
+                false, null, null, null, null, 5, true, ChatMode.DEEP), new CancellationToken());
+        assertThat(resOmit.agentic().coveredSlots()).isEqualTo(0);
+        assertThat(resOmit.evidenceLevel()).isEqualTo(EvidenceLevel.REFUSED);
+        assertThat(resOmit.agentic().roundTraces().getFirst().verificationFailures())
+                .anyMatch(f -> f.reason().contains("lean_fallback_to_strict:semantic_sca_slot_omitted"));
+
+        // 4) Slot with ZERO verified claims MUST NOT be promoted to SUPPORTED even if semantic SCA sets scopeResolved=true
+        var scopeResolvedNoClaimHarness = new Harness(defaultProps().withVerificationOptions(AgenticProperties.VerificationProfile.STRICT, true), inv -> {
+            String sys = inv.messages().getFirst().content();
+            if (sys.contains("深度检索规划器")) {
+                return new ModelBackend.Result("""
+                        {"needsClarification":false,"clarificationQuestion":"",
+                         "subQuestions":[{"id":"q1","question":"键盘K87电池容量是多少","constraints":[]}],
+                         "slots":[{"slotId":"s1","subQuestionId":"q1","factQuestion":"键盘K87电池容量","required":true,"queryHints":["键盘K87 电池容量"]}]}
+                        """, 90, 50);
+            }
+            if (sys.contains("草稿生成器")) {
+                // Claim fails numeric verification (9999mAh vs 4000mAh) -> 0 verified claims for s1
+                return new ModelBackend.Result("""
+                        {"claims":[{"claimId":"c1","slotId":"s1","conclusion":"键盘K87电池容量为 9999mAh","evidenceIds":["doc-k:v1:c-k1"],"directEvidence":true}],"gaps":[]}
+                        """, 100, 50);
+            }
+            if (sys.contains("充分性审查器")) {
+                return new ModelBackend.Result("""
+                        {"slots":[{"slotId":"s1","status":"supported","scopeResolved":true,"reason":"model claims resolved","rewriteHint":""}]}
+                        """, 80, 40);
+            }
+            if (sys.contains("检索缺口改写器")) {
+                return new ModelBackend.Result("{\"queries\":[]}", 40, 10);
+            }
+            return new ModelBackend.Result("知识库中未找到相关内容。", 50, 10);
+        });
+        scopeResolvedNoClaimHarness.seedDoc("doc-k", "kbd.md", ChunkKind.TEXT, Map.of("c-k1", "### 2. 机械键盘 K87\n- 电池容量：4000mAh"));
+        var resNoClaim = scopeResolvedNoClaimHarness.chat.ask(new AskRequest("键盘K87电池容量是多少？",
+                false, null, null, null, null, 5, true, ChatMode.DEEP), new CancellationToken());
+        assertThat(resNoClaim.agentic().coveredSlots()).isEqualTo(0);
+        assertThat(resNoClaim.evidenceLevel()).isEqualTo(EvidenceLevel.REFUSED);
+    }
 }

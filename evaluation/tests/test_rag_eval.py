@@ -505,6 +505,7 @@ class TestBadCaseAndEndToEndOffline(unittest.TestCase):
             },
             {
                 "expected_behavior": "clarify", "ask_mode": "deep", "clarification_triggered": True,
+                "actual_clarification_behavior": True, "answer": "请问您这笔订单属于普通订单还是618活动订单？",
                 "degraded_to_basic": False, "plan_attempts": 2, "citations_count": 0,
                 "style_tags": ["must_clarify"], "unseen_doc_generalization": True,
                 "agentic_metrics": [{"name": "task_completion", "passed": True}, {"name": "citation_validity", "passed": True}],
@@ -839,7 +840,7 @@ class TestBadCaseAndEndToEndOffline(unittest.TestCase):
             build_deepeval_custom_metric,
             evaluate_task_completion,
         )
-        self.assertEqual(METRIC_RULES_VERSION, "metrics-v1.4.0")
+        self.assertEqual(METRIC_RULES_VERSION, "metrics-v1.5.0")
 
         case = EvalCase(
             case_id="ec-comp", dataset_version="v2.0.0", question="规则A和规则B的期限分别是多少？",
@@ -1060,6 +1061,150 @@ class TestBadCaseAndEndToEndOffline(unittest.TestCase):
                             ragas_scorer_override=lambda m, r: (0.9, 100),
                         )
                     self.assertIn(err_substr, str(ctx.exception))
+
+    def test_v15_clarification_strict_detection_and_ragas_context_separation(self) -> None:
+        from rag_eval.adapters.deepeval_adapter import (
+            evaluate_conflict_and_clarification,
+            evaluate_task_completion,
+            has_actual_clarification_behavior,
+        )
+        from rag_eval.adapters.ragas_adapter import resolve_ragas_contexts
+
+        clarify_case = EvalCase(
+            case_id="ec-clar", dataset_version="v2.0.0", question="我买完东西现在想退货，能直接享受15天无理由退货吗？",
+            category="missing_context_clarification", difficulty="medium",
+            reference_answer="需要追问订单是否为618活动商品或VIP会员。",
+            reference_document_ids=["doc-a"], reference_evidence=[],
+            expected_behavior="clarify", expected_tools=["retrieve"], expected_termination="clarification_needed",
+        )
+
+        # 1) Declarative policy answer containing "普通订单" and "是否" must NOT be misclassified as clarification in v1.5.0
+        declarative = "普通订单（非618活动商品）适用7天无理由退货，是否享受15天取决于是否为VIP会员[1]。"
+        self.assertFalse(has_actual_clarification_behavior(declarative))
+        ask_decl = {"answer": declarative, "evidenceLevel": "NORMAL", "citations": [], "agentic": {"terminationReason": "all_slots_supported"}}
+        tc_v15 = evaluate_task_completion(clarify_case, ask_decl, metric_version="metrics-v1.5.0")
+        tc_v14 = evaluate_task_completion(clarify_case, ask_decl, metric_version="metrics-v1.4.0")
+        self.assertEqual(tc_v15.score, 0.0)
+        self.assertFalse(tc_v15.passed)
+        self.assertEqual(tc_v14.score, 1.0)  # Legacy v1.4.0 replay behavior preserved!
+
+        # 2) Separate actual clarification behavior from workflow termination state
+        ask_term_only = {"answer": "普通订单为7天退货。", "evidenceLevel": "NORMAL", "citations": [], "agentic": {"terminationReason": "clarification_needed"}}
+        tc_term_only = evaluate_task_completion(clarify_case, ask_term_only, metric_version="metrics-v1.5.0")
+        cc_term_only = evaluate_conflict_and_clarification(clarify_case, ask_term_only, metric_version="metrics-v1.5.0")
+        self.assertEqual(tc_term_only.score, 0.5)
+        self.assertFalse(tc_term_only.passed)
+        self.assertEqual(cc_term_only.score, 0.5)
+        self.assertFalse(cc_term_only.passed)
+
+        ask_both = {"answer": "请补充确认：您这笔订单是否属于618大促活动商品或VIP会员订单？", "evidenceLevel": "NORMAL", "citations": [], "agentic": {"terminationReason": "clarification_needed"}}
+        tc_both = evaluate_task_completion(clarify_case, ask_both, metric_version="metrics-v1.5.0")
+        cc_both = evaluate_conflict_and_clarification(clarify_case, ask_both, metric_version="metrics-v1.5.0")
+        self.assertEqual(tc_both.score, 1.0)
+        self.assertTrue(tc_both.passed)
+        self.assertEqual(cc_both.score, 1.0)
+        self.assertTrue(cc_both.passed)
+
+        # 3) RAGAS faithfulness uses generation_contexts while context_precision/context_recall keep retrieved_contexts;
+        #    explicitly empty generation_contexts=[] MUST NOT fall back to retrieved_contexts, while absent key preserves legacy compat!
+        from rag_eval.adapters.ragas_adapter import evaluate_with_ragas, is_explicitly_missing_generation_context
+
+        rec_present = {
+            "retrieved_contexts": ["ret-chunk-1", "ret-chunk-2"],
+            "generation_contexts": ["gen-verified-chunk-A"],
+        }
+        rec_explicit_empty = {
+            "retrieved_contexts": ["ret-chunk-1", "ret-chunk-2"],
+            "generation_contexts": [],
+            "generation_context_source": "none_refused_or_clarified",
+        }
+        rec_legacy_absent = {
+            "retrieved_contexts": ["ret-chunk-legacy"],
+        }
+        self.assertEqual(resolve_ragas_contexts("faithfulness", rec_present), ["gen-verified-chunk-A"])
+        self.assertEqual(resolve_ragas_contexts("faithfulness", rec_explicit_empty), [])
+        self.assertTrue(is_explicitly_missing_generation_context(rec_explicit_empty))
+        self.assertEqual(resolve_ragas_contexts("faithfulness", rec_legacy_absent), ["ret-chunk-legacy"])
+        self.assertFalse(is_explicitly_missing_generation_context(rec_legacy_absent))
+        self.assertEqual(resolve_ragas_contexts("context_precision", rec_present), ["ret-chunk-1", "ret-chunk-2"])
+        self.assertEqual(resolve_ragas_contexts("context_recall", rec_explicit_empty), ["ret-chunk-1", "ret-chunk-2"])
+
+        # End-to-end RAGAS reporting: explicitly empty generation_contexts is skipped (never scored with retrieved_contexts) & reported separately
+        ragas_budget = BudgetController(BudgetConfig(max_requests=50, max_total_tokens=100_000), mode="live")
+        ragas_models = {"judge_model": {"name": "qwen4-35b-a3b"}, "embedding_model": {"name": "qwen3.7-text-embedding-flash"}}
+        faith_scored_ids: list[str] = []
+
+        def _track_scorer(m_name: str, r: dict) -> tuple[float, int]:
+            if m_name == "faithfulness":
+                faith_scored_ids.append(r["case_id"])
+            return 0.9, 100
+
+        rg_out = evaluate_with_ragas(
+            [
+                {
+                    "case_id": "ec-gen-ok", "cache_key": "k-ok", "expected_behavior": "answer", "has_gold_docs": True,
+                    "question": "Q1", "answer": "A1", "retrieved_contexts": ["R1"], "generation_contexts": ["G1"],
+                    "generation_context_source": "final_generation_evidence", "reference_answer": "Ref1",
+                },
+                {
+                    "case_id": "ec-gen-empty", "cache_key": "k-empty", "expected_behavior": "answer", "has_gold_docs": True,
+                    "question": "Q2", "answer": "A2", "retrieved_contexts": ["R2"], "generation_contexts": [],
+                    "generation_context_source": "none_refused_or_clarified", "reference_answer": "Ref2",
+                },
+                {
+                    "case_id": "ec-legacy", "cache_key": "k-leg", "expected_behavior": "answer", "has_gold_docs": True,
+                    "question": "Q3", "answer": "A3", "retrieved_contexts": ["R3"], "reference_answer": "Ref3",
+                },
+            ],
+            ragas_models, ragas_budget, mode="live", scorer_override=_track_scorer,
+        )
+        self.assertEqual(faith_scored_ids, ["ec-gen-ok", "ec-legacy"])
+        f_meta = rg_out["metrics"]["faithfulness"]
+        self.assertEqual(f_meta["applicable_count"], 3)
+        self.assertEqual(f_meta["scored_count"], 2)
+        self.assertEqual(f_meta["missing_generation_context_count"], 1)
+        self.assertEqual(f_meta["missing_generation_context_cases"][0]["case_id"], "ec-gen-empty")
+        self.assertEqual(f_meta["legacy_context_fallback_count"], 1)
+        # Retrieval-side metrics still score all 3 records using retrieved_contexts!
+        self.assertEqual(rg_out["metrics"]["context_precision"]["scored_count"], 3)
+        self.assertEqual(rg_out["metrics"]["context_recall"]["scored_count"], 3)
+
+        # 4) Refused/clarified runs in runner must record empty generation_contexts (not falsely fallback to retrieved_contexts)
+        cfg = json.loads((REPO_ROOT / "evaluation/configs/exp_retrieval_and_agentic.json").read_text(encoding="utf-8"))
+        models = json.loads((REPO_ROOT / "evaluation/configs/bailian_models.json").read_text(encoding="utf-8"))
+
+        class _RefuseFakeClient:
+            def list_documents(self, *, allow_preflight: bool = False):
+                return {"items": []}
+
+            def retrieve_debug(self, **kwargs):
+                return {"bm25Top": [], "vectorTop": [], "finalTop": [{"docId": "d1", "chunkId": "c1", "snippet": "ret-only"}], "cacheHit": False}
+
+            def ask(self, **kwargs):
+                return {
+                    "answer": "知识库中未找到相关内容。", "evidenceLevel": "REFUSED",
+                    "citations": [], "toolsCalled": ["retrieve"],
+                    "agentic": {"terminationReason": "no_new_evidence", "totalSlots": 1, "coveredSlots": 0, "retrievalsUsed": 1, "modelCalls": 1, "actualTokens": 50},
+                    "usage": {"promptTokens": 30, "completionTokens": 20, "totalTokens": 50, "modelCalls": 1},
+                    "timingsMs": {"retrieve": 5, "generate": 5, "verify": 1, "total": 11},
+                }
+
+        cfg["allow_live"] = True
+        cfg["restrict_to_corpus_docs"] = False
+        with tempfile.TemporaryDirectory() as td:
+            cfg["output_dir"] = str(Path(td) / "runs")
+            cfg["cache_dir"] = str(Path(td) / "cache")
+            with mock.patch.dict(os.environ, {"RAG_EVAL_ALLOW_LIVE": "true"}):
+                out = run_evaluation(
+                    config=cfg, models_cfg=models, mode="live", repo_root=REPO_ROOT,
+                    split="dev_debug", case_ids=["ec-051"], run_id="refuse-ctx-check",
+                    allow_live_flag=True, skip_preflight=True, client_override=_RefuseFakeClient(),
+                    ragas_scorer_override=lambda m, r: (0.8, 50),
+                )
+        r0 = out["report"]["records"][0]
+        self.assertEqual(r0["generation_contexts"], [])
+        self.assertEqual(r0["generation_context_source"], "none_refused_or_clarified")
+        self.assertEqual(r0["retrieved_contexts"], ["ret-only"])
 
 
 if __name__ == "__main__":

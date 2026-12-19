@@ -35,10 +35,23 @@ public record AgenticProperties(
         @DefaultValue("2") @Min(1) @Max(5) int maxNoProgressRounds,
         @DefaultValue("20000") @Min(1000) @Max(120000) int jsonCallTimeoutMs,
         @DefaultValue("35000") @Min(1000) @Max(180000) int answerTimeoutMs,
-        @DefaultValue("12000") @Min(0) @Max(60000) int answerReserveMs
+        @DefaultValue("12000") @Min(0) @Max(60000) int answerReserveMs,
+        @DefaultValue("strict") VerificationProfile verificationProfile,
+        @DefaultValue("false") boolean evalTraceEnabled
 ) {
+    public enum VerificationProfile {
+        /** Group A (default): full deterministic lexical + numeric + entity + ACL checks. */
+        STRICT,
+        /** Group B (ablation): keep ACL, evidenceId validity, numeric/unit/entity & table-header checks; drop forced lexical/keyword rejection. */
+        LEAN
+    }
+
     @ConstructorBinding
-    public AgenticProperties {}
+    public AgenticProperties {
+        if (verificationProfile == null) {
+            verificationProfile = VerificationProfile.STRICT;
+        }
+    }
 
     public AgenticProperties(
             boolean enabled, int maxSubQuestions, int maxRounds, int maxConcurrency,
@@ -47,7 +60,7 @@ public record AgenticProperties(
         this(enabled, maxSubQuestions, maxRounds, maxConcurrency, maxRetrievals, timeoutMs,
                 maxTotalTokens, reservedAnswerTokens, maxTransientRetries, prefetchTopK, researchTopK,
                 snippetFullLoadThreshold, 48, 16, 20, 12, 4, true, 500, 2, 900, 2,
-                20_000, 35_000, 12_000);
+                20_000, 35_000, 12_000, VerificationProfile.STRICT, false);
     }
 
     public AgenticProperties(
@@ -61,7 +74,34 @@ public record AgenticProperties(
                 maxTotalTokens, reservedAnswerTokens, maxTransientRetries, prefetchTopK, researchTopK,
                 snippetFullLoadThreshold, maxEvidencePoolSize, draftViewCap, scaViewCap, answerCiteCap,
                 answerTableCap, compressionEnabled, compressionMinChars, compressionWindowRadius,
-                compressionMaxCharsPerEntry, maxNoProgressRounds, 20_000, 35_000, 12_000);
+                compressionMaxCharsPerEntry, maxNoProgressRounds, 20_000, 35_000, 12_000,
+                VerificationProfile.STRICT, false);
+    }
+
+    public AgenticProperties(
+            boolean enabled, int maxSubQuestions, int maxRounds, int maxConcurrency,
+            int maxRetrievals, long timeoutMs, int maxTotalTokens, int reservedAnswerTokens,
+            int maxTransientRetries, int prefetchTopK, int researchTopK, int snippetFullLoadThreshold,
+            int maxEvidencePoolSize, int draftViewCap, int scaViewCap, int answerCiteCap,
+            int answerTableCap, boolean compressionEnabled, int compressionMinChars,
+            int compressionWindowRadius, int compressionMaxCharsPerEntry, int maxNoProgressRounds,
+            int jsonCallTimeoutMs, int answerTimeoutMs, int answerReserveMs) {
+        this(enabled, maxSubQuestions, maxRounds, maxConcurrency, maxRetrievals, timeoutMs,
+                maxTotalTokens, reservedAnswerTokens, maxTransientRetries, prefetchTopK, researchTopK,
+                snippetFullLoadThreshold, maxEvidencePoolSize, draftViewCap, scaViewCap, answerCiteCap,
+                answerTableCap, compressionEnabled, compressionMinChars, compressionWindowRadius,
+                compressionMaxCharsPerEntry, maxNoProgressRounds, jsonCallTimeoutMs, answerTimeoutMs,
+                answerReserveMs, VerificationProfile.STRICT, false);
+    }
+
+    public AgenticProperties withVerificationOptions(VerificationProfile profile, boolean evalTrace) {
+        return new AgenticProperties(enabled, maxSubQuestions, maxRounds, maxConcurrency,
+                maxRetrievals, timeoutMs, maxTotalTokens, reservedAnswerTokens,
+                maxTransientRetries, prefetchTopK, researchTopK, snippetFullLoadThreshold,
+                maxEvidencePoolSize, draftViewCap, scaViewCap, answerCiteCap,
+                answerTableCap, compressionEnabled, compressionMinChars, compressionWindowRadius,
+                compressionMaxCharsPerEntry, maxNoProgressRounds, jsonCallTimeoutMs, answerTimeoutMs,
+                answerReserveMs, profile == null ? VerificationProfile.STRICT : profile, evalTrace);
     }
 
     public static AgenticProperties defaults() {

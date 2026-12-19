@@ -160,10 +160,12 @@ public class AgenticRagService {
                                     : "为避免不同规则冲突导致误判，请补充您的订单类型、会员等级或下单时间等前提信息。";
                             state.clarification(prompt);
                         }
+                        recordRoundTrace(state, round, "clarification_needed", List.of());
                         state.terminationReason("clarification_needed");
                         return buildClarificationOutcome(state, budget, startNanos);
                     }
                     if (allCovered) {
+                        recordRoundTrace(state, round, null, List.of());
                         state.terminationReason("all_slots_supported");
                         break;
                     }
@@ -172,6 +174,7 @@ public class AgenticRagService {
                     } else if (round >= 2 && prevScaViewId != null && prevScaViewId.equals(currentScaViewId)) {
                         int stale = state.incrementNoProgressRounds();
                         if (stale >= properties.maxNoProgressRounds()) {
+                            recordRoundTrace(state, round, "sca_view_unchanged_no_progress", List.of());
                             state.terminationReason("sca_view_unchanged_no_progress");
                             break;
                         }
@@ -179,14 +182,18 @@ public class AgenticRagService {
                 }
 
                 if (round >= properties.maxRounds()) {
+                    recordRoundTrace(state, round, "max_rounds_reached", List.of());
                     state.terminationReason("max_rounds_reached");
                     break;
                 }
                 if (!hasRewritableGap(state)) {
-                    state.terminationReason(state.conflictSlots() > 0 ? "conflict_detected" : "no_rewritable_gap");
+                    String reason = state.conflictSlots() > 0 ? "conflict_detected" : "no_rewritable_gap";
+                    recordRoundTrace(state, round, reason, List.of());
+                    state.terminationReason(reason);
                     break;
                 }
                 if (budget.isExhausted() || !budget.hasResearchTimeBudget()) {
+                    recordRoundTrace(state, round, "budget_or_timeout", List.of());
                     state.terminationReason("budget_or_timeout");
                     break;
                 }
@@ -194,6 +201,7 @@ public class AgenticRagService {
                 // Stage 7: Conditional Rewrite with substantive progress & anti-loop governance
                 long rewriteStart = System.nanoTime();
                 var rewriteOutcome = runRewrite(state, budget, bypassCache, online, cancel);
+                recordRoundTrace(state, round, rewriteOutcome.rewriteReason(), rewriteOutcome.rewriteQueries());
                 boolean shouldContinue;
                 if (rewriteOutcome.duplicateOnly()) {
                     state.terminationReason("duplicate_queries");
@@ -648,11 +656,14 @@ public class AgenticRagService {
         var scaView = EvidenceViewSelector.selectScaView(state, properties);
         String viewId = scaView.viewId();
 
-        // 1. Deterministic SCA per slot (never trust model self-reported sufficiency blindly).
+        // 1. Deterministic SCA per slot: verify each candidate claim against each cited authorized evidence,
+        // preserving ONLY passed claims with their valid evidenceIds and recording explicit failure reasons.
         var deterministic = new LinkedHashMap<String, SlotStatus>();
         var slotReasons = new LinkedHashMap<String, String>();
         var draftClarify = new LinkedHashMap<String, String>();
         var conflictSlotIds = new HashSet<String>();
+        var perSlotVerified = new LinkedHashMap<String, List<VerifiedClaim>>();
+        state.lastRoundFailures().clear();
         for (var g : state.gaps()) {
             if (g.kind() == GapKind.CONFLICT) {
                 conflictSlotIds.add(g.slotId());
@@ -661,65 +672,21 @@ public class AgenticRagService {
             }
         }
 
+        boolean strictSemanticGate = properties.verificationProfile() != AgenticProperties.VerificationProfile.LEAN;
+
         for (var slot : state.slots()) {
-            var slotClaims = state.claims().stream()
-                    .filter(c -> c.slotId().equals(slot.slotId()))
-                    .filter(c -> !c.evidenceIds().isEmpty() && c.evidenceIds().stream().allMatch(state.evidencePool()::containsKey))
-                    .toList();
-
-            if (slotClaims.isEmpty()) {
-                deterministic.put(slot.slotId(), slot.status() == SlotStatus.FAILED ? SlotStatus.FAILED : SlotStatus.MISSING);
-                slotReasons.put(slot.slotId(), slot.status() == SlotStatus.FAILED ? "该槽位检索异常，未能确认证据。" : "尚无授权证据支持该槽位。");
-                continue;
-            }
-
-            // Verify actual lexical/n-gram support between claims and their cited authorized evidence (against FULL content),
-            // AND verify the claim is relevant to this specific slot (preventing off-topic or copy-pasted claims from passing SCA).
-            var groundedClaims = slotClaims.stream()
-                    .filter(c -> c.evidenceIds().stream().anyMatch(eid -> isClaimSupportedByEvidence(c.conclusion(), state.evidencePool().get(eid))))
-                    .filter(c -> isClaimRelevantToSlot(slot.factQuestion(), c.conclusion()))
-                    .toList();
-
-            if (groundedClaims.isEmpty()) {
-                deterministic.put(slot.slotId(), SlotStatus.MISSING);
-                slotReasons.put(slot.slotId(), "草稿断言未通过原文证据支撑度或槽位相关性校验。");
-                continue;
-            }
-
-            if (conflictSlotIds.contains(slot.slotId()) || hasDeterministicConflict(groundedClaims)) {
-                deterministic.put(slot.slotId(), SlotStatus.CONFLICT);
-                slotReasons.put(slot.slotId(), "不同授权来源对该槽位存在冲突表述。");
-            } else {
-                deterministic.put(slot.slotId(), SlotStatus.SUPPORTED);
-                slotReasons.put(slot.slotId(), "已获授权证据支持。");
+            var eval = evaluateDeterministicSlot(slot, state, conflictSlotIds, strictSemanticGate);
+            deterministic.put(slot.slotId(), eval.status());
+            slotReasons.put(slot.slotId(), eval.reason());
+            state.lastRoundFailures().addAll(eval.failures());
+            if (!eval.verifiedClaims().isEmpty()) {
+                perSlotVerified.put(slot.slotId(), new ArrayList<>(eval.verifiedClaims()));
             }
         }
 
-        // Cross-slot duplicate-claim guard: if multiple distinct slots receive the exact same verbatim single-sentence
-        // conclusion, later slots cannot be marked SUPPORTED solely by that copied sentence UNLESS the sentence
-        // independently covers the later slot's unique (non-shared) question terms (e.g. one dense spec sentence covering two attributes).
-        if (state.slots().size() >= 2) {
-            var claimedConclusions = new HashMap<String, Slot>();
-            for (var slot : state.slots()) {
-                if (deterministic.get(slot.slotId()) != SlotStatus.SUPPORTED) continue;
-                var slotClaims = state.claims().stream()
-                        .filter(c -> c.slotId().equals(slot.slotId()))
-                        .filter(c -> !c.evidenceIds().isEmpty() && c.evidenceIds().stream().allMatch(state.evidencePool()::containsKey))
-                        .toList();
-                if (slotClaims.size() == 1) {
-                    String rawConclusion = slotClaims.getFirst().conclusion();
-                    String normConclusion = normalizeQuery(rawConclusion);
-                    Slot priorSlot = claimedConclusions.get(normConclusion);
-                    if (priorSlot != null && !normalizeQuery(priorSlot.factQuestion()).equals(normalizeQuery(slot.factQuestion()))) {
-                        if (!coversUniqueSlotTerms(slot.factQuestion(), priorSlot.factQuestion(), rawConclusion)) {
-                            deterministic.put(slot.slotId(), SlotStatus.MISSING);
-                            slotReasons.put(slot.slotId(), "草稿断言与其他槽位完全重复，未独立覆盖当前槽位事实。");
-                        }
-                    } else if (!normConclusion.isEmpty()) {
-                        claimedConclusions.put(normConclusion, slot);
-                    }
-                }
-            }
+        // Cross-slot duplicate-claim guard (strict mode only; in lean mode let semantic SCA judge shared multi-fact sentences).
+        if (strictSemanticGate && state.slots().size() >= 2) {
+            applyCrossSlotDuplicateGuard(state, deterministic, slotReasons, perSlotVerified);
         }
 
         // 2. Optional semantic SCA check via LLM using ranked + compressed SCA view (Storage != Review).
@@ -727,7 +694,12 @@ public class AgenticRagService {
         var semanticHints = new LinkedHashMap<String, String>();
         var semanticClarify = new LinkedHashMap<String, String>();
         var scopeResolvedSlots = new HashSet<String>();
-        if (!state.claims().isEmpty() && !budget.isExhausted()) {
+        String semanticScaDegradeReason = null;
+        if (state.claims().isEmpty()) {
+            semanticScaDegradeReason = "semantic_sca_skipped_no_claims";
+        } else if (budget.isExhausted()) {
+            semanticScaDegradeReason = "semantic_sca_budget_exhausted";
+        } else {
             var scaEvidence = scaView.entries().stream().map(e -> {
                 var compressed = ContextWindowCompressor.compress(e, EvidenceViewSelector.focusQueriesForEntry(state, e),
                         properties, properties.compressionMaxCharsPerEntry());
@@ -759,11 +731,14 @@ public class AgenticRagService {
                 String raw = invokeJsonModel(Tier.BALANCED, List.of(
                         new Message("system", systemPrompt),
                         new Message("user", ProviderHttp.json(scaInput))), 500, mockSca, budget, online, false, cancel);
-                if (raw != null) {
+                if (raw == null) {
+                    semanticScaDegradeReason = "semantic_sca_budget_or_null_response";
+                } else {
                     JsonNode root = parseJsonLenient(raw);
                     if (root != null && root.path("slots").isArray()) {
                         for (JsonNode node : root.path("slots")) {
                             String sid = node.path("slotId").asText("").strip();
+                            if (sid.isEmpty()) continue;
                             String st = node.path("status").asText("").strip().toLowerCase(Locale.ROOT);
                             String reason = node.path("reason").asText("").strip();
                             if (!reason.isEmpty()) slotReasons.put(sid, reason);
@@ -784,21 +759,60 @@ public class AgenticRagService {
                             String hint = node.path("rewriteHint").asText("").strip();
                             if (!hint.isEmpty()) semanticHints.put(sid, hint);
                         }
+                    } else {
+                        semanticScaDegradeReason = "semantic_sca_invalid_json";
                     }
                 }
             } catch (RuntimeException | IOException error) {
                 if (error instanceof RuntimeException re) rethrowNonDegradable(re, cancel);
+                semanticScaDegradeReason = "semantic_sca_call_failed:" + error.getClass().getSimpleName();
+                LOG.warn("Semantic SCA invocation/parsing failed: {}", semanticScaDegradeReason);
             }
         }
 
-        // 3. Conservative combination: deterministic failure cannot be overridden by model self-report.
+        // 2.5 LEAN fail-safe: if semantic SCA failed, returned invalid JSON, or omitted a slot,
+        // NEVER allow a slot to pass SUPPORTED solely via relaxed LEAN deterministic checks —
+        // fall back to STRICT deterministic verification and record the exact fallback reason!
+        if (!strictSemanticGate) {
+            boolean anySlotFallbackToStrict = false;
+            for (var slot : state.slots()) {
+                SlotStatus det = deterministic.getOrDefault(slot.slotId(), SlotStatus.MISSING);
+                SlotStatus sem = semantic.get(slot.slotId());
+                if (sem == null && (det == SlotStatus.SUPPORTED || det == SlotStatus.CONFLICT)) {
+                    anySlotFallbackToStrict = true;
+                    String fallbackCause = semanticScaDegradeReason != null
+                            ? semanticScaDegradeReason : "semantic_sca_slot_omitted";
+                    String fallbackTag = "lean_fallback_to_strict:" + fallbackCause;
+                    LOG.warn("LEAN verification falling back to STRICT for slot={} reason={}", slot.slotId(), fallbackTag);
+                    var strictEval = evaluateDeterministicSlot(slot, state, conflictSlotIds, true);
+                    deterministic.put(slot.slotId(), strictEval.status());
+                    if (strictEval.verifiedClaims().isEmpty()) {
+                        perSlotVerified.remove(slot.slotId());
+                    } else {
+                        perSlotVerified.put(slot.slotId(), new ArrayList<>(strictEval.verifiedClaims()));
+                    }
+                    slotReasons.put(slot.slotId(), strictEval.reason() + " [" + fallbackTag + "]");
+                    state.lastRoundFailures().addAll(strictEval.failures());
+                    state.lastRoundFailures().add(new ClaimFailureTrace(
+                            "sca-fallback", slot.slotId(), slot.factQuestion(), fallbackTag));
+                }
+            }
+            if (anySlotFallbackToStrict && state.slots().size() >= 2) {
+                applyCrossSlotDuplicateGuard(state, deterministic, slotReasons, perSlotVerified);
+            }
+        }
+
+        // 3. Conservative combination: deterministic failure cannot be overridden by model self-report,
+        // and a slot with ZERO verified claims can NEVER be marked SUPPORTED (even if scopeResolved=true).
         var nextGaps = new ArrayList<SlotGap>();
         for (var slot : state.slots()) {
             SlotStatus det = deterministic.getOrDefault(slot.slotId(), SlotStatus.MISSING);
             SlotStatus sem = semantic.get(slot.slotId());
             String clarifyPrompt = semanticClarify.getOrDefault(slot.slotId(), draftClarify.get(slot.slotId()));
+            boolean hasVerifiedClaims = !perSlotVerified.getOrDefault(slot.slotId(), List.of()).isEmpty();
             SlotStatus finalStatus;
-            boolean explicitScopeResolved = sem == SlotStatus.SUPPORTED
+            boolean explicitScopeResolved = hasVerifiedClaims
+                    && sem == SlotStatus.SUPPORTED
                     && scopeResolvedSlots.contains(slot.slotId())
                     && !conflictSlotIds.contains(slot.slotId());
             if (det == SlotStatus.FAILED) {
@@ -807,10 +821,13 @@ public class AgenticRagService {
                 finalStatus = SlotStatus.MISSING;
             } else if ((det == SlotStatus.CONFLICT && !explicitScopeResolved) || sem == SlotStatus.CONFLICT) {
                 finalStatus = SlotStatus.CONFLICT;
-            } else if ((det == SlotStatus.SUPPORTED || explicitScopeResolved) && (sem == null || sem == SlotStatus.SUPPORTED)) {
+            } else if (hasVerifiedClaims && (det == SlotStatus.SUPPORTED || explicitScopeResolved) && (sem == null || sem == SlotStatus.SUPPORTED)) {
                 finalStatus = SlotStatus.SUPPORTED;
             } else {
                 finalStatus = SlotStatus.MISSING;
+                if (!hasVerifiedClaims && sem == SlotStatus.SUPPORTED) {
+                    slotReasons.put(slot.slotId(), "槽位缺少通过校验的有效断言，禁止仅凭语义或 scopeResolved 判为 SUPPORTED。");
+                }
             }
             slot.status(finalStatus);
             slot.note(slotReasons.get(slot.slotId()));
@@ -830,13 +847,146 @@ public class AgenticRagService {
         }
         state.gaps().clear();
         state.gaps().addAll(nextGaps);
+
+        // Persist ONLY verified claims belonging to SUPPORTED/CONFLICT slots (never re-introducing failed draft claims!).
+        state.verifiedClaims().clear();
+        state.evidencePool().values().forEach(EvidenceEntry::clearClaimIds);
+        for (var slot : state.slots()) {
+            if (slot.status() == SlotStatus.SUPPORTED || slot.status() == SlotStatus.CONFLICT) {
+                var verifiedList = perSlotVerified.getOrDefault(slot.slotId(), List.of());
+                for (var vc : verifiedList) {
+                    state.verifiedClaims().add(vc);
+                    for (String eid : vc.validEvidenceIds()) {
+                        var entry = state.evidencePool().get(eid);
+                        if (entry != null) entry.addClaimId(vc.claimId());
+                    }
+                }
+            }
+        }
+
         String finalViewId = EvidenceViewSelector.selectScaView(state, properties).viewId();
         state.lastScaViewId(finalViewId);
         state.lastCoveredSlots(state.coveredSlots());
         return finalViewId;
     }
 
-    private record RewriteOutcome(boolean duplicateOnly, int newPoolEntries, int newMissingSlotLinks) {}
+    private record DeterministicSlotEval(
+            SlotStatus status,
+            String reason,
+            List<VerifiedClaim> verifiedClaims,
+            List<ClaimFailureTrace> failures
+    ) {}
+
+    private DeterministicSlotEval evaluateDeterministicSlot(Slot slot, AgenticState state,
+                                                            Set<String> conflictSlotIds,
+                                                            boolean strictSemanticGate) {
+        var slotClaims = state.claims().stream()
+                .filter(c -> c.slotId().equals(slot.slotId()))
+                .toList();
+        if (slotClaims.isEmpty()) {
+            SlotStatus st = slot.status() == SlotStatus.FAILED ? SlotStatus.FAILED : SlotStatus.MISSING;
+            String reason = slot.status() == SlotStatus.FAILED
+                    ? "该槽位检索异常，未能确认证据。"
+                    : "尚无授权证据支持该槽位。";
+            return new DeterministicSlotEval(st, reason, List.of(), List.of());
+        }
+
+        var verifiedForSlot = new ArrayList<VerifiedClaim>();
+        var failures = new ArrayList<ClaimFailureTrace>();
+        for (var claim : slotClaims) {
+            if (claim.evidenceIds().isEmpty()) {
+                failures.add(new ClaimFailureTrace(claim.claimId(), slot.slotId(), claim.conclusion(), "empty_evidence_ids"));
+                continue;
+            }
+            if (isMarkdownTableHeaderOrSeparator(claim.conclusion())) {
+                failures.add(new ClaimFailureTrace(claim.claimId(), slot.slotId(), claim.conclusion(), "raw_table_header"));
+                continue;
+            }
+            if (strictSemanticGate && !isClaimRelevantToSlot(slot.factQuestion(), claim.conclusion())) {
+                failures.add(new ClaimFailureTrace(claim.claimId(), slot.slotId(), claim.conclusion(), "irrelevant_to_slot"));
+                continue;
+            }
+            var validEvidenceIds = new ArrayList<String>();
+            var authorizedEntries = new ArrayList<EvidenceEntry>();
+            String lastFailure = "unauthorized_or_missing_evidence";
+            for (String eid : claim.evidenceIds()) {
+                var entry = state.evidencePool().get(eid);
+                if (entry == null) {
+                    lastFailure = "unauthorized_evidence:" + eid;
+                    continue;
+                }
+                authorizedEntries.add(entry);
+                var vr = NumericEvidenceVerifier.verify(
+                        claim.conclusion(), entry, state.resolvedQuestion(), slot.factQuestion(), strictSemanticGate);
+                if (vr.supported()) {
+                    if (!validEvidenceIds.contains(eid)) validEvidenceIds.add(eid);
+                } else if (vr.failureReason() != null) {
+                    lastFailure = vr.failureReason();
+                }
+            }
+            if (validEvidenceIds.isEmpty() && authorizedEntries.size() >= 2) {
+                var joint = NumericEvidenceVerifier.verifyAcrossEntries(
+                        claim.conclusion(), authorizedEntries, state.resolvedQuestion(), slot.factQuestion(), strictSemanticGate);
+                if (joint.supported()) {
+                    for (var entry : authorizedEntries) {
+                        if (!validEvidenceIds.contains(entry.evidenceId())) {
+                            validEvidenceIds.add(entry.evidenceId());
+                        }
+                    }
+                } else if (joint.failureReason() != null) {
+                    lastFailure = joint.failureReason();
+                }
+            }
+            if (validEvidenceIds.isEmpty()) {
+                failures.add(new ClaimFailureTrace(claim.claimId(), slot.slotId(), claim.conclusion(), lastFailure));
+            } else {
+                verifiedForSlot.add(new VerifiedClaim(claim.claimId(), slot.slotId(), claim.conclusion(), validEvidenceIds, claim.directEvidence()));
+            }
+        }
+
+        if (verifiedForSlot.isEmpty()) {
+            return new DeterministicSlotEval(SlotStatus.MISSING,
+                    "草稿断言未通过数值/原文证据支撑度或槽位相关性校验。", List.of(), List.copyOf(failures));
+        }
+
+        var groundedAsDrafts = verifiedForSlot.stream().map(VerifiedClaim::toDraftClaim).toList();
+        if (conflictSlotIds.contains(slot.slotId()) || hasDeterministicConflict(groundedAsDrafts)) {
+            return new DeterministicSlotEval(SlotStatus.CONFLICT,
+                    "不同授权来源对该槽位存在冲突表述。", List.copyOf(verifiedForSlot), List.copyOf(failures));
+        }
+        return new DeterministicSlotEval(SlotStatus.SUPPORTED,
+                "已获授权证据支持。", List.copyOf(verifiedForSlot), List.copyOf(failures));
+    }
+
+    private void applyCrossSlotDuplicateGuard(AgenticState state,
+                                              Map<String, SlotStatus> deterministic,
+                                              Map<String, String> slotReasons,
+                                              Map<String, List<VerifiedClaim>> perSlotVerified) {
+        var claimedConclusions = new HashMap<String, Slot>();
+        for (var slot : state.slots()) {
+            if (deterministic.get(slot.slotId()) != SlotStatus.SUPPORTED) continue;
+            var slotVerified = perSlotVerified.getOrDefault(slot.slotId(), List.of());
+            if (slotVerified.size() == 1) {
+                String rawConclusion = slotVerified.getFirst().conclusion();
+                String normConclusion = normalizeQuery(rawConclusion);
+                Slot priorSlot = claimedConclusions.get(normConclusion);
+                if (priorSlot != null && !normalizeQuery(priorSlot.factQuestion()).equals(normalizeQuery(slot.factQuestion()))) {
+                    if (!coversUniqueSlotTerms(slot.factQuestion(), priorSlot.factQuestion(), rawConclusion)) {
+                        deterministic.put(slot.slotId(), SlotStatus.MISSING);
+                        slotReasons.put(slot.slotId(), "草稿断言与其他槽位完全重复，未独立覆盖当前槽位事实。");
+                        state.lastRoundFailures().add(new ClaimFailureTrace(
+                                slotVerified.getFirst().claimId(), slot.slotId(), rawConclusion, "duplicate_cross_slot_claim"));
+                        perSlotVerified.remove(slot.slotId());
+                    }
+                } else if (!normConclusion.isEmpty()) {
+                    claimedConclusions.put(normConclusion, slot);
+                }
+            }
+        }
+    }
+
+    private record RewriteOutcome(boolean duplicateOnly, int newPoolEntries, int newMissingSlotLinks,
+                                  String rewriteReason, List<String> rewriteQueries) {}
 
     private RewriteOutcome runRewrite(AgenticState state, AgenticBudget budget, Boolean bypassCache, boolean online, CancellationToken cancel) {
         var missingGaps = state.gaps().stream()
@@ -844,8 +994,11 @@ public class AgenticRagService {
                 .toList();
         if (missingGaps.isEmpty()) {
             state.terminationReason("no_rewritable_gap");
-            return new RewriteOutcome(true, 0, 0);
+            return new RewriteOutcome(true, 0, 0, "no_rewritable_gap", List.of());
         }
+        String triggerReason = missingGaps.stream()
+                .map(g -> g.slotId() + ":" + g.kind().name().toLowerCase(Locale.ROOT) + "(" + clip(g.reason(), 48) + ")")
+                .collect(Collectors.joining("; "));
 
         var missingFocus = new ArrayList<String>();
         missingFocus.add(state.resolvedQuestion());
@@ -909,13 +1062,14 @@ public class AgenticRagService {
         }
 
         if (rewriteTasks.isEmpty()) {
-            return new RewriteOutcome(true, 0, 0);
+            return new RewriteOutcome(true, 0, 0, triggerReason + " -> duplicate_or_empty_rewrite", List.of());
         }
 
+        var rewriteQueryTexts = rewriteTasks.stream().map(QueryTask::query).toList();
         var batch = executeRetrievalBatch(state, rewriteTasks, budget, bypassCache, online, cancel);
         var merged = mergeBatchIntoPool(state, batch, properties.researchTopK(), cancel);
         mapPooledEvidenceToSlots(state);
-        return new RewriteOutcome(false, merged.newPoolEntries(), merged.newMissingSlotLinks());
+        return new RewriteOutcome(false, merged.newPoolEntries(), merged.newMissingSlotLinks(), triggerReason, rewriteQueryTexts);
     }
 
     private AgenticOutcome runFinalAnswer(AgenticState state, AgenticBudget budget, Boolean enableSemanticVerify,
@@ -925,19 +1079,27 @@ public class AgenticRagService {
         purgeUnauthorizedEvidence(state, cancel);
         verifyDependenciesAuthorized(state, cancel);
 
-        // Distinguish candidate retrieval evidence from evidence actually grounding SUPPORTED/CONFLICT slots.
+        // Consume EXCLUSIVELY verified claims (with their validated authorized evidenceIds) from SCA —
+        // NEVER re-introduce rejected candidate draft claims merely because a slot is SUPPORTED/CONFLICT!
         var groundedSlotIds = state.slots().stream()
                 .filter(s -> s.status() == SlotStatus.SUPPORTED || s.status() == SlotStatus.CONFLICT)
                 .map(Slot::slotId)
                 .collect(Collectors.toSet());
-        var survivingClaims = state.claims().stream()
-                .filter(c -> groundedSlotIds.contains(c.slotId()))
-                .filter(c -> !c.evidenceIds().isEmpty() && c.evidenceIds().stream().allMatch(state.evidencePool()::containsKey))
+        var survivingClaims = state.verifiedClaims().stream()
+                .filter(vc -> groundedSlotIds.contains(vc.slotId()))
+                .map(vc -> {
+                    var authorizedIds = vc.validEvidenceIds().stream()
+                            .filter(state.evidencePool()::containsKey)
+                            .toList();
+                    return new DraftClaim(vc.claimId(), vc.slotId(), vc.conclusion(), authorizedIds, vc.directEvidence());
+                })
+                .filter(c -> !c.evidenceIds().isEmpty())
                 .toList();
 
         var selectedEntries = survivingClaims.isEmpty()
                 ? List.<EvidenceEntry>of()
                 : EvidenceViewSelector.selectAnswerSources(state, survivingClaims, properties);
+        state.finalGenerationEvidence().clear();
         if (groundedSlotIds.isEmpty() || selectedEntries.isEmpty()) {
             // No slot passed SCA grounding (neither SUPPORTED nor CONFLICT): refuse cleanly with zero unrelated citations.
             var gates = new Verification.Gates(GateResult.FAIL, GateResult.SKIPPED, GateResult.SKIPPED, GateResult.SKIPPED);
@@ -967,7 +1129,11 @@ public class AgenticRagService {
             var compressed = ContextWindowCompressor.compress(entry, EvidenceViewSelector.focusQueriesForEntry(state, entry),
                     properties, Math.max(properties.compressionMaxCharsPerEntry(), 1200));
             state.recordCompression(compressed);
-            promptExcerpts.add(compressed.text());
+            String actualExcerpt = compressed.text();
+            promptExcerpts.add(actualExcerpt);
+            // Record the EXACT excerpt text sent into the final answer generator (never uncompressed pre-compression content).
+            state.finalGenerationEvidence().add(new FinalEvidenceTrace(
+                    entry.evidenceId(), hit.docId(), hit.docName(), hit.chunkId(), actualExcerpt));
             idToIndex.put(entry.evidenceId(), idx++);
         }
 
@@ -1021,11 +1187,11 @@ public class AgenticRagService {
                 imageUrls(finalSources, cancel), parsed.invalidCitation() > 0 || parsed.unsupported());
 
         String finalText = verified.answer();
-        String suffixNotice = buildGapNotice(state);
+        String suffixNotice = buildGapNotice(state, finalText);
         if (!suffixNotice.isEmpty()) {
             if (finalText.isEmpty()) {
                 finalText = suffixNotice;
-            } else if (!finalText.contains("未能找到") && !finalText.contains("存在冲突") && !finalText.contains("部分")) {
+            } else {
                 finalText = finalText + "\n" + suffixNotice;
             }
         }
@@ -1034,6 +1200,9 @@ public class AgenticRagService {
         }
 
         Verification verification = adjustVerification(verified.verification(), state, suffixNotice);
+        if (verification.degradeLevel() == DegradeLevel.REFUSED) {
+            state.finalGenerationEvidence().clear();
+        }
         verifySourcesAndDependencies(finalSources, state, cancel);
         double verifyMs = elapsedMs(verifyStart);
         recordStage(progressSink, state, "answer", state.round(), verifyMs + generateMs,
@@ -1328,6 +1497,8 @@ public class AgenticRagService {
         if (revoked.isEmpty()) return;
         revoked.forEach(state.evidencePool()::remove);
         state.claims().removeIf(claim -> claim.evidenceIds().stream().anyMatch(revoked::contains));
+        state.verifiedClaims().removeIf(vc -> vc.validEvidenceIds().stream().anyMatch(revoked::contains));
+        state.finalGenerationEvidence().removeIf(fe -> revoked.contains(fe.evidenceId()));
         for (var slot : state.slots()) {
             slot.removeEvidenceIds(revoked);
             if (slot.evidenceIds().isEmpty() && slot.status() == SlotStatus.SUPPORTED) {
@@ -1390,138 +1561,6 @@ public class AgenticRagService {
         return result.text();
     }
 
-    private static final Pattern NUM_UNIT_PAIR = Pattern.compile(
-            "(\\d+(?:\\.\\d+)?)\\s*(mah|wh|ah|h|min|kg|g|ml|cm|mm|db|w|元|天|工作日|个月|年|%|折|寸|gb|tb|mb)");
-
-    private static boolean isClaimSupportedByEvidence(String claim, EvidenceEntry entry) {
-        if (entry == null || claim == null || claim.isBlank()) return false;
-        String normClaim = normalizeUnitsForGrounding(claim);
-        String normEvidence = normalizeUnitsForGrounding(entry.content());
-
-        // 1. Hard numeric, unit, and same-doc entity-number consistency gate BEFORE any lexical early return!
-        var claimNums = extractNumbers(normClaim);
-        if (!claimNums.isEmpty()) {
-            var evNums = extractNumbers(normEvidence);
-            for (String num : claimNums) {
-                if (!evNums.contains(num) && !isSimpleArithmeticOfEvidence(num, claimNums, evNums)) {
-                    return false;
-                }
-            }
-            if (!areUnitsConsistent(normClaim, normEvidence)) {
-                return false;
-            }
-            if (!areEntityNumbersCoLocated(normClaim, normEvidence, claimNums)) {
-                return false;
-            }
-        }
-
-        // 2. Lexical / n-gram / numeric-anchored grounding check
-        double ngram = AnswerVerifier.supportScore(claim, entry.content());
-        if (ngram >= 0.25) return true;
-        if (RerankClient.termCoverage(claim, entry.content()) >= 0.35) return true;
-        if (AnswerVerifier.supportScore(normClaim, normEvidence) >= 0.25) return true;
-        double normCov = RerankClient.termCoverage(normClaim, normEvidence);
-        if (normCov >= 0.30) return true;
-        return !claimNums.isEmpty() && normCov >= 0.18;
-    }
-
-    private static boolean isSimpleArithmeticOfEvidence(String targetStr, Set<String> claimNums, Set<String> evNums) {
-        double target;
-        try {
-            target = Double.parseDouble(targetStr);
-        } catch (NumberFormatException e) {
-            return false;
-        }
-        var shared = claimNums.stream().filter(evNums::contains).toList();
-        if (shared.size() < 2) return false;
-        for (int i = 0; i < shared.size(); i++) {
-            for (int j = i + 1; j < shared.size(); j++) {
-                try {
-                    double a = Double.parseDouble(shared.get(i));
-                    double b = Double.parseDouble(shared.get(j));
-                    if (Math.abs(Math.abs(a - b) - target) < 1e-6 || Math.abs((a + b) - target) < 1e-6) {
-                        return true;
-                    }
-                } catch (NumberFormatException ignored) {}
-            }
-        }
-        return false;
-    }
-
-    private static boolean areUnitsConsistent(String normClaim, String normEvidence) {
-        var claimPairs = extractNumUnitPairs(normClaim);
-        if (claimPairs.isEmpty()) return true;
-        var evPairs = extractNumUnitPairs(normEvidence);
-        for (var entry : claimPairs.entrySet()) {
-            String num = entry.getKey();
-            var evUnitsForNum = evPairs.get(num);
-            if (evUnitsForNum == null || evUnitsForNum.isEmpty()) continue;
-            for (String claimUnit : entry.getValue()) {
-                if (!evUnitsForNum.contains(claimUnit)) {
-                    return false;
-                }
-            }
-        }
-        return true;
-    }
-
-    private static Map<String, Set<String>> extractNumUnitPairs(String normText) {
-        var map = new HashMap<String, Set<String>>();
-        var m = NUM_UNIT_PAIR.matcher(normText == null ? "" : normText);
-        while (m.find()) {
-            map.computeIfAbsent(m.group(1), k -> new HashSet<>()).add(m.group(2));
-        }
-        return map;
-    }
-
-    private static boolean areEntityNumbersCoLocated(String normClaim, String normEvidence, Set<String> claimNums) {
-        String[] lines = normEvidence.split("\\r?\\n");
-        if (lines.length < 2) return true;
-        // Identify distinct alphanumeric model/SKU/product codes (e.g. k87, bt01, sku-cup03) present in claim & evidence
-        var entityTokens = TextUtils.tokenize(normClaim).stream()
-                .filter(t -> t.matches(".*[a-z].*") && t.matches(".*\\d.*") && t.length() >= 2)
-                .filter(t -> !t.matches("\\d+(?:mah|wh|ah|h|min|kg|g|ml|cm|mm|db|w|gb|tb|mb)"))
-                .distinct()
-                .toList();
-        if (entityTokens.isEmpty()) return true;
-        var evNums = extractNumbers(normEvidence);
-        var directNums = claimNums.stream().filter(evNums::contains).toList();
-        if (directNums.isEmpty()) return true;
-
-        for (String entity : entityTokens) {
-            var entityLineIndices = new ArrayList<Integer>();
-            for (int i = 0; i < lines.length; i++) {
-                if (lines[i].contains(entity)) entityLineIndices.add(i);
-            }
-            if (entityLineIndices.isEmpty()) continue;
-            // Check whether each direct number appears on a line with this entity (or in the same non-sibling sub-block)
-            for (String num : directNums) {
-                boolean coLocated = false;
-                for (int idx : entityLineIndices) {
-                    if (extractNumbers(lines[idx]).contains(num)) {
-                        coLocated = true;
-                        break;
-                    }
-                    // Allow immediately following indented/detail line if it does not introduce a different model/SKU code
-                    if (idx + 1 < lines.length && !containsDifferentEntityCode(lines[idx + 1], entity)
-                            && extractNumbers(lines[idx + 1]).contains(num)) {
-                        coLocated = true;
-                        break;
-                    }
-                }
-                if (!coLocated) return false;
-            }
-        }
-        return true;
-    }
-
-    private static boolean containsDifferentEntityCode(String line, String targetEntity) {
-        return TextUtils.tokenize(line).stream()
-                .filter(t -> t.matches(".*[a-z].*") && t.matches(".*\\d.*") && t.length() >= 2)
-                .filter(t -> !t.matches("\\d+(?:mah|wh|ah|h|min|kg|g|ml|cm|mm|db|w|gb|tb|mb)"))
-                .anyMatch(t -> !t.equals(targetEntity));
-    }
-
     private static boolean isClaimRelevantToSlot(String slotQuestion, String claim) {
         if (claim == null || claim.isBlank()) return false;
         if (slotQuestion == null || slotQuestion.isBlank()) return true;
@@ -1552,24 +1591,7 @@ public class AgenticRagService {
     }
 
     static String normalizeUnitsForGrounding(String text) {
-        if (text == null || text.isBlank()) return "";
-        String s = Normalizer.normalize(text, Normalizer.Form.NFKC).toLowerCase(Locale.ROOT);
-        // Normalize common measurement unit synonyms symmetrically (Chinese <-> Latin abbreviation)
-        s = s.replace("毫安时", " mah ")
-                .replace("毫安", " mah ")
-                .replace("小时", " h ")
-                .replace("分钟", " min ")
-                .replace("公斤", " kg ")
-                .replace("千克", " kg ")
-                .replace("毫升", " ml ")
-                .replace("厘米", " cm ")
-                .replace("毫米", " mm ")
-                .replace("分贝", " db ")
-                .replace("人民币", " 元 ");
-        // Split digits from immediately adjacent Latin letters (e.g. "4000mah" -> "4000 mah", "42db" -> "42 db"),
-        // preserving newline boundaries for multi-item co-location checks.
-        s = s.replaceAll("(\\d)([a-z]+)", "$1 $2");
-        return s.replaceAll("[ \\t]+", " ").strip();
+        return NumericEvidenceVerifier.normalizeUnitsForGrounding(text);
     }
 
     private static Set<String> extractNumbers(String text) {
@@ -1698,11 +1720,21 @@ public class AgenticRagService {
         return new Verification(level, base.gates(), combined);
     }
 
-    private static String buildGapNotice(AgenticState state) {
+    private static String buildGapNotice(AgenticState state, String finalText) {
+        String text = finalText == null ? "" : finalText;
+        String normText = normalizeUnitsForGrounding(text);
         var parts = new ArrayList<String>();
-        var missing = state.slots().stream().filter(s -> s.required() && (s.status() == SlotStatus.MISSING || s.status() == SlotStatus.UNKNOWN)).toList();
-        var conflicts = state.slots().stream().filter(s -> s.status() == SlotStatus.CONFLICT).toList();
-        var failed = state.slots().stream().filter(s -> s.status() == SlotStatus.FAILED).toList();
+        var missing = state.slots().stream()
+                .filter(s -> s.required() && (s.status() == SlotStatus.MISSING || s.status() == SlotStatus.UNKNOWN))
+                .filter(s -> !isSlotAlreadyAddressedInAnswer(s, text, normText))
+                .toList();
+        var conflicts = state.slots().stream()
+                .filter(s -> s.status() == SlotStatus.CONFLICT)
+                .filter(s -> !text.contains("冲突") && !text.contains("不一致"))
+                .toList();
+        var failed = state.slots().stream()
+                .filter(s -> s.status() == SlotStatus.FAILED)
+                .toList();
         if (!missing.isEmpty()) {
             parts.add("以下方面在当前授权文档中未能找到充分依据：" + missing.stream().map(Slot::factQuestion).collect(Collectors.joining("；")) + "。");
         }
@@ -1713,6 +1745,24 @@ public class AgenticRagService {
             parts.add("部分子查询执行异常未能核实：" + failed.stream().map(Slot::factQuestion).collect(Collectors.joining("；")) + "。");
         }
         return String.join(" ", parts);
+    }
+
+    /**
+     * Prevents self-contradictory or duplicate missing-slot notices when the verified answer body
+     * already answered that slot via another verified claim OR already explicitly acknowledged it as unmentioned.
+     */
+    private static boolean isSlotAlreadyAddressedInAnswer(Slot slot, String rawAnswer, String normAnswer) {
+        if (rawAnswer == null || rawAnswer.isBlank()) return false;
+        String normSlot = normalizeUnitsForGrounding(slot.factQuestion());
+        double cov = RerankClient.termCoverage(normSlot, normAnswer);
+        boolean explicitlyAcknowledgedMissing = rawAnswer.contains("未找到") || rawAnswer.contains("未提及")
+                || rawAnswer.contains("无相关依据") || rawAnswer.contains("无法给出");
+        if (explicitlyAcknowledgedMissing && cov >= 0.25) {
+            return true;
+        }
+        // If another verified claim in the final answer already thoroughly covered this slot's key terms with citations,
+        // do NOT append a contradictory "未能找到充分依据" suffix.
+        return cov >= 0.55 && Pattern.compile("\\[\\d+\\]").matcher(rawAnswer).find();
     }
 
     private String buildVerifiedAnswerPrompt(AgenticState state, List<DraftClaim> claims,
@@ -1983,7 +2033,29 @@ public class AgenticRagService {
                 state.evidencePool().size(), message, terminationReason, degraded));
     }
 
-    private static AgenticSummary summary(AgenticState state, AgenticBudget budget) {
+    private static void recordRoundTrace(AgenticState state, int round, String rewriteReason, List<String> rewriteQueries) {
+        var slotTraces = state.slots().stream()
+                .map(s -> new RoundSlotTrace(s.slotId(), s.factQuestion(), s.status().name(), s.note(), List.copyOf(s.evidenceIds())))
+                .toList();
+        var candidateTraces = state.claims().stream()
+                .map(c -> new CandidateClaimTrace(c.claimId(), c.slotId(), c.conclusion(), c.evidenceIds()))
+                .toList();
+        var verifiedTraces = state.verifiedClaims().stream()
+                .map(vc -> new VerifiedClaimTrace(vc.claimId(), vc.slotId(), vc.conclusion(), vc.validEvidenceIds()))
+                .toList();
+        var failureTraces = List.copyOf(state.lastRoundFailures());
+        state.roundTraces().add(new RoundTrace(
+                round,
+                slotTraces,
+                candidateTraces,
+                verifiedTraces,
+                failureTraces,
+                rewriteReason,
+                rewriteQueries == null || rewriteQueries.isEmpty() ? null : rewriteQueries));
+    }
+
+    private AgenticSummary summary(AgenticState state, AgenticBudget budget) {
+        boolean includeTrace = properties.evalTraceEnabled();
         return new AgenticSummary(
                 ChatMode.DEEP.value(),
                 state.round(),
@@ -2006,7 +2078,9 @@ public class AgenticRagService {
                 state.degradeStage(),
                 state.degradeErrorType(),
                 budget.actualPromptTokens() > 0 ? budget.actualPromptTokens() : null,
-                budget.actualCompletionTokens() > 0 ? budget.actualCompletionTokens() : null);
+                budget.actualCompletionTokens() > 0 ? budget.actualCompletionTokens() : null,
+                includeTrace && !state.roundTraces().isEmpty() ? List.copyOf(state.roundTraces()) : null,
+                includeTrace && !state.finalGenerationEvidence().isEmpty() ? List.copyOf(state.finalGenerationEvidence()) : null);
     }
 
     private static boolean isDuplicateOrNearDuplicateQuery(String normCandidate, Set<String> executedQueries) {

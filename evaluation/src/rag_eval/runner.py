@@ -13,6 +13,7 @@ from .adapters.deepeval_adapter import (
     evaluate_agentic_case,
     evaluate_auxiliary_rules,
     evaluate_with_deepeval_live,
+    has_actual_clarification_behavior,
     is_deepeval_installed,
 )
 from .adapters.ragas_adapter import evaluate_with_ragas
@@ -310,7 +311,7 @@ def run_evaluation(
 
     def _collect_judge_input(case: EvalCase, rec: dict[str, Any]) -> None:
         """ALWAYS collect judge inputs even for cached/checkpointed execution records!"""
-        judge_inputs.append({
+        entry: dict[str, Any] = {
             "case_id": case.case_id,
             "dataset_version": case.dataset_version,
             "split": case.split,
@@ -338,7 +339,12 @@ def run_evaluation(
             "degraded_to_basic": bool(rec.get("degraded_to_basic", False)),
             "degrade_reason": rec.get("degrade_reason"),
             "eval_case": case,
-        })
+        }
+        # Preserve the exact distinction between absent generation_contexts (legacy records) and explicit [].
+        if "generation_contexts" in rec and rec["generation_contexts"] is not None:
+            entry["generation_contexts"] = list(rec["generation_contexts"])
+            entry["generation_context_source"] = rec.get("generation_context_source")
+        judge_inputs.append(entry)
 
     for case in cases:
         s_hash = compute_sample_hash(
@@ -467,7 +473,11 @@ def run_evaluation(
             # Avoid duplicate scoring: formal live runs evaluate the 5 business metrics once via DeepEval custom BaseMetric.
             agentic_metrics = [m.to_dict() for m in evaluate_auxiliary_rules(case, ask_res, ask_mode=effective_ask_mode)]
         else:
-            agentic_metrics = [m.to_dict() for m in evaluate_agentic_case(case, ask_res, ask_mode=effective_ask_mode)]
+            agentic_metrics = [
+                m.to_dict() for m in evaluate_agentic_case(
+                    case, ask_res, ask_mode=effective_ask_mode, metric_version=metric_version
+                )
+            ]
         ag_meta = ask_res.get("agentic") or {}
         usage_meta = ask_res.get("usage") or {}
         compact_citations = [
@@ -481,6 +491,28 @@ def run_evaluation(
             "totalSlots": int(ag_meta.get("totalSlots") or 0),
             "coveredSlots": int(ag_meta.get("coveredSlots") or 0),
         }
+        retrieved_contexts = [h.get("snippet", "") for h in (ret_debug.get("finalTop") or [])[:5]]
+        final_gen_ev = ag_meta.get("finalGenerationEvidence") or []
+        ev_level_upper = str(ask_res.get("evidenceLevel") or "").upper()
+        term_reason = str(ag_meta.get("terminationReason") or "")
+        if ev_level_upper == "REFUSED" or term_reason == "clarification_needed":
+            generation_contexts = []
+            generation_evidence_ids = []
+            generation_context_source = "none_refused_or_clarified"
+        elif final_gen_ev:
+            generation_contexts = [str(e.get("content") or "") for e in final_gen_ev if str(e.get("content") or "").strip()]
+            generation_evidence_ids = [str(e.get("evidenceId")) for e in final_gen_ev if e.get("evidenceId")]
+            generation_context_source = "final_generation_evidence"
+        elif any(str(c.get("snippet") or "").strip() for c in compact_citations):
+            generation_contexts = [str(c.get("snippet") or "") for c in compact_citations if str(c.get("snippet") or "").strip()]
+            generation_evidence_ids = [f"{c.get('docId')}:{c.get('chunkId')}" for c in compact_citations if c.get("docId")]
+            generation_context_source = "citations"
+        else:
+            generation_contexts = list(retrieved_contexts)
+            generation_evidence_ids = []
+            generation_context_source = "retrieved_contexts_fallback"
+        answer_text = ask_res.get("answer", "")
+        round_traces = ag_meta.get("roundTraces") or []
         tools_called = list(ask_res.get("toolsCalled") or [])
         if not tools_called:
             if ag_meta.get("retrievalsUsed", 0) > 0:
@@ -507,14 +539,19 @@ def run_evaluation(
             "cache_key": cache_key,
             "from_cache": False,
             "question": case.question,
-            "answer": ask_res.get("answer", ""),
+            "answer": answer_text,
             "evidence_level": ask_res.get("evidenceLevel", ""),
             "citations": compact_citations,
             "citations_count": len(compact_citations),
             "agentic_summary": compact_agentic,
             "clarification_triggered": ag_meta.get("terminationReason") == "clarification_needed",
+            "actual_clarification_behavior": has_actual_clarification_behavior(answer_text),
             "plan_attempts": int(ag_meta.get("planAttempts") or (2 if ag_meta.get("degradedToBasic") else 1)),
-            "retrieved_contexts": [h.get("snippet", "") for h in (ret_debug.get("finalTop") or [])[:5]],
+            "retrieved_contexts": retrieved_contexts,
+            "generation_contexts": generation_contexts,
+            "generation_evidence_ids": generation_evidence_ids,
+            "generation_context_source": generation_context_source,
+            "round_traces": round_traces,
             "reference_answer": case.reference_answer,
             "tools_called": tools_called,
             "expected_tools": case.expected_tools,

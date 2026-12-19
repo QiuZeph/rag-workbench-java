@@ -221,6 +221,16 @@ def write_reports(out_dir: Path, report: dict[str, Any], ks: list[int]) -> dict[
                 f"| {mv.get('runtime_failed_count', 0)} | {mv.get('json_repaired_count', 0)} "
                 f"| {mv.get('cached_count', 0)} | {ms} |"
             )
+        faith_mv = rg["metrics"].get("faithfulness") or {}
+        if faith_mv.get("missing_generation_context_count", 0) > 0:
+            missing_ids = [c.get("case_id", "") for c in (faith_mv.get("missing_generation_context_cases") or [])]
+            lines.append(
+                f"- `faithfulness` 缺少实际生成上下文（未回退检索上下文）：{faith_mv['missing_generation_context_count']} 例（`{', '.join(missing_ids)}`）"
+            )
+        if faith_mv.get("legacy_context_fallback_count", 0) > 0:
+            lines.append(
+                f"- `faithfulness` 历史记录兼容回退（无 `generation_contexts` 字段）：{faith_mv['legacy_context_fallback_count']} 例"
+            )
     elif rg.get("reason"):
         lines.append(f"> {rg['reason']}")
 
