@@ -7,6 +7,7 @@ import com.ragworkbench.contract.*;
 import com.ragworkbench.error.RagException;
 import com.ragworkbench.generate.AnswerVerifier;
 import com.ragworkbench.generate.ChatService;
+import com.ragworkbench.generate.TableEvidenceGuard;
 import com.ragworkbench.generate.agentic.AgenticModels.*;
 import com.ragworkbench.provider.*;
 import com.ragworkbench.provider.LlmCompletionRequest.Message;
@@ -743,9 +744,10 @@ public class AgenticRagService {
                 3. 若多条证据对同一槽位存在实质矛盾，放入 gaps（kind="conflict"）并同时保留引用双方证据的断言。
                 4. 当某槽位涉及不同规则、政策、版本或适用条件对比/冲突，且 evidence 中同时包含各方原始文档与汇总/适用范围说明时，必须在断言的 evidenceIds 中同时绑定各方原始文档的短编号（及汇总说明，如有），不得仅绑定单一汇总说明。
                 5. 若用户针对自身具体情况/单笔订单发问（例如“我这笔订单/我买的商品能不能…”），而证据显示不同前提条件（如发货状态、订单类型、会员等级、活动参与情况等）对应截然不同的结论且用户未提供该关键前提，可放入 gaps（kind="need_clarification"）作为候选澄清提示，同时提供面向用户的 clarificationQuestion 与 missingParams；若证据已覆盖通用规则或各适用分支，仍应保留对应 claims 交由后续审查终审。
-                6. 证据中的表格数据必须提炼为“字段名=值”的自然语言事实断言，不得直接照搬原始表头行。
-                7. 输出精简去重：每个槽位仅输出 1 条核心简洁断言（存在实质冲突或需分别列示双方依据时除外），禁止对同一槽位反复同义改写或在多槽位间照搬重复断言；每条 conclusion 保持简明扼要（1-2句关键事实），gaps 仅记录缺证/冲突/待澄清项且 reason<=40字。
-                8. 严格返回 JSON：{
+                6. 证据中的表格数据（kind=table）仅代表检索到的局部表格片段，不证明覆盖全表；须提炼为“字段名=值”的自然语言事实并限定在检索片段范围内，不得直接照搬原始表头行，严禁基于局部表格片段断言全表极值或全局排名。
+                7. 涉及乘法/比例或上下限（封顶/最低/门槛）计算时，须明确写出操作数与算式，并将中间计算值与受上下限约束后的实际结果分开表述；若缺少计算必需的关键用户条件，不要猜测数值，放入 gaps（kind="need_clarification"）向用户澄清。
+                8. 输出精简去重：每个槽位仅输出 1 条核心简洁断言（存在实质冲突或需分别列示双方依据时除外），禁止对同一槽位反复同义改写或在多槽位间照搬重复断言；每条 conclusion 保持简明扼要（1-2句关键事实），gaps 仅记录缺证/冲突/待澄清项且 reason<=40字。
+                9. 严格返回 JSON：{
                   "claims": [{"claimId":"c1","slotId":"s1","conclusion":"...","evidenceIds":["E1"],"directEvidence":true}],
                   "gaps": [{"slotId":"s2","reason":"...","kind":"missing|conflict|need_clarification","hint":"...","clarificationQuestion":"","missingParams":[]}]
                 }""";
@@ -846,12 +848,14 @@ public class AgenticRagService {
                         "evidenceId", shortId,
                         "docId", e.hit().docId(),
                         "docName", e.hit().docName(),
+                        "kind", e.hit().kind().value(),
                         "content", compressed.text());
             }
             return Map.<String, Object>of(
                     "evidenceId", shortId,
                     "docId", e.hit().docId(),
                     "docName", e.hit().docName(),
+                    "kind", e.hit().kind().value(),
                     "docVersion", Objects.requireNonNullElse(e.hit().docVersion(), 1),
                     "headingPath", e.hit().headingPath(),
                     "slotIds", List.copyOf(e.slotIds()),
@@ -1551,12 +1555,14 @@ public class AgenticRagService {
                         "evidenceId", shortId,
                         "docId", e.hit().docId(),
                         "docName", e.hit().docName(),
+                        "kind", e.hit().kind().value(),
                         "content", compressed.text());
             }
             return Map.<String, Object>of(
                     "evidenceId", shortId,
                     "docId", e.hit().docId(),
                     "docName", e.hit().docName(),
+                    "kind", e.hit().kind().value(),
                     "slotIds", List.copyOf(e.slotIds()),
                     "claimIds", List.copyOf(e.claimIds()),
                     "content", compressed.text());
@@ -1625,6 +1631,14 @@ public class AgenticRagService {
                 if (entry == null) {
                     lastFailure = "unauthorized_evidence:" + eid;
                     continue;
+                }
+                if (entry.hit() != null && entry.hit().kind() == ChunkKind.TABLE) {
+                    var tableHeaders = TableEvidenceGuard.extractTableHeaders(List.of(entry.hit()));
+                    if (TableEvidenceGuard.isGlobalTableExtremumAssertion(claim.conclusion(), tableHeaders)
+                            || TableEvidenceGuard.isAllGlobalTableExtremumQuery(slot.factQuestion(), tableHeaders)) {
+                        lastFailure = "partial_table_global_extremum_unsupported";
+                        continue;
+                    }
                 }
                 authorizedEntries.add(entry);
                 var vr = NumericEvidenceVerifier.verify(
@@ -1878,6 +1892,17 @@ public class AgenticRagService {
                         "缺少可用证据且存在待澄清前提，已返回澄清请求", "clarification_needed");
                 return buildClarificationOutcome(state, budget, startNanos);
             }
+            if (hasPartialTableGlobalExtremumGap(state)) {
+                var gates = new Verification.Gates(GateResult.PASS, GateResult.FAIL, GateResult.SKIPPED, GateResult.SKIPPED);
+                var verification = new Verification(DegradeLevel.PARTIAL_UNVERIFIED, gates,
+                        TableEvidenceGuard.FULL_TABLE_STATS_REQUIRED);
+                recordStage(progressSink, state, "answer", state.round(), elapsedMs(genStart),
+                        "局部表格片段无法确认全表极值或排名，已返回全量统计说明", state.terminationReason());
+                return new AgenticOutcome(false, null, state.route(), List.copyOf(state.termHits()),
+                        EvidenceLevel.WEAK, state.relaxPass(), state.bm25Count(), state.vectorCount(), state.hydeCount(),
+                        List.of(), TableEvidenceGuard.FULL_TABLE_STATS_REQUIRED, List.of(), verification, summary(state, budget),
+                        new ChatEvent.TimingsMs(retrieveTotalMs, 0, elapsedMs(genStart), elapsedMs(startNanos)));
+            }
             // No slot passed SCA grounding (neither SUPPORTED nor CONFLICT): refuse cleanly with zero unrelated citations.
             var gates = new Verification.Gates(GateResult.FAIL, GateResult.SKIPPED, GateResult.SKIPPED, GateResult.SKIPPED);
             String notice = state.failedSlots() > 0
@@ -1968,7 +1993,15 @@ public class AgenticRagService {
         // Final pre-emission ACL/version verification.
         verifySourcesAndDependencies(finalSources, state, cancel);
 
+        var finalTableHeaders = TableEvidenceGuard.extractTableHeaders(finalSources);
         var bound = ClaimCitationBinder.bindForEmission(rawAnswer, claimTable, finalSources.size());
+        if (bound.mode() != ClaimCitationBinder.Mode.UNBOUND
+                && !TableEvidenceGuard.isAllGlobalTableExtremumQuery(state.resolvedQuestion(), finalTableHeaders)
+                && bound.sentences().stream().anyMatch(s -> TableEvidenceGuard.citesTable(s, finalSources)
+                && TableEvidenceGuard.isGlobalTableExtremumAssertion(s.text(), finalTableHeaders))) {
+            // Fall back to verified claims (which already passed SCA) when the final answer embellished a row fact into a global extremum.
+            bound = ClaimCitationBinder.bindForEmission("", claimTable, finalSources.size());
+        }
         var sentences = bound.sentences();
 
         boolean runG4 = enableSemanticVerify != null ? enableSemanticVerify : ragProperties.semanticVerify();
@@ -1976,37 +2009,68 @@ public class AgenticRagService {
                 ? ChatService.semanticVerify(sentences, finalSources, gateway, cancel)
                 : new ChatService.SemanticResult(sentences, GateResult.SKIPPED);
 
-        var level = verifier.evidenceLevel(finalSources, ragProperties.evidence());
+        var partialTableGapSlots = partialTableGlobalExtremumGapSlots(state);
+        var clarificationSlotIds = state.gaps().stream()
+                .filter(g -> g.kind() == GapKind.NEED_CLARIFICATION)
+                .map(SlotGap::slotId)
+                .collect(Collectors.toSet());
+        boolean droppedGlobalTableInMixedSlot = state.lastRoundFailures().stream()
+                .filter(f -> "partial_table_global_extremum_unsupported".equals(f.reason()))
+                .anyMatch(f -> !clarificationSlotIds.contains(f.slotId()))
+                && TableEvidenceGuard.hasAnyGlobalTableExtremumClause(state.resolvedQuestion())
+                && !TableEvidenceGuard.isAllGlobalTableExtremumQuery(state.resolvedQuestion());
+        boolean activePartialTableGlobalGap = !partialTableGapSlots.isEmpty() || droppedGlobalTableInMixedSlot;
+
+        var tableGuard = TableEvidenceGuard.apply(state.resolvedQuestion(), semantic.sentences(), finalSources);
+        if (activePartialTableGlobalGap && !tableGuard.fullStatsRequired()) {
+            tableGuard = tableGuard.withFullStatsRequired(true);
+        }
+        var emittedSources = tableGuard.sources();
+        if (tableGuard.blockedAny()) {
+            var compactedEvidence = new ArrayList<FinalEvidenceTrace>(tableGuard.keptOriginalSourceIndices().size());
+            for (int oldIdx : tableGuard.keptOriginalSourceIndices()) {
+                if (oldIdx >= 1 && oldIdx <= state.finalGenerationEvidence().size()) {
+                    compactedEvidence.add(state.finalGenerationEvidence().get(oldIdx - 1));
+                }
+            }
+            state.finalGenerationEvidence().clear();
+            state.finalGenerationEvidence().addAll(compactedEvidence);
+        }
+
+        var level = verifier.evidenceLevel(emittedSources.isEmpty() ? finalSources : emittedSources, ragProperties.evidence());
         if (level == EvidenceLevel.REFUSED) {
             // Deep mode already verified explicit claim grounding on authorized sources; keep WEAK rather than falsely refusing verified claims.
             level = EvidenceLevel.WEAK;
         }
-        var verified = AnswerVerifier.verifyAnswer(semantic.sentences(), finalSources, level, semantic.gate(),
-                imageUrls(finalSources, cancel), bound.hasIssues());
+        var verified = AnswerVerifier.verifyAnswer(tableGuard.sentences(), emittedSources, level, semantic.gate(),
+                imageUrls(emittedSources, cancel), bound.hasIssues() || tableGuard.blockedAny());
 
         String finalText = verified.answer();
-        String suffixNotice = buildGapNotice(state, finalText, survivingClaims);
+        String suffixNotice = buildGapNotice(state, finalText, survivingClaims, partialTableGapSlots);
         if (!suffixNotice.isEmpty()) {
-            if (finalText.isEmpty()) {
-                finalText = suffixNotice;
-            } else {
-                finalText = finalText + "\n" + suffixNotice;
-            }
+            finalText = TableEvidenceGuard.appendSuffix(finalText, suffixNotice);
+        }
+        String tableSuffix = TableEvidenceGuard.suffixForAnswer(finalText, tableGuard);
+        if (!tableSuffix.isEmpty()) {
+            finalText = TableEvidenceGuard.appendSuffix(finalText, tableSuffix);
         }
         if (finalText.isEmpty()) {
             finalText = "这项结论未能核实。";
         }
 
         Verification verification = adjustVerification(verified.verification(), state, suffixNotice);
-        if (verification.degradeLevel() == DegradeLevel.REFUSED) {
+        verification = TableEvidenceGuard.adjustVerification(verification, tableGuard);
+        if (verification.degradeLevel() == DegradeLevel.REFUSED || emittedSources.isEmpty()) {
             state.finalGenerationEvidence().clear();
-            if (state.clarificationNeeded() && state.clarificationInfo() != null) {
+            if (verification.degradeLevel() == DegradeLevel.REFUSED
+                    && state.clarificationNeeded() && state.clarificationInfo() != null) {
                 state.setClarification(state.clarificationInfo().withPartialAnswerProvided(false));
             }
         }
-        verifySourcesAndDependencies(finalSources, state, cancel);
+        verifySourcesAndDependencies(emittedSources, state, cancel);
         if (properties.evalTraceEnabled() && !state.roundTraces().isEmpty()
                 && bound.mode() == ClaimCitationBinder.Mode.CLAIM_TAGGED
+                && !tableGuard.blockedAny()
                 && semantic.sentences().equals(sentences) && !state.finalGenerationEvidence().isEmpty()) {
             // Source co-occurrence alone cannot distinguish two different facts in one chunk.
             var traces = state.roundTraces();
@@ -2025,7 +2089,7 @@ public class AgenticRagService {
 
         return new AgenticOutcome(false, null, state.route(), List.copyOf(state.termHits()),
                 level, state.relaxPass(), state.bm25Count(), state.vectorCount(), state.hydeCount(),
-                finalSources, finalText, verified.items(), verification, summary(state, budget),
+                emittedSources, finalText, verified.items(), verification, summary(state, budget),
                 new ChatEvent.TimingsMs(retrieveTotalMs, generateMs, verifyMs, elapsedMs(startNanos)));
     }
 
@@ -2563,6 +2627,65 @@ public class AgenticRagService {
     }
 
     /**
+     * Identifies currently unresolved (non-clarification) slots that remain unanswerable because a global
+     * extremum/ranking request is only backed by partial {@link ChunkKind#TABLE} slices.
+     *
+     * <p>Never triggers on supported/conflict slots, clarification slots, or stale failures from earlier rounds
+     * that were superseded in later SCA evaluations.
+     */
+    private static Set<String> partialTableGlobalExtremumGapSlots(AgenticState state) {
+        boolean hasTableInPool = state.evidencePool().values().stream()
+                .anyMatch(e -> e.hit() != null && e.hit().kind() == ChunkKind.TABLE);
+        var poolTableHeaders = TableEvidenceGuard.extractTableHeaders(
+                state.evidencePool().values().stream().map(EvidenceEntry::hit).toList());
+        var clarificationSlotIds = state.gaps().stream()
+                .filter(g -> g.kind() == GapKind.NEED_CLARIFICATION)
+                .map(SlotGap::slotId)
+                .collect(Collectors.toSet());
+        var lastPartialTableFailureSlots = state.lastRoundFailures().stream()
+                .filter(f -> "partial_table_global_extremum_unsupported".equals(f.reason()))
+                .map(ClaimFailureTrace::slotId)
+                .collect(Collectors.toSet());
+
+        var result = new LinkedHashSet<String>();
+        for (var slot : state.slots()) {
+            if (slot.status() != SlotStatus.MISSING && slot.status() != SlotStatus.UNKNOWN) {
+                continue;
+            }
+            if (clarificationSlotIds.contains(slot.slotId())) {
+                continue;
+            }
+            var slotHits = slot.evidenceIds().stream()
+                    .map(state.evidencePool()::get)
+                    .filter(Objects::nonNull)
+                    .map(EvidenceEntry::hit)
+                    .filter(Objects::nonNull)
+                    .toList();
+            boolean slotHasTable = TableEvidenceGuard.hasTableHit(slotHits);
+            var headers = slotHasTable ? TableEvidenceGuard.extractTableHeaders(slotHits) : poolTableHeaders;
+            boolean slotAsksGlobal = TableEvidenceGuard.hasAnyGlobalTableExtremumClause(slot.factQuestion(), headers);
+            boolean queryAsksGlobal = TableEvidenceGuard.hasAnyGlobalTableExtremumClause(state.resolvedQuestion(), headers);
+            if (lastPartialTableFailureSlots.contains(slot.slotId()) && (slotAsksGlobal || queryAsksGlobal)) {
+                result.add(slot.slotId());
+                continue;
+            }
+            if ((slotHasTable || (slot.evidenceIds().isEmpty() && hasTableInPool))
+                    && (slotAsksGlobal || (state.slots().size() == 1 && queryAsksGlobal))) {
+                result.add(slot.slotId());
+            }
+        }
+        return result;
+    }
+
+    /**
+     * Returns true when at least one currently unresolved (non-clarification) slot has an active
+     * partial-table global extremum/ranking gap.
+     */
+    private static boolean hasPartialTableGlobalExtremumGap(AgenticState state) {
+        return !partialTableGlobalExtremumGapSlots(state).isEmpty();
+    }
+
+    /**
      * Returns true ONLY when at least one SUPPORTED or CONFLICT slot has an actual surviving VerifiedClaim
      * bound to an authorized entry still present in the evidence pool (never treating an empty CONFLICT as answerable).
      */
@@ -2728,7 +2851,8 @@ public class AgenticRagService {
         return new Verification(level, base.gates(), combined);
     }
 
-    private static String buildGapNotice(AgenticState state, String finalText, List<DraftClaim> survivingClaims) {
+    private static String buildGapNotice(AgenticState state, String finalText, List<DraftClaim> survivingClaims,
+                                         Set<String> partialTableGapSlots) {
         String text = finalText == null ? "" : finalText;
         String normText = normalizeUnitsForGrounding(text);
         var parts = new ArrayList<String>();
@@ -2742,6 +2866,7 @@ public class AgenticRagService {
         var missing = state.slots().stream()
                 .filter(s -> s.required() && (s.status() == SlotStatus.MISSING || s.status() == SlotStatus.UNKNOWN))
                 .filter(s -> !clarificationSlotIds.contains(s.slotId()))
+                .filter(s -> partialTableGapSlots == null || !partialTableGapSlots.contains(s.slotId()))
                 .filter(s -> !isSlotAlreadyAddressedInAnswer(s, text, normText))
                 .toList();
         var conflicts = state.slots().stream()
@@ -2819,8 +2944,9 @@ public class AgenticRagService {
             var hit = sources.get(i);
             distinctDocs.add(hit.docId());
             String body = i < promptExcerpts.size() ? promptExcerpts.get(i) : hit.snippet();
+            String kindNote = hit.kind() == ChunkKind.TABLE ? "（局部表格片段，非全表）" : "";
             sb.append("[").append(i + 1).append("] 《").append(hit.docName()).append("》v")
-                    .append(Objects.requireNonNullElse(hit.docVersion(), 1)).append("\n")
+                    .append(Objects.requireNonNullElse(hit.docVersion(), 1)).append(kindNote).append("\n")
                     .append(body).append("\n\n");
         }
         boolean hasConflictOrMultiDoc = distinctDocs.size() >= 2

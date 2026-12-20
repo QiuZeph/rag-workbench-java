@@ -80,8 +80,21 @@ public final class NumericEvidenceVerifier {
     private static final Pattern VERSION_TAG_PATTERN = Pattern.compile("^v\\d+(?:\\.\\d+)*$");
     private static final Pattern NUM_UNIT_PAIR = Pattern.compile(
             "(\\d+(?:\\.\\d+)?)\\s*(mah|wh|ah|h|min|kg|g|ml|cm|mm|db|w|元|天|工作日|个月|年|%|折|寸|gb|tb|mb)");
-    private static final Pattern EXPLICIT_FORMULA_PATTERN = Pattern.compile(
-            "(\\d+(?:\\.\\d+)?)\\s*(%|元|天|小时|h|个月|年|kg|g|ml|cm|mm|mah)?\\s*([+\\-*/×÷]|乘以?|除以?|加上?|减去?|按)\\s*(\\d+(?:\\.\\d+)?)\\s*(%|元|天|小时|h|个月|年|kg|g|ml|cm|mm|mah)?\\s*(?:计算|折合|得出|等于|为|是|=)\\s*(\\d+(?:\\.\\d+)?)");
+    private static final String EQ_UNIT = "(?:%|元|天|工作日|小时|h|min|个月|年|kg|g|ml|cm|mm|mah|wh|ah|gb|tb|mb|db|w)";
+    private static final String EQ_OP = "(?:[+\\-\\u2212*/×÷]|乘以?|除以?|加上?|减去?|按)";
+    private static final Pattern EXPLICIT_EQUATION_PATTERN = Pattern.compile(
+            "(?<![\\d)])"
+                    + "((?:[-\\u2212]\\s*)?\\d+(?:\\.\\d+)?\\s*" + EQ_UNIT + "?"
+                    + "(?:\\s*" + EQ_OP + "\\s*(?:\\(\\s*[-\\u2212]?\\s*\\d+(?:\\.\\d+)?\\s*" + EQ_UNIT + "?\\s*\\)|[-\\u2212]?\\s*\\d+(?:\\.\\d+)?\\s*" + EQ_UNIT + "?))+)"
+                    + "\\s*(?:((?:计算|折合|得出|得到)(?:结果)?(?:为|是|等于|=)?|等于|=)|(为|是))"
+                    + "\\s*([-\\u2212])?\\s*(\\d+(?:\\.\\d+)?)\\s*(" + EQ_UNIT + ")?");
+    private static final Pattern EQ_FIRST_TERM = Pattern.compile(
+            "^\\s*([-\\u2212])?\\s*(\\d+(?:\\.\\d+)?)\\s*(" + EQ_UNIT + ")?");
+    private static final Pattern EQ_NEXT_TERM = Pattern.compile(
+            "\\s*(" + EQ_OP + ")\\s*(?:\\(\\s*([-\\u2212])?\\s*(\\d+(?:\\.\\d+)?)\\s*(" + EQ_UNIT + ")?\\s*\\)|([-\\u2212])?\\s*(\\d+(?:\\.\\d+)?)\\s*(" + EQ_UNIT + ")?)");
+    private static final Pattern EQUATION_SUBCLAUSE_SPLIT = Pattern.compile("[，,、；;。！!？?\\n]+");
+    private static final Pattern TRAILING_RANGE_PATTERN = Pattern.compile("^\\s*(?:~|至|到)\\s*\\d.*");
+    private static final List<String> RANGE_PREFIX_CUES = List.of("第", "范围", "区间");
     private static final Pattern MARKDOWN_HEADING_PATTERN = Pattern.compile("^#{1,6}\\s+.*$");
     private static final Pattern LIST_ITEM_PATTERN = Pattern.compile("^[-*•+]\\s+.*$");
     // Strip structural ordinals ("### 2. ", "1. ", "2、", "(3)") before fact-number extraction so numbering never leaks as facts.
@@ -90,7 +103,7 @@ public final class NumericEvidenceVerifier {
     private static final Pattern CLAUSE_SPLIT_PATTERN = Pattern.compile("[；;。\\n]+");
     private static final Pattern SUB_CLAUSE_SPLIT_PATTERN = Pattern.compile("[，,]+");
 
-    private static final List<String> DIFF_CUES = List.of("价差", "差额", "便宜", "优惠", "节省", "少付", "少花", "相减", "减去", "差价");
+    private static final List<String> DIFF_CUES = List.of("价差", "差额", "便宜", "优惠", "节省", "少付", "少花", "差价");
     private static final List<String> SUM_CUES = List.of("合计", "总计", "共计", "总共", "相加", "之和", "总和", "共需");
     private static final List<String> PERCENT_CUES = List.of("按", "比例", "折合", "计算", "乘", "×", "*", "折");
     private static final Set<String> GENERIC_HEADING_WORDS = Set.of(
@@ -207,13 +220,10 @@ public final class NumericEvidenceVerifier {
                 return VerificationResult.fail(globalError);
             }
 
-            // A sourced number can still be the wrong result of an explicit equation.
-            Matcher equation = EXPLICIT_FORMULA_PATTERN.matcher(normClaim);
-            while (equation.find()) {
-                if (!equation.group().contains("=")) continue;
-                if (!matchesOperation(equation.group(1), equation.group(2), equation.group(3),
-                        equation.group(4), equation.group(5), Double.parseDouble(equation.group(6)))) {
-                    return VerificationResult.fail("invalid_equation:" + equation.group(6));
+            // A sourced number can still be the wrong result of an explicit equation (=, 等于, 计算为, 得出, etc.).
+            for (ParsedEquation eq : extractExplicitEquations(normClaim)) {
+                if (!eq.validMath()) {
+                    return VerificationResult.fail("invalid_equation:" + eq.rhsRaw());
                 }
             }
 
@@ -520,8 +530,9 @@ public final class NumericEvidenceVerifier {
                 if (!m.hasThresholdCue() && bound.stream().allMatch(NumericMention::hasThresholdCue)) {
                     Set<String> operands = new HashSet<>(scopeNums);
                     operands.addAll(ctx.eligibleUserNums());
-                    if (isValidDerivation(v, derivationText, derivationNums, operands)
-                            || (altDerivationText != null && isValidDerivation(v, altDerivationText, altDerivationNums, operands))) {
+                    boolean neg = isUnaryNegativeResultMention(m);
+                    if (isValidDerivation(v, neg, derivationText, derivationNums, operands)
+                            || (altDerivationText != null && isValidDerivation(v, neg, altDerivationText, altDerivationNums, operands))) {
                         return null;
                     }
                 }
@@ -572,8 +583,9 @@ public final class NumericEvidenceVerifier {
         if (ctx.echoesEligibleUserNumber(m)) return null;
         Set<String> operands = new HashSet<>(scopeNums);
         operands.addAll(ctx.eligibleUserNums());
-        if (isValidDerivation(v, derivationText, derivationNums, operands)
-                || (altDerivationText != null && isValidDerivation(v, altDerivationText, altDerivationNums, operands))) {
+        boolean neg = isUnaryNegativeResultMention(m);
+        if (isValidDerivation(v, neg, derivationText, derivationNums, operands)
+                || (altDerivationText != null && isValidDerivation(v, neg, altDerivationText, altDerivationNums, operands))) {
             return null;
         }
         String otherUnit = ctx.userUnitsWithOtherDimension(m);
@@ -662,30 +674,35 @@ public final class NumericEvidenceVerifier {
      * Prohibits arbitrary combinations of unrelated numbers.
      */
     static boolean isValidDerivation(String targetStr, String normClaim, Set<String> claimFactNums, Set<String> allowedOperands) {
+        return isValidDerivation(targetStr, false, normClaim, claimFactNums, allowedOperands);
+    }
+
+    static boolean isValidDerivation(String targetStr, boolean negativeMention, String normClaim,
+                                     Set<String> claimFactNums, Set<String> allowedOperands) {
         double target;
         try {
             target = Double.parseDouble(targetStr);
         } catch (NumberFormatException e) {
             return false;
         }
+        double signedTarget = negativeMention ? -target : target;
 
-        // Path A: Explicit arithmetic expression in the claim (e.g. "129 - 109 = 20", "80元按5%计算为4元", "80 * 5% = 4")
-        Matcher fm = EXPLICIT_FORMULA_PATTERN.matcher(normClaim);
-        while (fm.find()) {
-            String leftStr = fm.group(1);
-            String leftUnit = fm.group(2) == null ? "" : fm.group(2);
-            String op = fm.group(3);
-            String rightStr = fm.group(4);
-            String rightUnit = fm.group(5) == null ? "" : fm.group(5);
-            String resStr = fm.group(6);
-            if (!numbersEqual(resStr, target)) continue;
-            if (!allowedOperands.contains(leftStr) || !allowedOperands.contains(rightStr)) continue;
-            if (matchesOperation(leftStr, leftUnit, op, rightStr, rightUnit, target)) {
+        // Path A: Explicit directed arithmetic expression in the claim (e.g. "129 - 109 = 20", "40 - 60 = -20",
+        // "80元按5%计算为4元", "40×4=160"). Subtraction is strictly directed (NEVER absolute value).
+        for (ParsedEquation eq : extractExplicitEquations(normClaim)) {
+            if (!eq.validMath()) continue;
+            if (eq.rhsNegative() != negativeMention) continue;
+            if (Math.abs(eq.rhsValue() - signedTarget) >= 1e-6) continue;
+            if (!eq.operandNumbers().isEmpty() && allowedOperands.containsAll(eq.operandNumbers())) {
                 return true;
             }
         }
 
-        // Path B: Bounded semantic derivation with explicit operation cue AND both operands cited in the SAME claim.
+        // Path B: Natural-language symmetric price/value difference, sum, or percentage derivation
+        // with explicit operation cue AND both operands cited in the SAME claim.
+        if (negativeMention) {
+            return false;
+        }
         boolean hasDiffCue = DIFF_CUES.stream().anyMatch(normClaim::contains);
         boolean hasSumCue = SUM_CUES.stream().anyMatch(normClaim::contains);
         boolean hasPercentCue = PERCENT_CUES.stream().anyMatch(normClaim::contains) && normClaim.contains("%");
@@ -731,40 +748,236 @@ public final class NumericEvidenceVerifier {
         return false;
     }
 
-    private static boolean matchesOperation(String leftStr, String leftUnit, String op,
-                                            String rightStr, String rightUnit, double target) {
-        double a, b;
+    private record EqOperand(double value, String absStr, String unit) {}
+
+    private record ParsedEquation(
+            List<String> operandNumbers,
+            double lhsValue,
+            double rhsValue,
+            String rhsRaw,
+            boolean rhsNegative,
+            boolean validMath
+    ) {}
+
+    private static boolean isUnaryNegativeResultMention(NumericMention m) {
+        if (m == null || m.left() == null) return false;
+        String left = m.left().strip();
+        if (!left.endsWith("-") && !left.endsWith("\u2212")) return false;
+        String before = left.substring(0, left.length() - 1).strip();
+        return before.isEmpty() || before.endsWith("=") || before.endsWith("等于")
+                || before.endsWith("为") || before.endsWith("是") || before.endsWith("得出")
+                || before.endsWith("得到") || before.endsWith("折合") || before.endsWith("(")
+                || before.endsWith(":") || before.endsWith("：");
+    }
+
+    private static List<ParsedEquation> extractExplicitEquations(String normText) {
+        if (normText == null || normText.isBlank()) return List.of();
+        String cleaned = HEADING_ORDINAL_PREFIX.matcher(normText).replaceAll("$1");
+        cleaned = LIST_ORDINAL_PREFIX.matcher(cleaned).replaceAll("");
+        cleaned = maskMatchesWithSpaces(cleaned, ENTITY_CODE_PATTERN);
+        List<ParsedEquation> results = new ArrayList<>();
+        for (String sub : EQUATION_SUBCLAUSE_SPLIT.split(cleaned)) {
+            if (sub.isBlank()) continue;
+            String masked = maskTemporalSpans(sub);
+            Matcher m = EXPLICIT_EQUATION_PATTERN.matcher(masked);
+            int searchFrom = 0;
+            while (searchFrom < masked.length() && m.find(searchFrom)) {
+                String lhsText = m.group(1);
+                boolean strictConnector = m.group(2) != null;
+                boolean rhsNegative = m.group(4) != null;
+                String rhsAbs = m.group(5);
+                String rhsUnit = m.group(6) == null ? "" : m.group(6);
+                String tailAfterRhs = masked.substring(m.end());
+                // Skip when RHS itself starts a numeric range (e.g., "= 24-72小时" or "等于 10~20").
+                boolean rhsIsRange = TRAILING_RANGE_PATTERN.matcher(tailAfterRhs).matches()
+                        || (rhsUnit.isEmpty() && tailAfterRhs.startsWith("-") && tailAfterRhs.length() > 1
+                        && Character.isDigit(tailAfterRhs.charAt(1)));
+                if (!rhsIsRange) {
+                    ParsedEquation eq = parseEquationCandidate(
+                            masked, m.start(), lhsText, strictConnector, rhsNegative, rhsAbs, rhsUnit);
+                    if (eq != null) {
+                        results.add(eq);
+                    }
+                }
+                searchFrom = m.end();
+            }
+        }
+        return results;
+    }
+
+    private static ParsedEquation parseEquationCandidate(String sub, int matchStart, String lhsText,
+                                                         boolean strictConnector, boolean rhsNegative,
+                                                         String rhsAbs, String rhsUnit) {
+        Matcher first = EQ_FIRST_TERM.matcher(lhsText);
+        if (!first.find()) return null;
+        List<EqOperand> operands = new ArrayList<>();
+        List<String> ops = new ArrayList<>();
         try {
-            a = Double.parseDouble(leftStr);
-            b = Double.parseDouble(rightStr);
+            double v0 = Double.parseDouble(first.group(2));
+            if (first.group(1) != null) v0 = -v0;
+            operands.add(new EqOperand(v0, first.group(2), first.group(3) == null ? "" : first.group(3)));
+
+            int pos = first.end();
+            Matcher next = EQ_NEXT_TERM.matcher(lhsText);
+            while (pos < lhsText.length()) {
+                next.region(pos, lhsText.length());
+                if (!next.lookingAt()) return null;
+                String op = next.group(1);
+                boolean parenForm = next.group(3) != null;
+                boolean neg = parenForm ? next.group(2) != null : next.group(5) != null;
+                String numStr = parenForm ? next.group(3) : next.group(6);
+                String unit = parenForm
+                        ? (next.group(4) == null ? "" : next.group(4))
+                        : (next.group(7) == null ? "" : next.group(7));
+                double v = Double.parseDouble(numStr);
+                if (neg) v = -v;
+                ops.add(op);
+                operands.add(new EqOperand(v, numStr, unit));
+                pos = next.end();
+            }
         } catch (NumberFormatException e) {
-            return false;
+            return null;
         }
-        boolean leftPct = "%".equals(leftUnit);
-        boolean rightPct = "%".equals(rightUnit);
-        if (op.startsWith("+") || op.startsWith("加")) {
-            return Math.abs((a + b) - target) < 1e-6;
+        if (ops.isEmpty()) return null;
+
+        // Bare copula ("为"/"是") never parses bare "-" or "/" to avoid misparsing ranges or ratios (e.g. "3-5天为100元").
+        if (!strictConnector) {
+            for (String op : ops) {
+                if ("-".equals(op) || "\u2212".equals(op) || "/".equals(op)) {
+                    return null;
+                }
+            }
         }
-        if (op.startsWith("-") || op.startsWith("减")) {
-            return Math.abs((a - b) - target) < 1e-6 || Math.abs(Math.abs(a - b) - target) < 1e-6;
+
+        // Guard against numeric ranges written with tight bare hyphen (e.g. "第1-3天=100元", "1-3天=100元", "范围10-20=15").
+        if (ops.size() == 1 && ("-".equals(ops.getFirst()) || "\u2212".equals(ops.getFirst()))) {
+            EqOperand a = operands.get(0);
+            EqOperand b = operands.get(1);
+            boolean tightHyphen = lhsText.contains(a.absStr() + "-" + b.absStr())
+                    || lhsText.contains(a.absStr() + "\u2212" + b.absStr());
+            if (tightHyphen && a.value() >= 0 && b.value() >= 0 && a.value() <= b.value()) {
+                String before = sub.substring(0, matchStart).strip();
+                if (RANGE_PREFIX_CUES.stream().anyMatch(before::endsWith)) {
+                    return null;
+                }
+                if (a.unit().isEmpty() && !b.unit().isEmpty()
+                        && !rhsUnit.isEmpty() && !NumericMention.unitsCompatible(b.unit(), rhsUnit)) {
+                    return null;
+                }
+            }
         }
-        if (op.startsWith("*") || op.startsWith("×") || op.startsWith("乘") || op.equals("按")) {
-            double effA = leftPct ? a / 100.0 : a;
-            double effB = rightPct ? b / 100.0 : b;
-            return Math.abs((effA * effB) - target) < 1e-6;
+
+        double rhsMag;
+        try {
+            rhsMag = Double.parseDouble(rhsAbs);
+        } catch (NumberFormatException e) {
+            return null;
         }
-        if (op.startsWith("/") || op.startsWith("÷") || op.startsWith("除")) {
-            return Math.abs(b) > 1e-9 && Math.abs((a / b) - target) < 1e-6;
+        double rhsVal = rhsNegative ? -rhsMag : rhsMag;
+        Double eval = evaluateDirectedExpression(operands, ops, "%".equals(rhsUnit));
+        if (eval == null) return null;
+
+        double targetCompare = ("%".equals(rhsUnit) && hasMulOrDivOp(ops)) ? rhsVal / 100.0 : rhsVal;
+        boolean valid = Math.abs(eval - targetCompare) < 1e-6;
+        String rhsRaw = rhsNegative ? ("-" + rhsAbs) : rhsAbs;
+        List<String> operandNums = operands.stream().map(EqOperand::absStr).toList();
+        return new ParsedEquation(operandNums, eval, rhsVal, rhsRaw, rhsNegative, valid);
+    }
+
+    private static boolean hasMulOrDivOp(List<String> ops) {
+        for (String op : ops) {
+            if (isMulOp(op) || isDivOp(op)) return true;
         }
         return false;
     }
 
-    private static boolean numbersEqual(String str, double val) {
-        try {
-            return Math.abs(Double.parseDouble(str) - val) < 1e-6;
-        } catch (NumberFormatException e) {
-            return false;
+    private static boolean isMulOp(String op) {
+        return op.startsWith("*") || op.startsWith("×") || op.startsWith("乘") || op.equals("按");
+    }
+
+    private static boolean isDivOp(String op) {
+        return op.startsWith("/") || op.startsWith("÷") || op.startsWith("除");
+    }
+
+    private static boolean isAddOp(String op) {
+        return op.startsWith("+") || op.startsWith("加");
+    }
+
+    private static boolean isSubOp(String op) {
+        return op.startsWith("-") || op.startsWith("\u2212") || op.startsWith("减");
+    }
+
+    /**
+     * Evaluates a directed arithmetic expression with standard precedence (*, / before +, -).
+     * Subtraction is strictly directed (a - b), never absolute value.
+     */
+    private static Double evaluateDirectedExpression(List<EqOperand> operands, List<String> ops, boolean rhsPct) {
+        boolean anyMulDiv = hasMulOrDivOp(ops);
+        List<Double> values = new ArrayList<>(operands.size());
+        List<String> addSubOps = new ArrayList<>();
+
+        EqOperand first = operands.getFirst();
+        double acc = (anyMulDiv && "%".equals(first.unit())) ? first.value() / 100.0 : first.value();
+
+        for (int i = 0; i < ops.size(); i++) {
+            String op = ops.get(i);
+            EqOperand next = operands.get(i + 1);
+            double nextVal = (anyMulDiv && "%".equals(next.unit())) ? next.value() / 100.0 : next.value();
+            if (isMulOp(op)) {
+                acc = acc * nextVal;
+            } else if (isDivOp(op)) {
+                if (Math.abs(nextVal) <= 1e-9) return Double.NaN;
+                acc = acc / nextVal;
+            } else if (isAddOp(op) || isSubOp(op)) {
+                values.add(acc);
+                addSubOps.add(op);
+                acc = nextVal;
+            } else {
+                return null;
+            }
         }
+        values.add(acc);
+
+        double result = values.getFirst();
+        for (int i = 0; i < addSubOps.size(); i++) {
+            String op = addSubOps.get(i);
+            double rhs = values.get(i + 1);
+            if (isAddOp(op)) {
+                result += rhs;
+            } else if (isSubOp(op)) {
+                result -= rhs;
+            }
+        }
+        return result;
+    }
+
+    private static final Pattern TEMPORAL_SCAN_NUMBER_PATTERN = Pattern.compile("(\\d+(?:\\.\\d+)?)()()");
+
+    private static String maskTemporalSpans(String sub) {
+        List<CalendarDateSupport.RawToken> tokens = CalendarDateSupport.scanSubClause(sub, TEMPORAL_SCAN_NUMBER_PATTERN);
+        boolean hasTemporal = tokens.stream().anyMatch(t -> t.kind() != NumericMention.Kind.NUMBER);
+        if (!hasTemporal) return sub;
+        char[] chars = sub.toCharArray();
+        for (CalendarDateSupport.RawToken t : tokens) {
+            if (t.kind() == NumericMention.Kind.NUMBER) continue;
+            int end = Math.min(t.end(), chars.length);
+            for (int i = Math.max(0, t.start()); i < end; i++) {
+                chars[i] = ' ';
+            }
+        }
+        return new String(chars);
+    }
+
+    private static String maskMatchesWithSpaces(String text, Pattern pattern) {
+        Matcher m = pattern.matcher(text);
+        if (!m.find()) return text;
+        char[] chars = text.toCharArray();
+        do {
+            for (int i = m.start(); i < m.end(); i++) {
+                chars[i] = ' ';
+            }
+        } while (m.find());
+        return new String(chars);
     }
 
     /**

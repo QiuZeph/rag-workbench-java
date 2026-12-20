@@ -418,8 +418,9 @@ public class ChatService {
         boolean g4 = level != EvidenceLevel.REFUSED && !chitchat && !fast && debug.route().complexity() == ModelComplexity.PREMIUM
                 && (request.enableSemanticVerify() == null ? properties.semanticVerify() : request.enableSemanticVerify());
         boolean generate = level != EvidenceLevel.REFUSED && !chitchat;
+        boolean bufferForTable = generate && TableEvidenceGuard.hasTableHit(sources);
         Runnable verifySources = () -> verifySourcesAuthorized(sources, filters, explicitDocIds, cancel, retainedDependencies);
-        var buffer = new AnswerStream(sources.size(), g4, emit, verifySources);
+        var buffer = new AnswerStream(sources.size(), g4 || bufferForTable, emit, verifySources);
         if (generate) {
             verifySources.run();
             String history = SessionStateResolver.previousSummary(previous);
@@ -433,13 +434,23 @@ public class ChatService {
         var sentences = parsed.sentences();
         var semantic = g4 ? semanticVerify(sentences, sources, gateway, cancel, true, verifySources)
                 : new SemanticResult(sentences, GateResult.SKIPPED);
-        var verified = AnswerVerifier.verifyAnswer(semantic.sentences(), sources, level, semantic.gate(), imageUrls(sources, cancel),
-                parsed.invalidCitation() > 0 || parsed.unsupported());
+        var tableGuard = generate
+                ? TableEvidenceGuard.apply(state.resolvedQuery(), semantic.sentences(), sources)
+                : new TableEvidenceGuard.GuardResult(semantic.sentences(), sources, List.of(), false, false, false);
+        var effectiveSources = tableGuard.sources();
+        var verified = AnswerVerifier.verifyAnswer(tableGuard.sentences(), effectiveSources, level, semantic.gate(),
+                imageUrls(effectiveSources, cancel),
+                parsed.invalidCitation() > 0 || parsed.unsupported() || tableGuard.blockedAny());
         verifySources.run();
         String answer;
         if (generate) {
-            answer = buffer.finish(semantic.sentences());
-            if (answer.isEmpty()) {
+            answer = buffer.finish(tableGuard.sentences());
+            String tableSuffix = TableEvidenceGuard.suffixForAnswer(answer, tableGuard);
+            if (!tableSuffix.isEmpty()) {
+                String addition = answer.isEmpty() ? tableSuffix : "\n" + tableSuffix;
+                answer = answer + addition;
+                emitChunked(addition, emit, verifySources);
+            } else if (answer.isEmpty()) {
                 answer = UNVERIFIED;
                 emit.accept(new ChatEvent.Token(answer));
             }
@@ -448,7 +459,8 @@ public class ChatService {
             emit.accept(new ChatEvent.Token(answer));
         }
         timings.verify = elapsed(phaseStart);
-        var verification = chitchat ? new Verification(DegradeLevel.NORMAL, SKIPPED, null) : verified.verification();
+        var verification = chitchat ? new Verification(DegradeLevel.NORMAL, SKIPPED, null)
+                : TableEvidenceGuard.adjustVerification(verified.verification(), tableGuard);
         if (degradeNotice != null) {
             String combined = verification.notice() == null || verification.notice().isBlank()
                     ? degradeNotice : degradeNotice + " " + verification.notice();
@@ -616,12 +628,25 @@ public class ChatService {
         }
         long verifying = System.nanoTime();
         var parsed = CitationParser.parseCitations(raw, sources.size());
-        var verified = AnswerVerifier.verifyAnswer(parsed.sentences(), sources, level, GateResult.SKIPPED, imageUrls(sources, cancel),
-                parsed.invalidCitation() > 0 || parsed.unsupported());
+        var tableGuard = level != EvidenceLevel.REFUSED
+                ? TableEvidenceGuard.apply(request.question(), parsed.sentences(), sources)
+                : new TableEvidenceGuard.GuardResult(parsed.sentences(), sources, List.of(), false, false, false);
+        var effectiveSources = tableGuard.sources();
+        var verified = AnswerVerifier.verifyAnswer(tableGuard.sentences(), effectiveSources, level, GateResult.SKIPPED,
+                imageUrls(effectiveSources, cancel),
+                parsed.invalidCitation() > 0 || parsed.unsupported() || tableGuard.blockedAny());
         timings.verify = elapsed(verifying);
-        String answer = verified.answer().isEmpty() ? Objects.requireNonNullElse(verified.verification().notice(), UNVERIFIED)
-                : verified.answer();
-        var verification = verified.verification();
+        String baseAnswer = verified.answer();
+        String tableSuffix = level != EvidenceLevel.REFUSED
+                ? TableEvidenceGuard.suffixForAnswer(baseAnswer, tableGuard) : "";
+        String answer;
+        if (!tableSuffix.isEmpty()) {
+            answer = TableEvidenceGuard.appendSuffix(baseAnswer, tableSuffix);
+        } else {
+            answer = baseAnswer.isEmpty() ? Objects.requireNonNullElse(verified.verification().notice(), UNVERIFIED)
+                    : baseAnswer;
+        }
+        var verification = TableEvidenceGuard.adjustVerification(verified.verification(), tableGuard);
         if (degradedSummary != null) {
             String notice = verification.notice() == null || verification.notice().isBlank()
                     ? "深度规划失败，已安全降级为基础检索回答。"
@@ -653,9 +678,14 @@ public class ChatService {
         String answer = gateway.complete(generationRequest(query, sources, RouteIntent.CONCEPT, Tier.PREMIUM,
                 "", 750, budget, false), new CancellationToken());
         var parsed = CitationParser.parseCitations(answer, sources.size());
-        var result = AnswerVerifier.verifyAnswer(parsed.sentences(), sources, level, GateResult.SKIPPED, null,
-                parsed.invalidCitation() > 0 || parsed.unsupported());
-        return new EvaluationAnswer(level, result.answer(), result.items().size(), result.verification());
+        var tableGuard = TableEvidenceGuard.apply(query, parsed.sentences(), sources);
+        var effectiveSources = tableGuard.sources();
+        var result = AnswerVerifier.verifyAnswer(tableGuard.sentences(), effectiveSources, level, GateResult.SKIPPED, null,
+                parsed.invalidCitation() > 0 || parsed.unsupported() || tableGuard.blockedAny());
+        String tableSuffix = TableEvidenceGuard.suffixForAnswer(result.answer(), tableGuard);
+        String finalAnswer = TableEvidenceGuard.appendSuffix(result.answer(), tableSuffix);
+        var verification = TableEvidenceGuard.adjustVerification(result.verification(), tableGuard);
+        return new EvaluationAnswer(level, finalAnswer, result.items().size(), verification);
     }
 
     private Map<String, JsonNullable<String>> imageUrls(List<RetrieveHit> sources, CancellationToken cancel) {
@@ -701,6 +731,15 @@ public class ChatService {
         }
         return Arrays.stream(hit.snippet().split("[。！？!?\\n]")).map(String::strip).filter(sentence -> !sentence.isEmpty())
                 .limit(2).map(sentence -> sentence.replaceFirst("\\.$", "") + "[1]。").collect(Collectors.joining());
+    }
+
+    private static void emitChunked(String text, Consumer<ChatEvent> emit, Runnable verifySources) {
+        for (int start = 0; start < text.length(); ) {
+            verifySources.run();
+            int end = text.offsetByCodePoints(start, Math.min(24, text.codePointCount(start, text.length())));
+            emit.accept(new ChatEvent.Token(text.substring(start, end)));
+            start = end;
+        }
     }
 
     private static double elapsed(long start) { return (System.nanoTime() - start) / 1_000_000.0; }

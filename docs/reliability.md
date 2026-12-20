@@ -13,9 +13,11 @@
 
 ### 1.1 配置与默认值
 
-| 配置项 | 环境变量 | 默认值 | 说明 |
+| 配置项（YAML / Properties） | CLI 参数 | 默认值 | 说明 |
 |---|---|---|---|
-| `rag.retrieval.embedding-fallback.enabled` | `RAG_RETRIEVAL_EMBEDDING_FALLBACK_ENABLED` | `false` | 是否允许在 embedding 提供方暂时不可用时自动降级为仅 BM25 召回 |
+| `rag.retrieval.embedding-fallback.enabled` | `--rag.retrieval.embedding-fallback.enabled=true` | `false` | 是否允许在 embedding 提供方暂时不可用时自动降级为仅 BM25 召回 |
+
+> 注：`application.yml` 未对该配置声明自定义 `${...}` 环境变量占位符，建议统一使用 YAML 属性或 `--rag.*` CLI 参数配置。
 
 示例（YAML / 命令行）：
 
@@ -58,7 +60,7 @@ rag:
 - **正常路径零额外调用**：embedding 正常时按原双路流程执行，不增加额外外部或存储调用。
 - **不扩大范围并保留复核**：BM25 仍使用同一组已授权 `docIds`、`accessRole`、`department`、`headingPath`；降级路径同样执行命中过滤与返回前的 `ensureCurrentAccess` 最终访问复核。
 - **缓存隔离**：降级结果绝不写入正常查询缓存；已有合法正常缓存仍可正常命中且不会被降级请求覆盖。embedding 恢复后的下一次请求立即恢复混合检索并可正常写入缓存。
-- **Relax Pass**：降级状态下若初筛 BM25 为空，仅执行宽松阈值的 BM25 召回，不调用向量检索。
+- **Relax Pass 与无命中行为**：降级状态下若初筛 BM25 为空，仅执行宽松阈值的 BM25 召回，不调用向量检索；若授权语料中仍无词法命中（例如纯语义改写或库外问题），降级后同样可能返回 0 条命中（`bm25Top=[]`、`finalTop=[]`），由上层按正常证据不足/拒答路径处理，不会编造结果。
 - **HyDE / 多向量分支行为**：
   - 主查询 embedding 降级且本次启用了 HyDE：主动中止/抑制 HyDE 分支，输出 `vectorTop=[]`、`hydeTop=[]`、`hydeRollback=true`，RRF 权重收敛为纯 BM25 `(1, 0, 0)`。
   - 主查询 embedding 成功但 HyDE 自身 embedding 临时故障：保留主 BM25 + 主向量双路结果，仅回滚 HyDE（`hydeRollback=true`、`hydeTop=[]`），不写入查询缓存。
@@ -71,7 +73,7 @@ rag:
   - `hyde`：`inactive` | `suppressed` | `rollback`
 - **脱敏日志**：`HybridRetrievalService` 输出 `WARN` 日志，仅包含 `outcome`、`reason`、`errorCode`、`upstreamStatus`、`hydeBranch`、`queryChars`、`docScopeSize`，不记录查询原文、文档内容、角色/部门或原始异常体。
 - **Langfuse Span 属性**：`retrieve.hybrid` span 记录 `embeddingDegraded`、`degradeMode`、`degradeReason`、`hydeBranch`。
-- **结果观测**：降级返回时 `RetrieveDebugResult` 中 `vectorTop` 为空、`bm25Top` 有结果、`cacheHit=false`（启用 HyDE 时 `hydeRollback=true`）。
+- **结果观测**：降级返回时 `RetrieveDebugResult` 中 `vectorTop` 为空、`bm25Top` 为纯词法召回结果（当授权语料无词法命中时，即使经过宽松阈值 Relax Pass，`bm25Top` 与 `finalTop` 仍可能为空）、`cacheHit=false`（启用 HyDE 时 `hydeRollback=true`）。
 
 ---
 
@@ -79,11 +81,13 @@ rag:
 
 ### 2.1 配置与默认值
 
-| 配置项 | 环境变量 | 默认值 | 说明 |
+| 配置项（YAML / Properties） | CLI 参数 | 默认值 | 说明 |
 |---|---|---|---|
-| `rag.mcp.identity.mode` | `RAG_MCP_IDENTITY_MODE` | `caller-supplied` | `caller-supplied`（兼容本地旧演示）或 `fixed`（服务端固定身份） |
-| `rag.mcp.identity.access-role` | `RAG_MCP_IDENTITY_ACCESS_ROLE` | 空 | `mode=fixed` 时必填，须匹配 `^[A-Za-z0-9_-]{1,64}$` |
-| `rag.mcp.identity.department` | `RAG_MCP_IDENTITY_DEPARTMENT` | 空 | `mode=fixed` 时必填，去首尾空白后 1–64 UTF-8 字节且不含控制字符 |
+| `rag.mcp.identity.mode` | `--rag.mcp.identity.mode=fixed` | `caller-supplied` | `caller-supplied`（兼容本地旧演示）或 `fixed`（服务端固定身份） |
+| `rag.mcp.identity.access-role` | `--rag.mcp.identity.access-role=<role>` | 空 | `mode=fixed` 时必填，须匹配 `^[A-Za-z0-9_-]{1,64}$` |
+| `rag.mcp.identity.department` | `--rag.mcp.identity.department=<dept>` | 空 | `mode=fixed` 时必填，去首尾空白后 1–64 UTF-8 字节且不含控制字符 |
+
+> 注：`application.yml` 未对上述配置声明自定义 `${...}` 环境变量占位符，建议统一使用 YAML 属性或 `--rag.*` CLI 参数配置。
 
 示例（YAML / 命令行）：
 

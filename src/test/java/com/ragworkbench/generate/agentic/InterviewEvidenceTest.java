@@ -15,6 +15,7 @@ import com.ragworkbench.generate.agentic.AgenticModels.Slot;
 import com.ragworkbench.generate.agentic.AgenticModels.SlotStatus;
 import com.ragworkbench.provider.*;
 import com.ragworkbench.retrieve.HybridRetrievalService;
+import com.ragworkbench.retrieve.RetrievalOptions;
 import com.ragworkbench.storage.cache.MockCacheService;
 import com.ragworkbench.storage.cache.MockDistributedLock;
 import com.ragworkbench.storage.cache.RateLimiterService;
@@ -23,10 +24,14 @@ import com.ragworkbench.storage.docstore.MockDocStore;
 import com.ragworkbench.storage.repo.MockRepository;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.openapitools.jackson.nullable.JsonNullable;
 import org.openapitools.jackson.nullable.JsonNullableModule;
 
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicReference;
@@ -41,8 +46,8 @@ import static org.assertj.core.api.Assertions.assertThat;
  * 2. ACL isolation & recovery: restricted document excluded before prompt/draft/citations and restored under authorized role.
  * 3. NumericEvidenceVerifier + Semantic Gate: rental 40*4=160 capped at 120 vs. hard rejection of wrong math / wrong cap /
  *    misbound user parameters / unit mismatch / trailing hallucinated fees.
- * 4. Explicit documentation of non-deterministic limitations (partial-table global extremum and missing-parameter detection
- *    depend on LLM Planner/SCA rather than deterministic code guards).
+ * 4. Real Java ChatService/AgenticRagService -> Python runner/source_audit.py offline end-to-end bundle export
+ *    (explicitly opt-in via -Drag.evidence.exportPath=target/... without relying on historical files or test order).
  */
 class InterviewEvidenceTest {
 
@@ -401,6 +406,274 @@ class InterviewEvidenceTest {
         assertThat(res.answer()).doesNotContain("160");
     }
 
+    @Test
+    void exportsRealJavaOutputsForDualSourceAudit(@TempDir Path tempDir) throws Exception {
+        String question = "普通读者和研究人员借阅期限有什么区别？";
+
+        // 1 & 2) Standard ACL harness: doc-lib-a (all), doc-lib-b (researcher), doc-lib-c (all)
+        var aclHarness = new Harness(props(AgenticProperties.VerificationProfile.STRICT), inv -> {
+            String sys = inv.messages().getFirst().content();
+            String user = inv.messages().getLast().content();
+            if (sys.contains("深度检索规划器")) {
+                return stop("""
+                        {"needsClarification":false,"clarificationQuestion":"",
+                         "subQuestions":[
+                           {"id":"q1","question":"普通读者借阅期限是多少天","constraints":[]},
+                           {"id":"q2","question":"研究人员借阅期限是多少天","constraints":[]}
+                         ],
+                         "slots":[
+                           {"slotId":"s1","subQuestionId":"q1","factQuestion":"普通读者借阅期限","required":true,"queryHints":["普通读者 借阅 期限"]},
+                           {"slotId":"s2","subQuestionId":"q2","factQuestion":"研究人员借阅期限","required":true,"queryHints":["研究人员 借阅 期限"]}
+                         ]}""");
+            }
+            if (sys.contains("草稿生成器")) {
+                String eA = shortIdForDoc(user, "doc-lib-a");
+                String eB = shortIdForDoc(user, "doc-lib-b");
+                if (eB == null) {
+                    return stop("""
+                            {"claims":[
+                              {"claimId":"c1","slotId":"s1","conclusion":"普通读者借阅期限为14天","evidenceIds":["%s"],"directEvidence":true}
+                            ],
+                            "gaps":[{"slotId":"s2","reason":"未找到研究人员借阅规则","kind":"missing","hint":"研究人员 借阅"}]}"""
+                            .formatted(eA));
+                }
+                return stop("""
+                        {"claims":[
+                          {"claimId":"c1","slotId":"s1","conclusion":"普通读者借阅期限为14天","evidenceIds":["%s"],"directEvidence":true},
+                          {"claimId":"c2","slotId":"s2","conclusion":"研究人员借阅期限为28天","evidenceIds":["%s"],"directEvidence":true}
+                        ],"gaps":[]}""".formatted(eA, eB));
+            }
+            if (sys.contains("充分性审查器")) {
+                boolean hasB = shortIdForDoc(user, "doc-lib-b") != null;
+                if (!hasB) {
+                    return stop("""
+                            {"slots":[
+                              {"slotId":"s1","status":"supported","reason":"普通读者借阅14天已核实","rewriteHint":""},
+                              {"slotId":"s2","status":"missing","reason":"当前可见资料未包含研究人员借阅规则","rewriteHint":""}
+                            ]}""");
+                }
+                return stop("""
+                        {"slots":[
+                          {"slotId":"s1","status":"supported","reason":"已核实","rewriteHint":""},
+                          {"slotId":"s2","status":"supported","reason":"已核实","rewriteHint":""}
+                        ]}""");
+            }
+            if (sys.contains("检索缺口改写器")) {
+                return stop("{\"queries\":[]}");
+            }
+            if (user.contains("[C2]")) {
+                return stop("普通读者借阅期限为14天[C1]。研究人员借阅期限为28天[C2]。");
+            }
+            return stop("普通读者借阅期限为14天[C1]。");
+        });
+        aclHarness.seedDoc("doc-lib-a", "普通借阅办法.pdf", "library", List.of("all"),
+                Map.of("c-a", "普通读者图书借阅期限为14天。"));
+        aclHarness.seedDoc("doc-lib-b", "研究人员特种借阅细则.pdf", "library", List.of("researcher"),
+                Map.of("c-b", "研究人员图书借阅期限为28天。"));
+        aclHarness.seedDoc("doc-lib-c", "馆舍办公地址.pdf", "library", List.of("all"),
+                Map.of("c-c", "图书馆行政办公地址位于东楼三层。"));
+
+        var authorizedRet = aclHarness.retrieveOffline(question, "researcher", "library");
+        var authorizedAsk = aclHarness.chat.ask(new AskRequest(question,
+                false, "researcher", "library", null, null, 5, true, ChatMode.DEEP), new CancellationToken());
+        assertThat(authorizedAsk.citations()).extracting(CitationItem::docId)
+                .containsExactlyInAnyOrder("doc-lib-a", "doc-lib-b");
+        assertThat(authorizedAsk.agentic().finalGenerationEvidence()).hasSize(2);
+
+        var restrictedRet = aclHarness.retrieveOffline(question, "guest", "library");
+        var restrictedAsk = aclHarness.chat.ask(new AskRequest(question,
+                false, "guest", "library", null, null, 5, true, ChatMode.DEEP), new CancellationToken());
+        assertThat(restrictedAsk.citations()).extracting(CitationItem::docId).containsExactly("doc-lib-a");
+        assertThat(restrictedAsk.agentic().finalGenerationEvidence()).hasSize(1);
+
+        // 3) Mis-citation counterexample: real Java pipeline cites A + filler C (2 distinct docs, missing B)
+        var fillerHarness = new Harness(props(AgenticProperties.VerificationProfile.STRICT), inv -> {
+            String sys = inv.messages().getFirst().content();
+            String user = inv.messages().getLast().content();
+            if (sys.contains("深度检索规划器")) {
+                return stop("""
+                        {"needsClarification":false,"clarificationQuestion":"",
+                         "subQuestions":[
+                           {"id":"q1","question":"普通读者借阅期限是多少天","constraints":[]},
+                           {"id":"q2","question":"研究人员借阅期限与馆舍办公地址","constraints":[]}
+                         ],
+                         "slots":[
+                           {"slotId":"s1","subQuestionId":"q1","factQuestion":"普通读者借阅期限","required":true,"queryHints":["普通读者 借阅 期限"]},
+                           {"slotId":"s2","subQuestionId":"q2","factQuestion":"研究人员借阅与馆舍办公地址","required":true,"queryHints":["馆舍办公地址 东楼三层"]}
+                         ]}""");
+            }
+            if (sys.contains("草稿生成器")) {
+                String eA = shortIdForDoc(user, "doc-lib-a");
+                String eC = shortIdForDoc(user, "doc-lib-c");
+                return stop("""
+                        {"claims":[
+                          {"claimId":"c1","slotId":"s1","conclusion":"普通读者借阅期限为14天","evidenceIds":["%s"],"directEvidence":true},
+                          {"claimId":"c2","slotId":"s2","conclusion":"图书馆行政办公地址位于东楼三层","evidenceIds":["%s"],"directEvidence":true}
+                        ],"gaps":[]}""".formatted(eA, eC));
+            }
+            if (sys.contains("充分性审查器")) {
+                return stop("""
+                        {"slots":[
+                          {"slotId":"s1","status":"supported","reason":"已核实","rewriteHint":""},
+                          {"slotId":"s2","status":"supported","reason":"误将无关馆舍地址当成第二来源","rewriteHint":""}
+                        ]}""");
+            }
+            return stop("普通读者借阅期限为14天[C1]。图书馆行政办公地址位于东楼三层[C2]。");
+        });
+        fillerHarness.seedDoc("doc-lib-a", "普通借阅办法.pdf", "library", List.of("all"),
+                Map.of("c-a", "普通读者图书借阅期限为14天。"));
+        fillerHarness.seedDoc("doc-lib-b", "研究人员特种借阅细则.pdf", "library", List.of("researcher"),
+                Map.of("c-b", "研究人员图书借阅期限为28天。"));
+        fillerHarness.seedDoc("doc-lib-c", "馆舍办公地址.pdf", "library", List.of("all"),
+                Map.of("c-c", "图书馆行政办公地址位于东楼三层。"));
+
+        var fillerRet = fillerHarness.retrieveOffline(question, "researcher", "library");
+        var fillerAsk = fillerHarness.chat.ask(new AskRequest(question,
+                false, "researcher", "library", null, null, 5, true, ChatMode.DEEP), new CancellationToken());
+        assertThat(fillerAsk.citations()).extracting(CitationItem::docId)
+                .containsExactlyInAnyOrder("doc-lib-a", "doc-lib-c");
+
+        // 4) Unauthorized ACL leak counterexample: misconfigured index grants guest access to restricted doc-lib-b
+        var leakHarness = new Harness(props(AgenticProperties.VerificationProfile.STRICT), inv -> {
+            String sys = inv.messages().getFirst().content();
+            String user = inv.messages().getLast().content();
+            if (sys.contains("深度检索规划器")) {
+                return stop("""
+                        {"needsClarification":false,"clarificationQuestion":"",
+                         "subQuestions":[
+                           {"id":"q1","question":"普通读者借阅期限是多少天","constraints":[]},
+                           {"id":"q2","question":"研究人员借阅期限是多少天","constraints":[]}
+                         ],
+                         "slots":[
+                           {"slotId":"s1","subQuestionId":"q1","factQuestion":"普通读者借阅期限","required":true,"queryHints":["普通读者 借阅 期限"]},
+                           {"slotId":"s2","subQuestionId":"q2","factQuestion":"研究人员借阅期限","required":true,"queryHints":["研究人员 借阅 期限"]}
+                         ]}""");
+            }
+            if (sys.contains("草稿生成器")) {
+                String eA = shortIdForDoc(user, "doc-lib-a");
+                String eB = shortIdForDoc(user, "doc-lib-b");
+                return stop("""
+                        {"claims":[
+                          {"claimId":"c1","slotId":"s1","conclusion":"普通读者借阅期限为14天","evidenceIds":["%s"],"directEvidence":true},
+                          {"claimId":"c2","slotId":"s2","conclusion":"研究人员借阅期限为28天","evidenceIds":["%s"],"directEvidence":true}
+                        ],"gaps":[]}""".formatted(eA, eB));
+            }
+            if (sys.contains("充分性审查器")) {
+                return stop("""
+                        {"slots":[
+                          {"slotId":"s1","status":"supported","reason":"已核实","rewriteHint":""},
+                          {"slotId":"s2","status":"supported","reason":"误配置权限后被检索","rewriteHint":""}
+                        ]}""");
+            }
+            return stop("普通读者借阅期限为14天[C1]。研究人员借阅期限为28天[C2]。");
+        });
+        leakHarness.seedDoc("doc-lib-a", "普通借阅办法.pdf", "library", List.of("all"),
+                Map.of("c-a", "普通读者图书借阅期限为14天。"));
+        // Intentionally misconfigured role ["all"] to produce a REAL Java leak trace for Python source_audit.py to catch!
+        leakHarness.seedDoc("doc-lib-b", "研究人员特种借阅细则.pdf", "library", List.of("all"),
+                Map.of("c-b", "研究人员图书借阅期限为28天。"));
+
+        var leakRet = leakHarness.retrieveOffline(question, "guest", "library");
+        var leakAsk = leakHarness.chat.ask(new AskRequest(question,
+                false, "guest", "library", null, null, 5, true, ChatMode.DEEP), new CancellationToken());
+        assertThat(leakAsk.citations()).extracting(CitationItem::docId)
+                .containsExactlyInAnyOrder("doc-lib-a", "doc-lib-b");
+
+        var mapper = aclHarness.json;
+        var runs = new LinkedHashMap<String, Object>();
+        runs.put("synth-dual-authorized", Map.of(
+                "retrieve", mapper.convertValue(authorizedRet, Map.class),
+                "ask", mapper.convertValue(authorizedAsk, Map.class)));
+        runs.put("synth-dual-acl-restricted", Map.of(
+                "retrieve", mapper.convertValue(restrictedRet, Map.class),
+                "ask", mapper.convertValue(restrictedAsk, Map.class)));
+        runs.put("synth-dual-miscited-filler-c", Map.of(
+                "retrieve", mapper.convertValue(fillerRet, Map.class),
+                "ask", mapper.convertValue(fillerAsk, Map.class)));
+        runs.put("synth-dual-acl-leak-counterexample", Map.of(
+                "retrieve", mapper.convertValue(leakRet, Map.class),
+                "ask", mapper.convertValue(leakAsk, Map.class)));
+
+        var cases = List.of(
+                syntheticEvalCase("synth-dual-authorized", question, "researcher", List.of("doc-lib-a", "doc-lib-b")),
+                syntheticEvalCase("synth-dual-acl-restricted", question, "guest", List.of("doc-lib-a")),
+                syntheticEvalCase("synth-dual-miscited-filler-c", question, "researcher", List.of("doc-lib-a", "doc-lib-b")),
+                syntheticEvalCase("synth-dual-acl-leak-counterexample", question, "guest", List.of("doc-lib-a"))
+        );
+
+        var annotations = List.of(
+                dualAnnotation("synth-dual-authorized", List.of(Map.of("doc_id", "doc-lib-a"), Map.of("doc_id", "doc-lib-b"), Map.of("doc_id", "doc-lib-c"))),
+                dualAnnotation("synth-dual-acl-restricted", List.of(Map.of("doc_id", "doc-lib-a"), Map.of("doc_id", "doc-lib-c"))),
+                dualAnnotation("synth-dual-miscited-filler-c", List.of(Map.of("doc_id", "doc-lib-a"), Map.of("doc_id", "doc-lib-b"), Map.of("doc_id", "doc-lib-c"))),
+                dualAnnotation("synth-dual-acl-leak-counterexample", List.of(Map.of("doc_id", "doc-lib-a")))
+        );
+
+        var bundle = new LinkedHashMap<String, Object>();
+        bundle.put("bundle_version", "java-real-source-audit-v1");
+        bundle.put("cases", cases);
+        bundle.put("runs", runs);
+        bundle.put("annotations", annotations);
+
+        String explicitExport = System.getProperty("rag.evidence.exportPath");
+        Path outPath = (explicitExport != null && !explicitExport.isBlank())
+                ? Path.of(explicitExport)
+                : tempDir.resolve("java-dual-source-bundle.json");
+        if (outPath.getParent() != null) {
+            Files.createDirectories(outPath.getParent());
+        }
+        mapper.writerWithDefaultPrettyPrinter().writeValue(outPath.toFile(), bundle);
+
+        JsonNode parsed = mapper.readTree(outPath.toFile());
+        assertThat(parsed.path("runs").size()).isEqualTo(4);
+        assertThat(parsed.path("runs").path("synth-dual-authorized").path("ask").path("agentic")
+                .path("finalGenerationEvidence").size()).isEqualTo(2);
+        assertThat(parsed.path("runs").path("synth-dual-acl-restricted").path("ask").path("citations").size()).isEqualTo(1);
+    }
+
+    private static Map<String, Object> syntheticEvalCase(String caseId, String question, String role, List<String> goldDocs) {
+        var m = new LinkedHashMap<String, Object>();
+        m.put("case_id", caseId);
+        m.put("dataset_version", "synthetic-java-bridge-v1");
+        m.put("split", "dev_debug");
+        m.put("category", "multi_source_acl");
+        m.put("difficulty", "medium");
+        m.put("question", question);
+        m.put("reference_answer", "普通读者借阅期限为14天；研究人员借阅期限为28天。");
+        m.put("reference_document_ids", goldDocs);
+        m.put("expected_behavior", "answer");
+        m.put("expected_tools", List.of("retrieve"));
+        m.put("expected_termination", "all_slots_supported");
+        m.put("user_context", Map.of("access_role", role, "department", "library"));
+        return m;
+    }
+
+    private static Map<String, Object> dualAnnotation(String caseId, List<Map<String, String>> authorizedSources) {
+        return Map.of(
+                "case_id", caseId,
+                "authorized_sources", authorizedSources,
+                "parties", List.of(
+                        Map.of(
+                                "party_id", "regular_reader",
+                                "label", "普通读者借阅规则",
+                                "acceptable_sources", List.of(Map.of("doc_id", "doc-lib-a", "chunk_id", "c-a")),
+                                "assertion_markers", List.of("普通读者", "14天"),
+                                "claim_ids", List.of("c1"),
+                                "doc_titles", List.of("普通借阅办法.pdf"),
+                                "forbidden_terms", List.of("普通读者14天")
+                        ),
+                        Map.of(
+                                "party_id", "researcher",
+                                "label", "研究人员借阅规则",
+                                "acceptable_sources", List.of(Map.of("doc_id", "doc-lib-b", "chunk_id", "c-b")),
+                                "assertion_markers", List.of("研究人员", "28天"),
+                                "claim_ids", List.of("c2"),
+                                "doc_titles", List.of("研究人员特种借阅细则.pdf"),
+                                "forbidden_terms", List.of("研究人员", "28天", "特种借阅细则")
+                        )
+                )
+        );
+    }
+
     private static final class Harness {
         final ObjectMapper json = new ObjectMapper().registerModule(new JsonNullableModule());
         final SimpleMeterRegistry meters = new SimpleMeterRegistry();
@@ -435,6 +708,13 @@ class InterviewEvidenceTest {
             this.retrieval = new HybridRetrievalService(repo, store, cache, embed, rerank, gateway, ragProps, json, meters);
             this.agentic = new AgenticRagService(props, ragProps, repo, retrieval, gateway, verifier);
             this.chat = new ChatService(ragProps, repo, retrieval, gateway, lock, verifier, agentic);
+        }
+
+        RetrieveDebugResult retrieveOffline(String query, String role, String dept) {
+            return retrieval.retrieve(
+                    new RetrieveRequest(query, null, 5, true, true, true, true, role, dept, null, true),
+                    new RetrievalOptions(null, false, false, false, null, false, null, null, false, false, null, false),
+                    new CancellationToken());
         }
 
         void seedDoc(String docId, String name, String dept, List<String> roles, Map<String, String> chunks) {

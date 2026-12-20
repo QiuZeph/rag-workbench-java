@@ -619,4 +619,82 @@ class NumericEvidenceVerifierTest {
             }
         }
     }
+
+    @Test
+    void directedSubtractionRejectsReversedOrderEvenWhenWrongResultAppearsInEvidenceAndHandlesEqualityForms() {
+        var evPrices = entry("pricing.md", List.of("收费说明"),
+                "基础日费 40 元，加急日费 60 元，满减优惠 20 元，其他附加费 10 元。");
+        String qPrices = "基础日费与加急日费相差多少元？";
+
+        // Directed subtraction with reversed operands MUST fail even though 20 exists in evidence (and even with 差价 cue)
+        for (String badSub : List.of(
+                "基础日费 40 元，加急日费 60 元，40-60=20。",
+                "基础日费 40 元，加急日费 60 元，40 - 60 = 20 元。",
+                "基础日费 40 元，加急日费 60 元，40元减去60元等于20元。",
+                "基础日费 40 元，加急日费 60 元，40减60为20元。",
+                "基础日费 40 元，加急日费 60 元，40-60=20，差价 20 元。",
+                "基础日费 40 元，加急日费 60 元，40 - 60 = -10 元。")) {
+            assertBoth(false, badSub, List.of(evPrices), qPrices, "invalid_equation:");
+        }
+
+        // Valid directed subtraction (both positive and signed negative) and natural-language symmetric difference pass
+        assertBoth(true, "基础日费 40 元，加急日费 60 元，60 - 40 = 20 元。", List.of(evPrices), qPrices, null);
+        assertBoth(true, "基础日费 40 元，加急日费 60 元，60元减去40元等于20元。", List.of(evPrices), qPrices, null);
+        assertBoth(true, "基础日费 40 元，加急日费 60 元，40 - 60 = -20 元。", List.of(evPrices), qPrices, null);
+        assertBoth(true, "基础日费 40 元，加急日费 60 元，两者差价 20 元。", List.of(evPrices), qPrices, null);
+
+        // Wrong multiplication/percentage results MUST fail even when the wrong result (120 / 5) appears in evidence,
+        // across "=", "等于", and "计算为".
+        var evRental = entry("rental.md", List.of("设备租赁"),
+                "设备租赁日费 40 元，单次封顶 120 元。");
+        for (String badMul : List.of(
+                "租用设备 4 天，按日费 40 元计算 40×4=120 元。",
+                "租用设备 4 天，按日费 40 元计算 40×4等于120元。",
+                "租用设备 4 天，40 乘以 4 等于 120 元。",
+                "租用设备 4 天，40元×4天=120元。")) {
+            assertBoth(false, badMul, List.of(evRental), "租用设备4天需要多少费用？", "invalid_equation:120");
+        }
+
+        var evPct = entry("delay.md", List.of("赔付规则"),
+                "延迟发货赔付为订单实付金额的 5%，单笔最低 5 元、最高 50 元。");
+        for (String badPct : List.of(
+                "订单实付 80 元按 5% 计算为 5 元。",
+                "订单实付 80 元，80×5%=5元。",
+                "订单实付 80 元，80×5%等于5元。")) {
+            assertBoth(false, badPct, List.of(evPct), "订单金额80元延迟发货赔付多少？", "invalid_equation:5");
+        }
+        assertBoth(true, "订单实付 80 元按 5% 计算为 4 元，低于单笔最低 5 元，实际赔付 5 元。",
+                List.of(evPct), "订单金额80元延迟发货赔付多少？", null);
+    }
+
+    @Test
+    void isoDatesRangesAndUnaryNegativeSignsAreNotMisparsedAsInvalidEquations() {
+        // 1) ISO dates and year-months next to "=" or "等于" must never be parsed as subtraction
+        var evDate = entry("schedule.md", List.of("排期"),
+                "项目生效日期：2026-06-01，结算月份：2026-06。");
+        assertBoth(true, "项目生效日期 2026-06-01 等于 2026年6月1日。", List.of(evDate), "项目何时生效？", null);
+        assertBoth(true, "项目生效日期 2026-06-01 = 6月1日。", List.of(evDate), "项目何时生效？", null);
+        assertBoth(true, "结算月份 2026-06 等于 2026年6月。", List.of(evDate), "结算月份是什么？", null);
+
+        // 2) Numeric ranges (1-3天=100元, 第1-3天等于100元, 3-5天为100元, 1-3天等于24-72小时, 范围10-20=15)
+        var evRange = entry("tier_fee.md", List.of("阶梯费用"),
+                "阶梯标准：第 1-3 天收费 100 元（对应 24-72 小时），第 3-5 天收费 100 元，范围 10-20 档基准 15 元。");
+        assertBoth(true, "阶梯标准中第 1-3 天等于 100 元。", List.of(evRange), "1-3天怎么收费？", null);
+        assertBoth(true, "阶梯标准中 1-3天=100元。", List.of(evRange), "1-3天怎么收费？", null);
+        assertBoth(true, "阶梯标准中 3-5天为100元。", List.of(evRange), "3-5天怎么收费？", null);
+        assertBoth(true, "阶梯标准中 1-3天等于24-72小时。", List.of(evRange), "1-3天是多少小时？", null);
+        assertBoth(true, "阶梯标准中范围 10-20 = 15 元。", List.of(evRange), "范围10-20基准多少？", null);
+
+        // 3) Unary negative signs (left operand, standalone negative, and negative result without leaking positive sign)
+        var evNeg = entry("adjust.md", List.of("调账"),
+                "原金额 40 元，参考金额 60 元，账户余额 100 元，调整 -20 元后实收 80 元。");
+        assertBoth(true, "按调账规则 -40 + 60 = 20 元。", List.of(evNeg), "计算调账差额", null);
+        assertBoth(true, "账户余额 100 元，调整 -20 元等于 80 元。", List.of(evNeg), "调整后实收多少？", null);
+        assertBoth(false, "按调账规则 -40 + 60 = 100 元。", List.of(evNeg), "计算调账差额", "invalid_equation:100");
+
+        var evNo20 = entry("only_40_60.md", List.of("对比"), "原值 40 元，新值 60 元。");
+        assertBoth(true, "原值 40 元与新值 60 元相减 40 - 60 = -20 元。", List.of(evNo20), "原值减新值多少？", null);
+        assertBoth(false, "原值 40 元与新值 60 元相减 40 - 60 = -20 元，另收 20 元。", List.of(evNo20), "原值减新值多少？",
+                "unsupported_number:20");
+    }
 }
