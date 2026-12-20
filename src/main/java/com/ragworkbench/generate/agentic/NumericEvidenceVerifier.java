@@ -21,27 +21,62 @@ import java.util.regex.Pattern;
 public final class NumericEvidenceVerifier {
     private NumericEvidenceVerifier() {}
 
-    public record VerificationResult(boolean supported, String failureReason, String diagnostic) {
+    public enum Status {
+        SUPPORTED,
+        NEEDS_SEMANTIC_CONFIRMATION,
+        REJECTED
+    }
+
+    public record VerificationResult(
+            boolean supported,
+            String failureReason,
+            String diagnostic,
+            Status status,
+            List<String> softReasons
+    ) {
+        public VerificationResult {
+            softReasons = softReasons == null ? List.of() : List.copyOf(softReasons);
+            if (status == null) {
+                status = supported ? Status.SUPPORTED : Status.REJECTED;
+            }
+        }
+
         public VerificationResult(boolean supported, String failureReason) {
-            this(supported, failureReason, null);
+            this(supported, failureReason, null, supported ? Status.SUPPORTED : Status.REJECTED, List.of());
+        }
+
+        public VerificationResult(boolean supported, String failureReason, String diagnostic) {
+            this(supported, failureReason, diagnostic, supported ? Status.SUPPORTED : Status.REJECTED, List.of());
+        }
+
+        public boolean needsSemanticConfirmation() {
+            return status == Status.NEEDS_SEMANTIC_CONFIRMATION;
         }
 
         public static VerificationResult ok() {
-            return new VerificationResult(true, null, null);
+            return new VerificationResult(true, null, null, Status.SUPPORTED, List.of());
         }
 
         public static VerificationResult okWithDiagnostic(String diagnostic) {
-            return new VerificationResult(true, null, diagnostic);
+            return new VerificationResult(true, null, diagnostic, Status.SUPPORTED, List.of());
+        }
+
+        public static VerificationResult deferToSemantic(String reason, List<String> softReasons, String diagnostic) {
+            List<String> list = (softReasons == null || softReasons.isEmpty())
+                    ? (reason == null ? List.of() : List.of(reason))
+                    : List.copyOf(softReasons);
+            String primary = reason != null ? reason : (list.isEmpty() ? "semantic_confirmation_required" : list.getFirst());
+            return new VerificationResult(false, primary, diagnostic, Status.NEEDS_SEMANTIC_CONFIRMATION, list);
         }
 
         public static VerificationResult fail(String reason) {
-            return new VerificationResult(false, reason, null);
+            return new VerificationResult(false, reason, null, Status.REJECTED, List.of());
         }
     }
 
     private static final Pattern NUMBER_PATTERN = Pattern.compile("\\d+(?:\\.\\d+)?");
     // Letter-first alphanumeric codes (e.g. k87, sku-cup03, bt01, a1, b2); excludes pure version tags (v1/v2) and digit-first units (4000mah, 2.4g).
-    private static final Pattern ENTITY_CODE_PATTERN = Pattern.compile("(?<![a-z0-9])([a-z][a-z0-9_-]*\\d[a-z0-9_-]*)(?![a-z0-9])");
+    static final Pattern ENTITY_CODE_PATTERN = Pattern.compile("(?<![a-z0-9])([a-z][a-z0-9_-]*\\d[a-z0-9_-]*)(?![a-z0-9])");
     private static final Pattern VERSION_TAG_PATTERN = Pattern.compile("^v\\d+(?:\\.\\d+)*$");
     private static final Pattern NUM_UNIT_PAIR = Pattern.compile(
             "(\\d+(?:\\.\\d+)?)\\s*(mah|wh|ah|h|min|kg|g|ml|cm|mm|db|w|元|天|工作日|个月|年|%|折|寸|gb|tb|mb)");
@@ -50,15 +85,14 @@ public final class NumericEvidenceVerifier {
     private static final Pattern MARKDOWN_HEADING_PATTERN = Pattern.compile("^#{1,6}\\s+.*$");
     private static final Pattern LIST_ITEM_PATTERN = Pattern.compile("^[-*•+]\\s+.*$");
     // Strip structural ordinals ("### 2. ", "1. ", "2、", "(3)") before fact-number extraction so numbering never leaks as facts.
-    private static final Pattern HEADING_ORDINAL_PREFIX = Pattern.compile("(?m)^(#{1,6}\\s*)\\d+\\s*[.、)）]\\s*");
-    private static final Pattern LIST_ORDINAL_PREFIX = Pattern.compile("(?m)^\\s*\\d+\\s*[.、)）]\\s+");
+    static final Pattern HEADING_ORDINAL_PREFIX = Pattern.compile("(?m)^(#{1,6}\\s*)\\d+\\s*[.、)）](?!\\d)\\s*");
+    static final Pattern LIST_ORDINAL_PREFIX = Pattern.compile("(?m)^\\s*\\d+\\s*[.、)）]\\s+");
     private static final Pattern CLAUSE_SPLIT_PATTERN = Pattern.compile("[；;。\\n]+");
     private static final Pattern SUB_CLAUSE_SPLIT_PATTERN = Pattern.compile("[，,]+");
 
     private static final List<String> DIFF_CUES = List.of("价差", "差额", "便宜", "优惠", "节省", "少付", "少花", "相减", "减去", "差价");
     private static final List<String> SUM_CUES = List.of("合计", "总计", "共计", "总共", "相加", "之和", "总和", "共需");
     private static final List<String> PERCENT_CUES = List.of("按", "比例", "折合", "计算", "乘", "×", "*", "折");
-    private static final List<String> NEGATION_CUES = List.of("不是", "并非", "而非", "并不", "实际为", "实际上", "而不是", "不能", "不支持", "不适用");
     private static final Set<String> GENERIC_HEADING_WORDS = Set.of(
             "产品目录", "商品目录", "价格表", "常见问答", "售后政策", "退货规则", "运费说明", "对比", "总览", "简介", "说明", "规则", "目录");
 
@@ -95,6 +129,7 @@ public final class NumericEvidenceVerifier {
         String normClaim = normalizeUnitsForGrounding(claim);
 
         List<EvidenceScope> allScopes = new ArrayList<>();
+        List<NumericMention> allFacts = new ArrayList<>();
         Set<String> allEvidenceFactNums = new HashSet<>();
         Map<String, Set<String>> allowedEvidenceUnits = new HashMap<>();
         Set<String> registeredNameAliases = new LinkedHashSet<>();
@@ -114,14 +149,16 @@ public final class NumericEvidenceVerifier {
             String normDocName = normalizeUnitsForGrounding(docName);
             String combinedNormForLexical = (normDocName + " " + normHeadingMeta + "\n" + normBody).strip();
 
-            List<EvidenceScope> entryScopes = parseEvidenceScopes(rawEvidence, normBody, normHeadingMeta);
+            ParsedEvidence parsed = parseEvidenceScopes(rawEvidence, normBody, normHeadingMeta);
+            List<EvidenceScope> entryScopes = parsed.scopes();
             allScopes.addAll(entryScopes);
+            allFacts.addAll(parsed.facts());
+            allEvidenceFactNums.addAll(parsed.numberValues());
             for (EvidenceScope sc : entryScopes) {
                 registeredNameAliases.addAll(sc.nameAliases());
             }
 
             String factSourceText = normHeadingMeta.isBlank() ? normBody : (normHeadingMeta + "\n" + normBody);
-            allEvidenceFactNums.addAll(extractFactNumbers(factSourceText));
             extractNumUnitPairs(factSourceText).forEach((k, v) ->
                     allowedEvidenceUnits.computeIfAbsent(k, ignored -> new HashSet<>()).addAll(v));
             enrichTableInferredUnits(rawEvidence, allowedEvidenceUnits);
@@ -138,45 +175,50 @@ public final class NumericEvidenceVerifier {
         String combinedNormEvidence = combinedNormBuilder.toString();
         String fullCheckText = fullCheckBuilder.toString();
 
-        // 1. Extract authentic user input parameters STRICTLY from userQuestion (never from LLM-generated slotQuestion!).
-        String normUserQuestion = normalizeUnitsForGrounding(userQuestion);
-        Set<String> userInputNums = extractFactNumbers(normUserQuestion);
-        Map<String, Set<String>> userInputUnits = extractNumUnitPairs(normUserQuestion);
+        // 1. Type the authentic user numbers STRICTLY from userQuestion (never from LLM-generated slotQuestion!):
+        //    scenario parameters (the asker's own situation) vs. fact assertions about an evidence attribute.
+        Set<String> labelAliases = buildLabelAliases(registeredNameAliases);
+        List<UserMention> userMentions = classifyUserMentions(
+                normalizeUnitsForGrounding(userQuestion), allFacts, labelAliases);
+        // Facts outside every entity scope (general rules such as "满199元免运费") stay valid inside entity paths.
+        Set<NumericMention> scopedFacts = Collections.newSetFromMap(new IdentityHashMap<>());
+        for (EvidenceScope sc : allScopes) scopedFacts.addAll(sc.facts());
+        List<NumericMention> unscopedFacts = allFacts.stream().filter(f -> !scopedFacts.contains(f)).toList();
+        CalendarDateSupport.TemporalIndex allTemporal = CalendarDateSupport.TemporalIndex.fromFacts(allFacts);
+        var ctx = new NumericContext(allEvidenceFactNums, allTemporal, userMentions, labelAliases, unscopedFacts);
 
         // 2. Extract claim fact numbers (with entity codes and ordinals stripped).
         Set<String> claimFactNums = extractFactNumbers(normClaim);
+        Set<String> softIssues = new LinkedHashSet<>();
         if (!claimFactNums.isEmpty()) {
             // 3. Entity-scoped verification (supports alphanumeric SKU/model codes AND registered Chinese product names,
             //    handles multi-entity comparison claims clause-by-clause, and rejects missing entities instead of skipping!).
             String entityError = verifyEntityScopes(
-                    normClaim, claimFactNums, allScopes, allEvidenceFactNums,
-                    userInputNums, registeredNameAliases, combinedNormEvidence);
+                    normClaim, claimFactNums, allScopes, registeredNameAliases, combinedNormEvidence, ctx, softIssues);
             if (entityError != null) {
                 return VerificationResult.fail(entityError);
             }
 
-            // 4. Verify every claim fact number is grounded in evidence, authentic user input, or a verified derivation.
-            Set<String> availableOperands = new HashSet<>(allEvidenceFactNums);
-            availableOperands.addAll(userInputNums);
-            for (String num : claimFactNums) {
-                if (allEvidenceFactNums.contains(num)) {
-                    continue;
-                }
-                if (userInputNums.contains(num)) {
-                    // Reject un-negated false user premise when evidence explicitly specifies a different value in the same unit!
-                    String premiseError = checkContradictedUserPremise(num, normClaim, userInputUnits, allowedEvidenceUnits, allEvidenceFactNums);
-                    if (premiseError != null) {
-                        return VerificationResult.fail(premiseError);
-                    }
-                    continue;
-                }
-                if (!isValidDerivation(num, normClaim, claimFactNums, availableOperands)) {
-                    return VerificationResult.fail("unsupported_number:" + num);
+            // 4. Every claim number or date/year, by position, must be an evidence attribute value, an eligible user
+            //    parameter, or a verified derivation from eligible operands (same evaluator as the entity paths).
+            String globalError = evaluateTextMentions(normClaim, allFacts, allEvidenceFactNums, allTemporal, ctx,
+                    normClaim, claimFactNums, null, null, null, softIssues);
+            if (globalError != null) {
+                return VerificationResult.fail(globalError);
+            }
+
+            // A sourced number can still be the wrong result of an explicit equation.
+            Matcher equation = EXPLICIT_FORMULA_PATTERN.matcher(normClaim);
+            while (equation.find()) {
+                if (!equation.group().contains("=")) continue;
+                if (!matchesOperation(equation.group(1), equation.group(2), equation.group(3),
+                        equation.group(4), equation.group(5), Double.parseDouble(equation.group(6)))) {
+                    return VerificationResult.fail("invalid_equation:" + equation.group(6));
                 }
             }
 
-            // 5. Strict unit consistency check BEFORE any lexical early return.
-            String unitError = checkUnitConsistency(normClaim, allowedEvidenceUnits, userInputNums);
+            // 5. Strict unit consistency check BEFORE any lexical early return or semantic deferral.
+            String unitError = checkUnitConsistency(normClaim, allowedEvidenceUnits, ctx);
             if (unitError != null) {
                 return VerificationResult.fail(unitError);
             }
@@ -184,29 +226,45 @@ public final class NumericEvidenceVerifier {
 
         // 6. Lexical / n-gram / numeric-anchored grounding check.
         double ngram = AnswerVerifier.supportScore(claim, fullCheckText);
-        if (ngram >= 0.25) return VerificationResult.ok();
-        double rawCov = RerankClient.termCoverage(claim, fullCheckText);
-        if (rawCov >= 0.35) return VerificationResult.ok();
-        double normNgram = AnswerVerifier.supportScore(normClaim, combinedNormEvidence);
-        if (normNgram >= 0.25) return VerificationResult.ok();
-        double normCov = RerankClient.termCoverage(normClaim, combinedNormEvidence);
-        if (normCov >= 0.30) return VerificationResult.ok();
-        if (!claimFactNums.isEmpty() && normCov >= 0.18) return VerificationResult.ok();
-
-        String diag = String.format(Locale.ROOT, "low_lexical_support(ngram=%.2f,cov=%.2f)", ngram, normCov);
-        if (!enforceLexicalGate) {
-            return VerificationResult.okWithDiagnostic(diag);
+        boolean lexicalOk = ngram >= 0.25;
+        double normCov = 0.0;
+        if (!lexicalOk) {
+            double rawCov = RerankClient.termCoverage(claim, fullCheckText);
+            lexicalOk = rawCov >= 0.35;
         }
-        return VerificationResult.fail(diag);
+        if (!lexicalOk) {
+            double normNgram = AnswerVerifier.supportScore(normClaim, combinedNormEvidence);
+            lexicalOk = normNgram >= 0.25;
+        }
+        if (!lexicalOk) {
+            normCov = RerankClient.termCoverage(normClaim, combinedNormEvidence);
+            lexicalOk = normCov >= 0.30 || (!claimFactNums.isEmpty() && normCov >= 0.18);
+        }
+
+        if (!lexicalOk) {
+            String diag = String.format(Locale.ROOT, "low_lexical_support(ngram=%.2f,cov=%.2f)", ngram, normCov);
+            if (!enforceLexicalGate) {
+                if (softIssues.isEmpty()) {
+                    return VerificationResult.okWithDiagnostic(diag);
+                }
+                return VerificationResult.deferToSemantic(softIssues.iterator().next(), List.copyOf(softIssues), diag);
+            }
+            softIssues.add(diag);
+            return VerificationResult.deferToSemantic(softIssues.iterator().next(), List.copyOf(softIssues), diag);
+        }
+        if (!softIssues.isEmpty()) {
+            return VerificationResult.deferToSemantic(softIssues.iterator().next(), List.copyOf(softIssues), null);
+        }
+        return VerificationResult.ok();
     }
 
     /**
      * Checks cross-entity numeric isolation for both single-entity and multi-entity (comparison) claims.
      */
     private static String verifyEntityScopes(String normClaim, Set<String> claimFactNums,
-                                             List<EvidenceScope> allScopes, Set<String> allEvidenceFactNums,
-                                             Set<String> userInputNums, Set<String> registeredNameAliases,
-                                             String combinedNormEvidence) {
+                                             List<EvidenceScope> allScopes, Set<String> registeredNameAliases,
+                                             String combinedNormEvidence, NumericContext ctx,
+                                             Set<String> softIssues) {
         List<String> allClaimEntities = extractAllClaimEntities(normClaim, registeredNameAliases);
         if (allClaimEntities.isEmpty()) {
             return null;
@@ -221,8 +279,9 @@ public final class NumericEvidenceVerifier {
         }
 
         if (allClaimEntities.size() == 1) {
-            return verifyClauseForEntity(allClaimEntities.getFirst(), normClaim, claimFactNums,
-                    allScopes, allEvidenceFactNums, userInputNums);
+            String entity = allClaimEntities.getFirst();
+            return verifyClauseForScopes(entity, scopesFor(List.of(entity), allScopes),
+                    normClaim, claimFactNums, null, null, ctx, softIssues);
         }
 
         // Multi-entity claim (e.g. comparison "SKU-BT01 618价 249元；SKU-KB02 618价 399元"):
@@ -233,71 +292,312 @@ public final class NumericEvidenceVerifier {
             if (clauseNums.isEmpty()) continue;
             List<String> clauseEntities = extractAllClaimEntities(clause, registeredNameAliases);
             if (clauseEntities.size() == 1) {
-                String err = verifyClauseForEntity(clauseEntities.getFirst(), clause, clauseNums,
-                        allScopes, allEvidenceFactNums, userInputNums);
+                String err = verifyClauseForScopes(clauseEntities.getFirst(), scopesFor(clauseEntities, allScopes),
+                        clause, clauseNums, null, null, ctx, softIssues);
                 if (err != null) return err;
             } else if (clauseEntities.size() >= 2) {
                 // Atomic clause naming >=2 entities (e.g. "A1与B2价差100元" or "A1和B2均为12个月"):
                 // Numbers must belong to the union of those named entities' scopes (or valid derivations of them),
                 // NOT a third unrelated entity!
-                Set<String> unionNums = new HashSet<>();
-                boolean anyMatched = false;
-                for (String ent : clauseEntities) {
-                    for (EvidenceScope sc : allScopes) {
-                        if (sc.matchesEntity(ent)) {
-                            unionNums.addAll(sc.factNumbers());
-                            anyMatched = true;
-                        }
-                    }
-                }
-                if (anyMatched) {
-                    Set<String> avail = new HashSet<>(unionNums);
-                    avail.addAll(userInputNums);
-                    for (String num : clauseNums) {
-                        if (unionNums.contains(num) || userInputNums.contains(num)) continue;
-                        if (isValidDerivation(num, clause, clauseNums, avail)
-                                || isValidDerivation(num, normClaim, claimFactNums, avail)) {
-                            continue;
-                        }
-                        if (allEvidenceFactNums.contains(num)) {
-                            return "cross_entity_numeric_mismatch:" + String.join("+", clauseEntities) + "->" + num;
-                        }
-                        return "unsupported_number:" + num;
-                    }
-                }
+                String err = verifyClauseForScopes(String.join("+", clauseEntities), scopesFor(clauseEntities, allScopes),
+                        clause, clauseNums, normClaim, claimFactNums, ctx, softIssues);
+                if (err != null) return err;
             }
         }
         return null;
     }
 
-    private static String verifyClauseForEntity(String entity, String clauseText, Set<String> clauseNums,
-                                                List<EvidenceScope> allScopes, Set<String> allEvidenceFactNums,
-                                                Set<String> userInputNums) {
-        List<EvidenceScope> matchingScopes = allScopes.stream()
-                .filter(s -> s.matchesEntity(entity))
-                .toList();
+    private static List<EvidenceScope> scopesFor(List<String> entities, List<EvidenceScope> allScopes) {
+        return allScopes.stream().filter(s -> entities.stream().anyMatch(s::matchesEntity)).toList();
+    }
+
+    private static String verifyClauseForScopes(String entityTag, List<EvidenceScope> matchingScopes,
+                                                String clauseText, Set<String> clauseNums,
+                                                String altDerivationText, Set<String> altDerivationNums,
+                                                NumericContext ctx, Set<String> softIssues) {
         if (matchingScopes.isEmpty()) {
             return null;
         }
-        Set<String> entityScopedNums = new HashSet<>();
-        for (EvidenceScope sc : matchingScopes) {
-            entityScopedNums.addAll(sc.factNumbers());
+        Set<String> scopeNums = new HashSet<>();
+        List<NumericMention> scopeFacts = new ArrayList<>(ctx.unscopedFacts());
+        for (NumericMention f : ctx.unscopedFacts()) {
+            if (!f.isTemporal()) scopeNums.add(f.value());
         }
-        Set<String> availableOperandsForEntity = new HashSet<>(entityScopedNums);
-        availableOperandsForEntity.addAll(userInputNums);
-        for (String num : clauseNums) {
-            if (entityScopedNums.contains(num) || userInputNums.contains(num)) {
-                continue;
+        for (EvidenceScope sc : matchingScopes) {
+            scopeNums.addAll(sc.factNumbers());
+            scopeFacts.addAll(sc.facts());
+        }
+        CalendarDateSupport.TemporalIndex scopeTemporal = CalendarDateSupport.TemporalIndex.fromFacts(scopeFacts);
+        return evaluateTextMentions(clauseText, scopeFacts, scopeNums, scopeTemporal, ctx,
+                clauseText, clauseNums, altDerivationText, altDerivationNums, entityTag, softIssues);
+    }
+
+    private static String evaluateTextMentions(String text, List<NumericMention> scopeFacts, Set<String> scopeNums,
+                                               CalendarDateSupport.TemporalIndex scopeTemporal, NumericContext ctx,
+                                               String derivationText, Set<String> derivationNums,
+                                               String altDerivationText, Set<String> altDerivationNums,
+                                               String entityTag, Set<String> softIssues) {
+        if (text == null || text.isBlank()) return null;
+        for (String sentence : CLAUSE_SPLIT_PATTERN.split(text)) {
+            if (sentence.isBlank()) continue;
+            List<NumericMention> mentions = NumericMention.extract(sentence);
+            for (int i = 0; i < mentions.size(); i++) {
+                NumericMention m = mentions.get(i);
+                String clauseYear = m.kind() == NumericMention.Kind.MONTH_DAY
+                        ? CalendarDateSupport.resolveClauseYear(mentions, i) : null;
+                String err = evaluateMention(m, scopeFacts, scopeNums, scopeTemporal, ctx, clauseYear,
+                        derivationText, derivationNums, altDerivationText, altDerivationNums, entityTag, softIssues);
+                if (err != null) return err;
             }
-            if (isValidDerivation(num, clauseText, clauseNums, availableOperandsForEntity)) {
-                continue;
-            }
-            if (allEvidenceFactNums.contains(num)) {
-                return "cross_entity_numeric_mismatch:" + entity + "->" + num;
-            }
-            return "unsupported_number:" + num;
         }
         return null;
+    }
+
+    /** Authentic user-question number with its role relative to the evidence. */
+    private record UserMention(NumericMention mention, boolean assertion, boolean contradicted) {
+        boolean eligibleOperand() {
+            return !assertion;
+        }
+    }
+
+    /**
+     * A user number is a fact ASSERTION when it is phrased as an attribute value ("售价是199元吗", "按10%赔付吗")
+     * and is CONTRADICTED only if a matching attribute has a different value. An unverified assertion cannot supply an operand.
+     * Everything else (e.g. "我实付199元", "购买20天了", "订单金额80元") is a SCENARIO parameter of the asker's situation.
+     */
+    private static List<UserMention> classifyUserMentions(String normUserQuestion, List<NumericMention> facts,
+                                                          Set<String> labelAliases) {
+        if (normUserQuestion == null || normUserQuestion.isBlank()) return List.of();
+        List<UserMention> out = new ArrayList<>();
+        for (String sentence : CLAUSE_SPLIT_PATTERN.split(normUserQuestion)) {
+            if (sentence.isBlank()) continue;
+            List<NumericMention> mentions = NumericMention.extract(sentence);
+            for (int i = 0; i < mentions.size(); i++) {
+                NumericMention m = mentions.get(i);
+                if (!m.assertive() || m.aspectMarked() || m.describesPayment() || m.negated()) {
+                    out.add(new UserMention(m, false, false));
+                    continue;
+                }
+                String clauseYear = m.kind() == NumericMention.Kind.MONTH_DAY
+                        ? CalendarDateSupport.resolveClauseYear(mentions, i) : null;
+                List<NumericMention> bound = facts.stream().filter(f -> m.binds(f, labelAliases)).toList();
+                if (bound.isEmpty()) {
+                    out.add(new UserMention(m, true, false));
+                } else {
+                    boolean consistent = bound.stream().anyMatch(f -> m.matchesBoundFact(f, clauseYear));
+                    out.add(new UserMention(m, true, !consistent));
+                }
+            }
+        }
+        return out;
+    }
+
+    private record NumericContext(Set<String> allEvidenceNums, CalendarDateSupport.TemporalIndex allTemporal,
+                                  List<UserMention> userMentions, Set<String> labelAliases,
+                                  List<NumericMention> unscopedFacts) {
+        Set<String> eligibleUserNums() {
+            Set<String> nums = new HashSet<>();
+            for (UserMention u : userMentions) {
+                if (u.eligibleOperand() && !u.mention().isTemporal()) nums.add(u.mention().value());
+            }
+            return nums;
+        }
+
+        Set<String> eligibleUserUnits(String num) {
+            Set<String> units = new HashSet<>();
+            for (UserMention u : userMentions) {
+                if (u.eligibleOperand() && !u.mention().isTemporal()
+                        && u.mention().sameValueAs(num) && !u.mention().unit().isEmpty()) {
+                    units.add(u.mention().unit());
+                }
+            }
+            return units;
+        }
+
+        /** Same value and compatible kind/unit as a user mention that is not a contradicted assertion. */
+        boolean echoesEligibleUserNumber(NumericMention m) {
+            return userMentions.stream().anyMatch(u -> u.eligibleOperand() && matchesUserMention(m, u.mention()));
+        }
+
+        boolean isAnyUserValue(String v) {
+            return userMentions.stream().anyMatch(u -> !u.mention().isTemporal() && u.mention().sameValueAs(v));
+        }
+
+        boolean isAnyUserTemporal(NumericMention m) {
+            return userMentions.stream().anyMatch(u -> u.mention().isTemporal() && matchesUserMention(m, u.mention()));
+        }
+
+        private static boolean matchesUserMention(NumericMention claimMention, NumericMention userMention) {
+            if (claimMention.sameTypedValue(userMention)) return true;
+            return claimMention.kind() == NumericMention.Kind.CALENDAR_YEAR
+                    && claimMention.value().equals(CalendarDateSupport.yearOf(userMention));
+        }
+
+        /** A contradicted user assertion with the same value AND compatible kind/unit as {@code m}. */
+        UserMention contradictedAssertion(NumericMention m) {
+            return userMentions.stream()
+                    .filter(u -> u.contradicted() && matchesUserMention(m, u.mention()))
+                    .findFirst().orElse(null);
+        }
+
+        String userUnitsWithOtherDimension(NumericMention m) {
+            if (m.isTemporal()) return null;
+            for (UserMention u : userMentions) {
+                if (u.eligibleOperand() && !u.mention().isTemporal()
+                        && m.sameValueAs(u.mention().value())
+                        && !NumericMention.unitsCompatible(m.unit(), u.mention().unit())) {
+                    return u.mention().unit();
+                }
+            }
+            return null;
+        }
+    }
+
+    /**
+     * Evaluates ONE positioned claim number or temporal mention against a fact scope (all facts, or one entity's facts).
+     * Shared by the single-entry, joint and entity paths, independent of STRICT/LEAN lexical profile.
+     *
+     * @return failure reason, or null when the mention is grounded
+     */
+    private static String evaluateMention(NumericMention m, List<NumericMention> scopeFacts, Set<String> scopeNums,
+                                          CalendarDateSupport.TemporalIndex scopeTemporal, NumericContext ctx,
+                                          String clauseYear, String derivationText, Set<String> derivationNums,
+                                          String altDerivationText, Set<String> altDerivationNums, String entityTag,
+                                          Set<String> softIssues) {
+        String v = m.value();
+        String displayVal = (m.kind() == NumericMention.Kind.MONTH_DAY && clauseYear != null)
+                ? CalendarDateSupport.resolveMonthDayWithYear(v, clauseYear) : v;
+        // (a) Locally negated value ("售价不是199元", "不是2025年"): states nothing; may only echo a value that was given.
+        if (m.negated()) {
+            if (m.isTemporal()) {
+                if (ctx.allTemporal().supports(m, clauseYear) || ctx.isAnyUserTemporal(m)) return null;
+                return "unsupported_number:" + displayVal;
+            }
+            if (ctx.allEvidenceNums().contains(v) || ctx.isAnyUserValue(v)) return null;
+            return "unsupported_number:" + v;
+        }
+        // (b) The asker's own situation restated as a measured quantity ("您购买20天", "已80小时未发货", "您于2026-06-10下单").
+        if (!m.assertive() && (m.aspectMarked() || m.personMarked()) && ctx.echoesEligibleUserNumber(m)) {
+            return null;
+        }
+        // (c) Attribute binding: the mention states the value of an evidence attribute -> must equal that attribute's
+        //     value; another field holding the same value (e.g. "满199元") never vouches for it.
+        List<NumericMention> bound = scopeFacts.stream().filter(f -> m.binds(f, ctx.labelAliases())).toList();
+        if (!bound.isEmpty()) {
+            List<NumericMention> matching = bound.stream().filter(f -> m.matchesBoundFact(f, clauseYear)).toList();
+            if (!matching.isEmpty()) {
+                boolean hasStrongMismatch = !m.isTemporal() && bound.stream()
+                        .anyMatch(f -> !m.matchesBoundFact(f, clauseYear) && m.stronglyBinds(f, ctx.labelAliases()));
+                boolean hasStrongMatch = matching.stream()
+                        .anyMatch(f -> m.stronglyBinds(f, ctx.labelAliases()) || m.strongLabelMatch(f, ctx.labelAliases()));
+                if (!hasStrongMismatch || hasStrongMatch) {
+                    return null;
+                }
+            }
+            String unit = m.unit();
+            String tag = unit.isEmpty() ? displayVal : displayVal + "(" + unit + ")";
+            if (ctx.contradictedAssertion(m) != null) return "user_premise_contradicts_evidence:" + tag;
+            // A scenario value can supply an input, never redefine a rule or a named attribute.
+            boolean userInput = ctx.echoesEligibleUserNumber(m);
+            // The label preceding an expression describes its result, not its first operand.
+            boolean operand = userInput && m.right().matches("[+*/×÷-]");
+            if (userInput && (m.isTemporal() || m.threshold() || (m.assertive() && !operand)
+                    || bound.stream().anyMatch(f -> m.strongLabelMatch(f, ctx.labelAliases())))) {
+                return "user_parameter_misbound:" + tag;
+            }
+            if (m.isTemporal()) {
+                if (scopeTemporal.supports(m, clauseYear)) return "attribute_value_mismatch:" + tag;
+                if (entityTag != null && ctx.allTemporal().supports(m, clauseYear)) {
+                    return "cross_entity_numeric_mismatch:" + entityTag + "->" + displayVal;
+                }
+                if (ctx.allTemporal().supports(m, clauseYear)) return "attribute_value_mismatch:" + tag;
+                return "unsupported_number:" + displayVal;
+            }
+            boolean hasStrongBinding = bound.stream().anyMatch(f -> m.stronglyBinds(f, ctx.labelAliases()));
+            if (!hasStrongBinding) {
+                // Weak-only binding against rule bounds must not falsely reject a verified arithmetic derivation
+                // (e.g. a derived percentage/difference compared against min/max bounds sharing the same lineKey).
+                if (!m.hasThresholdCue() && bound.stream().allMatch(NumericMention::hasThresholdCue)) {
+                    Set<String> operands = new HashSet<>(scopeNums);
+                    operands.addAll(ctx.eligibleUserNums());
+                    if (isValidDerivation(v, derivationText, derivationNums, operands)
+                            || (altDerivationText != null && isValidDerivation(v, altDerivationText, altDerivationNums, operands))) {
+                        return null;
+                    }
+                }
+                // Weak-association ambiguity: same entity has a same-value compatible-unit source.
+                // Do NOT short-circuit before verifying subsequent numbers, entity scopes, and unit consistency.
+                if (userInput || hasSameValueCompatibleUnit(m, scopeFacts)) {
+                    softIssues.add("weak_attribute_binding:" + tag);
+                    return null;
+                }
+            }
+            if (scopeNums.contains(v)) return "attribute_value_mismatch:" + tag;
+            if (entityTag != null && ctx.allEvidenceNums().contains(v)) {
+                return "cross_entity_numeric_mismatch:" + entityTag + "->" + v;
+            }
+            if (ctx.allEvidenceNums().contains(v)) return "attribute_value_mismatch:" + tag;
+            return "unsupported_number:" + v;
+        }
+        // (d) Unbound temporal mention: strictly grounded against same-entity authorized temporal evidence.
+        if (m.isTemporal()) {
+            UserMention contra = ctx.contradictedAssertion(m);
+            if (contra != null) {
+                String unit = !m.unit().isEmpty() ? m.unit() : contra.mention().unit();
+                String tag = unit.isEmpty() ? displayVal : displayVal + "(" + unit + ")";
+                return "user_premise_contradicts_evidence:" + tag;
+            }
+            if (scopeTemporal.supports(m, clauseYear)) return null;
+            if (ctx.echoesEligibleUserNumber(m)) return null;
+            if (entityTag != null && ctx.allTemporal().supports(m, clauseYear)) {
+                return "cross_entity_numeric_mismatch:" + entityTag + "->" + displayVal;
+            }
+            return "unsupported_number:" + displayVal;
+        }
+        // (e) Unbound ordinary number.
+        if (m.threshold() && scopeFacts.stream().anyMatch(f -> f.kind() == NumericMention.Kind.NUMBER
+                && f.threshold() && m.sameValueAs(f.value()))) {
+            return null;
+        }
+        UserMention contra = ctx.contradictedAssertion(m);
+        if (contra != null) {
+            String unit = !m.unit().isEmpty() ? m.unit() : contra.mention().unit();
+            return "user_premise_contradicts_evidence:" + v + "(" + unit + ")";
+        }
+        if (scopeNums.contains(v)) return null;
+        if (m.unit().isEmpty() && CalendarDateSupport.isCalendarYearValue(v)
+                && scopeTemporal.calendarYears().contains(v)) {
+            return null;
+        }
+        if (ctx.echoesEligibleUserNumber(m)) return null;
+        Set<String> operands = new HashSet<>(scopeNums);
+        operands.addAll(ctx.eligibleUserNums());
+        if (isValidDerivation(v, derivationText, derivationNums, operands)
+                || (altDerivationText != null && isValidDerivation(v, altDerivationText, altDerivationNums, operands))) {
+            return null;
+        }
+        String otherUnit = ctx.userUnitsWithOtherDimension(m);
+        if (otherUnit != null) {
+            return "unit_mismatch:" + v + "(" + m.unit() + "!=[" + otherUnit + "])";
+        }
+        if (entityTag != null && (ctx.allEvidenceNums().contains(v)
+                || (m.unit().isEmpty() && CalendarDateSupport.isCalendarYearValue(v)
+                && ctx.allTemporal().calendarYears().contains(v)))) {
+            return "cross_entity_numeric_mismatch:" + entityTag + "->" + v;
+        }
+        return "unsupported_number:" + v;
+    }
+
+    private static boolean hasSameValueCompatibleUnit(NumericMention m, List<NumericMention> scopeFacts) {
+        if (m == null || m.isTemporal() || scopeFacts == null) return false;
+        for (NumericMention f : scopeFacts) {
+            if (f != null && f.kind() == NumericMention.Kind.NUMBER
+                    && m.sameValueAs(f.value())
+                    && NumericMention.unitsCompatible(m.unit(), f.unit())) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static List<String> splitIntoEntityClauses(String normClaim, Set<String> registeredNameAliases) {
@@ -342,27 +642,18 @@ public final class NumericEvidenceVerifier {
     }
 
     /**
-     * Prevents affirmative hallucination of a false numeric premise from the user question
-     * (e.g. user asks "K87 电池容量是 5000mAh 吗？", evidence says "4000mAh", claim affirms "K87 电池容量为 5000mAh").
+     * Entity names (and their code-stripped forms) are removed from attribute labels before bigram comparison, so two
+     * numbers never count as the same attribute merely because both sentences mention the same product name.
      */
-    private static String checkContradictedUserPremise(String num, String normClaim,
-                                                       Map<String, Set<String>> userInputUnits,
-                                                       Map<String, Set<String>> evidenceUnits,
-                                                       Set<String> allEvidenceFactNums) {
-        Set<String> uUnits = userInputUnits.get(num);
-        if (uUnits == null || uUnits.isEmpty()) return null;
-        // Skip check if the claim explicitly negates/corrects the premise (e.g. "不是 5000mAh，实际为 4000mAh").
-        if (NEGATION_CUES.stream().anyMatch(normClaim::contains)) return null;
-        // Skip currency/amount user inputs (e.g. "80元订单", "600元实付") because order amounts legitimately coexist with policy yuan thresholds.
-        for (String u : uUnits) {
-            if ("元".equals(u) || "%".equals(u)) continue;
-            boolean evidenceHasDifferentValueInSameUnit = evidenceUnits.entrySet().stream()
-                    .anyMatch(e -> !e.getKey().equals(num) && e.getValue().contains(u));
-            if (evidenceHasDifferentValueInSameUnit && !allEvidenceFactNums.contains(num)) {
-                return "user_premise_contradicts_evidence:" + num + "(" + u + ")";
-            }
+    private static Set<String> buildLabelAliases(Set<String> registeredNameAliases) {
+        Set<String> out = new LinkedHashSet<>();
+        for (String alias : registeredNameAliases) {
+            if (alias == null || alias.isBlank()) continue;
+            out.add(alias);
+            String stripped = ENTITY_CODE_PATTERN.matcher(alias).replaceAll(" ").replaceAll("\\s+", " ").strip();
+            if (stripped.length() >= 2) out.add(stripped);
         }
-        return null;
+        return out;
     }
 
     /**
@@ -476,26 +767,32 @@ public final class NumericEvidenceVerifier {
         }
     }
 
-    private static String checkUnitConsistency(String normClaim, Map<String, Set<String>> evPairs, Set<String> userInputNums) {
-        Map<String, Set<String>> claimPairs = extractNumUnitPairs(normClaim);
-        if (claimPairs.isEmpty()) return null;
-        for (var entry : claimPairs.entrySet()) {
-            String num = entry.getKey();
-            if (userInputNums.contains(num) && !evPairs.containsKey(num)) {
+    /**
+     * Position-aware unit check: a claim number carrying a unit must match a unit the evidence uses for that number,
+     * unless the claim merely restates the asker's own (non-contradicted) parameter in its own unit or negates it.
+     */
+    private static String checkUnitConsistency(String normClaim, Map<String, Set<String>> evPairs, NumericContext ctx) {
+        for (NumericMention m : NumericMention.extract(normClaim)) {
+            if (m.isTemporal() || m.unit().isEmpty() || m.negated()) continue;
+            String num = m.value();
+            boolean userEcho = ctx.echoesEligibleUserNumber(m) && !ctx.eligibleUserUnits(num).isEmpty();
+            if (userEcho || (ctx.isAnyUserValue(num) && !evPairs.containsKey(num))) {
                 continue;
             }
             Set<String> evUnitsForNum = evPairs.get(num);
             if (evUnitsForNum == null || evUnitsForNum.isEmpty()) continue;
-            for (String claimUnit : entry.getValue()) {
-                if (!evUnitsForNum.contains(claimUnit)) {
-                    return "unit_mismatch:" + num + "(" + claimUnit + "!=" + evUnitsForNum + ")";
-                }
+            boolean compatible = evUnitsForNum.stream().anyMatch(u -> NumericMention.unitsCompatible(m.unit(), u));
+            if (!compatible) {
+                return "unit_mismatch:" + num + "(" + m.unit() + "!=" + evUnitsForNum + ")";
             }
         }
         return null;
     }
 
-    private record EvidenceScope(Set<String> codes, Set<String> nameAliases, Set<String> factNumbers) {
+    private record ParsedEvidence(List<EvidenceScope> scopes, List<NumericMention> facts, Set<String> numberValues) {}
+
+    private record EvidenceScope(Set<String> codes, Set<String> nameAliases, Set<String> factNumbers,
+                                 List<NumericMention> facts) {
         boolean matchesEntity(String entity) {
             return codes.contains(entity) || nameAliases.contains(entity);
         }
@@ -511,18 +808,28 @@ public final class NumericEvidenceVerifier {
      *  - Markdown table rows: each data row is an isolated scope (inheriting column header numbers, e.g. "618价")
      *  - Markdown heading / entity-header blocks: heading + subsequent subordinate bullet/detail lines
      *    until the next heading, table row, or line introducing a different entity
+     * Alongside the scopes it returns every positioned numeric/temporal fact (line facts with their local labels, table
+     * cells labelled by their column header and header-inferred unit), so claim mentions can be bound to attributes.
      */
-    private static List<EvidenceScope> parseEvidenceScopes(String rawBody, String normBody, String normHeadingMeta) {
+    private static ParsedEvidence parseEvidenceScopes(String rawBody, String normBody, String normHeadingMeta) {
         List<EvidenceScope> scopes = new ArrayList<>();
+        List<NumericMention> allFacts = new ArrayList<>();
+        Set<String> allNumberValues = new HashSet<>();
         String[] rawLines = (rawBody == null ? "" : rawBody).split("\\r?\\n");
         String[] normLines = normBody.split("\\r?\\n");
         List<String> metaCodes = extractEntityCodes(normHeadingMeta);
-        Set<String> metaNums = extractFactNumbers(normHeadingMeta);
+        List<NumericMention> metaFacts = NumericMention.extract(normHeadingMeta);
+        Set<String> metaNums = extractNonTemporalValues(metaFacts);
+        allFacts.addAll(metaFacts);
+        allNumberValues.addAll(metaNums);
 
         Set<String> activeCodes = new LinkedHashSet<>(metaCodes);
         Set<String> activeAliases = new LinkedHashSet<>();
         Set<String> activeBlockNums = new LinkedHashSet<>(metaNums);
+        List<NumericMention> activeFacts = new ArrayList<>(metaFacts);
         Set<String> activeTableHeaderNums = Set.of();
+        List<NumericMention> activeTableHeaderTemporal = List.of();
+        String[] activeHeaders = null;
         int nameColIdx = -1;
 
         for (int i = 0; i < normLines.length; i++) {
@@ -531,50 +838,70 @@ public final class NumericEvidenceVerifier {
             if (line.isEmpty()) continue;
 
             // 1. Markdown table row: strictly isolated single-row scope
-            if (line.startsWith("|") && line.endsWith("|")) {
+            if (line.startsWith("|") && line.endsWith("|") && line.length() >= 2) {
                 String inner = line.substring(1, line.length() - 1).strip();
                 if (inner.replaceAll("[\\s|\\-:]", "").isEmpty()) {
                     continue; // separator row
                 }
                 if (i + 1 < normLines.length) {
                     String nxt = normLines[i + 1].strip();
-                    if (nxt.startsWith("|") && nxt.endsWith("|")
+                    if (nxt.startsWith("|") && nxt.endsWith("|") && nxt.length() >= 2
                             && nxt.substring(1, nxt.length() - 1).replaceAll("[\\s|\\-:]", "").isEmpty()) {
-                        activeTableHeaderNums = extractFactNumbers(line);
+                        List<NumericMention> headerMentions = NumericMention.extract(line);
+                        activeTableHeaderNums = extractNonTemporalValues(headerMentions);
+                        activeTableHeaderTemporal = headerMentions.stream().filter(NumericMention::isTemporal).toList();
+                        allNumberValues.addAll(activeTableHeaderNums);
+                        allFacts.addAll(activeTableHeaderTemporal);
                         nameColIdx = findNameColumnIndex(rawLine);
+                        activeHeaders = rawLine.startsWith("|") && rawLine.endsWith("|") && rawLine.length() >= 2
+                                ? rawLine.substring(1, rawLine.length() - 1).split("\\|") : null;
                         continue; // header row
                     }
                 }
+                String[] cells = line.substring(1, line.length() - 1).split("\\|");
                 Set<String> rowCodes = new LinkedHashSet<>(extractEntityCodes(line));
                 Set<String> rowAliases = new LinkedHashSet<>();
-                if (nameColIdx >= 0) {
-                    String[] cells = line.substring(1, line.length() - 1).split("\\|");
-                    if (nameColIdx < cells.length) {
-                        String alias = cleanProductAlias(cells[nameColIdx]);
-                        if (alias != null) rowAliases.add(alias);
+                if (nameColIdx >= 0 && nameColIdx < cells.length) {
+                    String alias = cleanProductAlias(cells[nameColIdx]);
+                    if (alias != null) rowAliases.add(alias);
+                }
+                List<NumericMention> rowFacts = new ArrayList<>();
+                for (int c = 0; c < cells.length; c++) {
+                    String header = activeHeaders != null && c < activeHeaders.length ? activeHeaders[c] : null;
+                    String headerLabel = header == null ? null : normalizeUnitsForGrounding(header);
+                    String inferred = header == null ? null : inferUnitFromHeader(header);
+                    for (NumericMention cm : NumericMention.extract(cells[c])) {
+                        rowFacts.add(header == null ? cm : cm.withColumn(headerLabel, inferred));
                     }
                 }
-                Set<String> rowNums = new LinkedHashSet<>(extractFactNumbers(line));
+                rowFacts.addAll(activeTableHeaderTemporal);
+                rowFacts.addAll(metaFacts);
+                allFacts.addAll(rowFacts);
+                Set<String> rowNums = new LinkedHashSet<>(extractNonTemporalValues(rowFacts));
                 rowNums.addAll(activeTableHeaderNums);
                 rowNums.addAll(metaNums);
-                if ((!rowCodes.isEmpty() || !rowAliases.isEmpty()) && !rowNums.isEmpty()) {
-                    scopes.add(new EvidenceScope(rowCodes, rowAliases, rowNums));
+                allNumberValues.addAll(rowNums);
+                if ((!rowCodes.isEmpty() || !rowAliases.isEmpty()) && (!rowNums.isEmpty() || !rowFacts.isEmpty())) {
+                    scopes.add(new EvidenceScope(rowCodes, rowAliases, rowNums, rowFacts));
                 }
                 continue;
             }
             activeTableHeaderNums = Set.of();
+            activeTableHeaderTemporal = List.of();
+            activeHeaders = null;
             nameColIdx = -1;
 
             List<String> lineCodes = extractEntityCodes(line);
-            Set<String> lineNums = extractFactNumbers(line);
+            List<NumericMention> lineFacts = NumericMention.extract(line);
+            Set<String> lineNums = extractNonTemporalValues(lineFacts);
+            allFacts.addAll(lineFacts);
+            allNumberValues.addAll(lineNums);
 
             boolean isHeading = MARKDOWN_HEADING_PATTERN.matcher(line).matches();
             boolean isListItem = LIST_ITEM_PATTERN.matcher(line).matches();
 
             if (isHeading) {
-                if ((!activeCodes.isEmpty() || !activeAliases.isEmpty()) && !activeBlockNums.isEmpty()) {
-                    scopes.add(new EvidenceScope(new LinkedHashSet<>(activeCodes), new LinkedHashSet<>(activeAliases), new LinkedHashSet<>(activeBlockNums)));
-                }
+                flushScope(scopes, activeCodes, activeAliases, activeBlockNums, activeFacts);
                 activeCodes = new LinkedHashSet<>(lineCodes);
                 activeAliases = extractHeadingAliases(line);
                 if (activeCodes.isEmpty() && activeAliases.isEmpty()) {
@@ -582,6 +909,8 @@ public final class NumericEvidenceVerifier {
                 }
                 activeBlockNums = new LinkedHashSet<>(metaNums);
                 activeBlockNums.addAll(lineNums);
+                activeFacts = new ArrayList<>(metaFacts);
+                activeFacts.addAll(lineFacts);
                 continue;
             }
 
@@ -589,29 +918,45 @@ public final class NumericEvidenceVerifier {
                 final Set<String> currentCodes = activeCodes;
                 boolean introducesDifferent = lineCodes.stream().anyMatch(e -> !currentCodes.contains(e));
                 if (introducesDifferent) {
-                    if ((!activeCodes.isEmpty() || !activeAliases.isEmpty()) && !activeBlockNums.isEmpty()) {
-                        scopes.add(new EvidenceScope(new LinkedHashSet<>(activeCodes), new LinkedHashSet<>(activeAliases), new LinkedHashSet<>(activeBlockNums)));
-                    }
+                    flushScope(scopes, activeCodes, activeAliases, activeBlockNums, activeFacts);
                     activeCodes = new LinkedHashSet<>(lineCodes);
                     activeAliases = extractPrefixLabelAlias(line);
                     activeBlockNums = new LinkedHashSet<>(metaNums);
                     activeBlockNums.addAll(lineNums);
+                    activeFacts = new ArrayList<>(metaFacts);
+                    activeFacts.addAll(lineFacts);
                     continue;
                 }
                 activeBlockNums.addAll(lineNums);
+                activeFacts.addAll(lineFacts);
                 continue;
             }
 
             // Detail / bullet line with no new entity code belongs to the current active heading/entity block.
-            if ((!activeCodes.isEmpty() || !activeAliases.isEmpty()) && (isListItem || !lineNums.isEmpty())) {
+            if ((!activeCodes.isEmpty() || !activeAliases.isEmpty()) && (isListItem || !lineNums.isEmpty() || !lineFacts.isEmpty())) {
                 activeBlockNums.addAll(lineNums);
+                activeFacts.addAll(lineFacts);
             }
         }
 
-        if ((!activeCodes.isEmpty() || !activeAliases.isEmpty()) && !activeBlockNums.isEmpty()) {
-            scopes.add(new EvidenceScope(new LinkedHashSet<>(activeCodes), new LinkedHashSet<>(activeAliases), new LinkedHashSet<>(activeBlockNums)));
+        flushScope(scopes, activeCodes, activeAliases, activeBlockNums, activeFacts);
+        return new ParsedEvidence(scopes, allFacts, allNumberValues);
+    }
+
+    private static Set<String> extractNonTemporalValues(List<NumericMention> facts) {
+        Set<String> out = new LinkedHashSet<>();
+        for (NumericMention f : facts) {
+            if (!f.isTemporal()) out.add(f.value());
         }
-        return scopes;
+        return out;
+    }
+
+    private static void flushScope(List<EvidenceScope> scopes, Set<String> codes, Set<String> aliases,
+                                   Set<String> nums, List<NumericMention> facts) {
+        if ((!codes.isEmpty() || !aliases.isEmpty()) && (!nums.isEmpty() || !facts.isEmpty())) {
+            scopes.add(new EvidenceScope(new LinkedHashSet<>(codes), new LinkedHashSet<>(aliases),
+                    new LinkedHashSet<>(nums), List.copyOf(facts)));
+        }
     }
 
     private static int findNameColumnIndex(String rawHeaderLine) {
@@ -705,6 +1050,7 @@ public final class NumericEvidenceVerifier {
         if (h.contains("月数") || h.contains("个月")) return "个月";
         if (h.contains("天数") || h.endsWith("天")) return "天";
         if (h.contains("小时")) return "h";
+        if (CalendarDateSupport.isDurationYearHeader(h)) return "年";
         return null;
     }
 

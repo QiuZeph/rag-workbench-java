@@ -7,7 +7,6 @@ import com.ragworkbench.contract.*;
 import com.ragworkbench.error.RagException;
 import com.ragworkbench.generate.AnswerVerifier;
 import com.ragworkbench.generate.ChatService;
-import com.ragworkbench.generate.CitationParser;
 import com.ragworkbench.generate.agentic.AgenticModels.*;
 import com.ragworkbench.provider.*;
 import com.ragworkbench.provider.LlmCompletionRequest.Message;
@@ -26,12 +25,13 @@ import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 
 import java.io.IOException;
-import java.text.Normalizer;
 import java.util.*;
 import java.util.concurrent.*;
 import java.util.function.Consumer;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
+
+import static com.ragworkbench.generate.agentic.FollowUpPolicy.normalizeQuery;
 
 @Service
 public class AgenticRagService {
@@ -113,6 +113,9 @@ public class AgenticRagService {
 
             // Iterative Research -> Draft -> SCA -> conditional Rewrite loop
             boolean skipDraftAndScaThisRound = false;
+            boolean lastRewriteCountedNoProgress = false;
+            FollowUpPolicy.ProgressSnapshot prevProgress = null;
+            Set<String> pendingEvalRewrittenSlots = Set.of();
             for (int round = 1; round <= properties.maxRounds(); round++) {
                 cancel.throwIfCancelled();
                 state.round(round);
@@ -127,10 +130,22 @@ public class AgenticRagService {
                 recordStage(progressSink, state, "research", round, elapsedMs(researchStart),
                         "已完成第 " + round + " 轮槽位调研与证据核验", null);
 
-                boolean runEvaluation = !skipDraftAndScaThisRound || researchAdded > 0;
+                boolean viewsUnchanged = false;
+                if (round >= 2
+                        && researchAdded == 0
+                        && !skipDraftAndScaThisRound
+                        && state.lastDraftViewSig() != null
+                        && state.lastScaEvidenceSig() != null) {
+                    var currentDraftView = EvidenceViewSelector.selectDraftView(state, properties);
+                    var currentScaView = EvidenceViewSelector.selectScaView(state, properties);
+                    viewsUnchanged = state.lastDraftViewSig().equals(
+                                    EvidenceViewSelector.viewSlotSignature(currentDraftView, state.slots()))
+                            && state.lastScaEvidenceSig().equals(
+                                    EvidenceViewSelector.viewSlotSignature(currentScaView.entries(), state.slots()));
+                }
+                boolean runEvaluation = (!skipDraftAndScaThisRound && !viewsUnchanged) || researchAdded > 0;
                 skipDraftAndScaThisRound = false;
                 if (runEvaluation) {
-                    int prevCovered = state.coveredSlots();
                     String prevScaViewId = state.lastScaViewId();
 
                     // Stage 5: Draft
@@ -144,7 +159,7 @@ public class AgenticRagService {
                     String currentScaViewId = runSca(state, budget, online, cancel);
                     boolean hasClarificationGap = state.clarificationNeeded();
                     boolean allCovered = allRequiredSupported(state) && !hasClarificationGap;
-                    boolean rewritable = hasRewritableGap(state);
+                    boolean rewritable = !FollowUpPolicy.targets(state, properties.maxNoProgressRounds()).isEmpty();
                     boolean hasGrounded = hasAnswerableGroundedContent(state);
                     recordStage(progressSink, state, "sca", round, elapsedMs(scaStart),
                             allCovered ? "全部必需槽位已获充分支持"
@@ -171,15 +186,52 @@ public class AgenticRagService {
                         // Partial answer + clarification: exit retrieval loop and synthesize grounded slots + clarification prompt.
                         break;
                     }
-                    if (state.coveredSlots() > prevCovered) {
-                        state.resetNoProgressRounds();
-                    } else if (round >= 2 && prevScaViewId != null && prevScaViewId.equals(currentScaViewId)) {
-                        int stale = state.incrementNoProgressRounds();
-                        if (stale >= properties.maxNoProgressRounds()) {
-                            recordRoundTrace(state, round, "sca_view_unchanged_no_progress", List.of());
-                            state.terminationReason("sca_view_unchanged_no_progress");
-                            break;
+                    var currProgress = FollowUpPolicy.ProgressSnapshot.capture(state);
+                    if (round >= 2 && prevProgress != null) {
+                        if (currProgress.hasAnyProgressFrom(prevProgress)) {
+                            state.resetNoProgressRounds();
+                            for (var slot : state.slots()) {
+                                if (currProgress.slotProgressedFrom(slot.slotId(), prevProgress)) {
+                                    state.resetSlotNoProgressRounds(slot.slotId());
+                                } else if (slot.status() != SlotStatus.SUPPORTED && pendingEvalRewrittenSlots.contains(slot.slotId())) {
+                                    state.incrementSlotNoProgressRounds(slot.slotId());
+                                }
+                            }
+                        } else {
+                            int stale = lastRewriteCountedNoProgress
+                                    ? state.consecutiveNoProgressRounds()
+                                    : state.incrementNoProgressRounds();
+                            for (String sid : pendingEvalRewrittenSlots) {
+                                state.incrementSlotNoProgressRounds(sid);
+                            }
+                            if (stale >= properties.maxNoProgressRounds()) {
+                                boolean scaViewUnchanged = prevScaViewId != null && prevScaViewId.equals(currentScaViewId);
+                                String terminationReason = scaViewUnchanged
+                                        ? "sca_view_unchanged_no_progress" : "no_substantive_progress";
+                                String traceReason = scaViewUnchanged
+                                        ? "sca_view_unchanged_no_progress" : "no_slot_progress";
+                                recordRoundTrace(state, round, traceReason, List.of());
+                                state.terminationReason(terminationReason);
+                                break;
+                            }
                         }
+                    }
+                    lastRewriteCountedNoProgress = false;
+                    pendingEvalRewrittenSlots = Set.of();
+                    prevProgress = currProgress;
+                } else if (!pendingEvalRewrittenSlots.isEmpty()) {
+                    int stale = lastRewriteCountedNoProgress
+                            ? state.consecutiveNoProgressRounds()
+                            : state.incrementNoProgressRounds();
+                    for (String sid : pendingEvalRewrittenSlots) {
+                        state.incrementSlotNoProgressRounds(sid);
+                    }
+                    lastRewriteCountedNoProgress = false;
+                    pendingEvalRewrittenSlots = Set.of();
+                    if (stale >= properties.maxNoProgressRounds()) {
+                        recordRoundTrace(state, round, "sca_view_unchanged_no_progress", List.of());
+                        state.terminationReason("sca_view_unchanged_no_progress");
+                        break;
                     }
                 }
 
@@ -188,12 +240,19 @@ public class AgenticRagService {
                     state.terminationReason("max_rounds_reached");
                     break;
                 }
-                if (!hasRewritableGap(state)) {
-                    String reason = state.clarificationNeeded()
+                if (FollowUpPolicy.targets(state, properties.maxNoProgressRounds()).isEmpty()) {
+                    String terminationReason = state.clarificationNeeded()
                             ? "clarification_needed"
-                            : (state.conflictSlots() > 0 ? "conflict_detected" : "no_rewritable_gap");
-                    recordRoundTrace(state, round, reason, List.of());
-                    state.terminationReason(reason);
+                            : (state.conflictSlots() > 0 ? "conflict_detected"
+                                    : (state.consecutiveNoProgressRounds() >= properties.maxNoProgressRounds()
+                                            ? "no_substantive_progress" : "no_rewritable_gap"));
+                    String traceReason = state.clarificationNeeded()
+                            ? "clarification_needed"
+                            : (state.conflictSlots() > 0 ? "conflict_detected"
+                                    : (state.consecutiveNoProgressRounds() >= properties.maxNoProgressRounds()
+                                            ? "no_slot_progress" : "no_rewritable_gap"));
+                    recordRoundTrace(state, round, traceReason, List.of());
+                    state.terminationReason(terminationReason);
                     break;
                 }
                 if (budget.isExhausted() || !budget.hasResearchTimeBudget()) {
@@ -211,13 +270,32 @@ public class AgenticRagService {
                     state.terminationReason("duplicate_queries");
                     shouldContinue = false;
                 } else if (rewriteOutcome.newMissingSlotLinks() > 0) {
-                    state.resetNoProgressRounds();
+                    // Candidate new evidence linked to missing/conflict slots; wait for next round's SCA
+                    // to confirm actual slot/fact progress before resetting global no-progress counters.
+                    var pending = new LinkedHashSet<String>();
+                    for (String sid : rewriteOutcome.targetedSlots()) {
+                        if (rewriteOutcome.slotNewPoolEntries().getOrDefault(sid, 0) == 0
+                                && rewriteOutcome.slotNewLinks().getOrDefault(sid, 0) == 0) {
+                            state.incrementSlotNoProgressRounds(sid);
+                        } else {
+                            pending.add(sid);
+                        }
+                    }
+                    pendingEvalRewrittenSlots = Set.copyOf(pending);
+                    lastRewriteCountedNoProgress = false;
                     shouldContinue = true;
                 } else {
                     int stale = state.incrementNoProgressRounds();
+                    for (String sid : rewriteOutcome.targetedSlots()) {
+                        state.incrementSlotNoProgressRounds(sid);
+                    }
+                    pendingEvalRewrittenSlots = Set.of();
+                    lastRewriteCountedNoProgress = true;
                     if (stale >= properties.maxNoProgressRounds()) {
-                        state.terminationReason(rewriteOutcome.newPoolEntries() == 0
-                                ? "no_new_evidence" : "no_substantive_progress");
+                        state.terminationReason(rewriteOutcome.truncatedOutput()
+                                ? "no_substantive_progress"
+                                : (rewriteOutcome.newPoolEntries() == 0
+                                        ? "no_new_evidence" : "no_substantive_progress"));
                         shouldContinue = false;
                     } else {
                         // Do not prematurely abort on a single unproductive round while retry headroom remains;
@@ -271,7 +349,7 @@ public class AgenticRagService {
         boolean isFinishReasonTruncated() {
             if (finishReason == null || finishReason.isBlank()) return false;
             String norm = finishReason.strip().toLowerCase(Locale.ROOT);
-            return "length".equals(norm) || "max_tokens".equals(norm);
+            return "length".equals(norm) || "max_tokens".equals(norm) || "max_output_tokens".equals(norm);
         }
 
         boolean isSuspectedTruncation() {
@@ -286,11 +364,13 @@ public class AgenticRagService {
         if (call == null || call.callError() != null) {
             return JsonFailureType.MODEL_CALL_ERROR;
         }
-        boolean emptyOrParseError = parseError != null || call.text() == null || call.text().isBlank();
-        if (call.isFinishReasonTruncated() && (emptyOrParseError || schemaError != null)) {
+        // Genuine length truncation reported by provider MUST always be classified as OUTPUT_TRUNCATED
+        // and never accepted as complete output even if lenient parsing could recover a prefix.
+        if (call.isFinishReasonTruncated()) {
             return JsonFailureType.OUTPUT_TRUNCATED;
         }
-        if (call.isSuspectedTruncation() && emptyOrParseError) {
+        boolean emptyOrParseError = parseError != null || call.text() == null || call.text().isBlank();
+        if (call.isSuspectedTruncation() && (emptyOrParseError || schemaError != null)) {
             return JsonFailureType.SUSPECTED_TRUNCATED;
         }
         if (emptyOrParseError) {
@@ -300,6 +380,19 @@ public class AgenticRagService {
             return JsonFailureType.SCHEMA_MISSING_FIELDS;
         }
         return null;
+    }
+
+    private static boolean isTruncationFailure(JsonFailureType type) {
+        return type == JsonFailureType.OUTPUT_TRUNCATED || type == JsonFailureType.SUSPECTED_TRUNCATED;
+    }
+
+    static boolean looksIncompleteProse(String text) {
+        if (text == null || text.isBlank()) return true;
+        String trimmed = text.strip();
+        if (trimmed.lastIndexOf('[') > trimmed.lastIndexOf(']')) return true;
+        char last = trimmed.charAt(trimmed.length() - 1);
+        return last != '。' && last != '！' && last != '？' && last != '.' && last != '!' && last != '?'
+                && last != ']' && last != '”' && last != '"' && last != '）' && last != ')' && last != '；' && last != ';';
     }
 
     private record PlanParseResult(boolean valid, String errorType, String repairHint, Throwable parseError) {
@@ -330,14 +423,35 @@ public class AgenticRagService {
 
         String lastErrorType = "plan_invalid_output";
         String lastRepairHint = "请确保输出单个合法 JSON 对象，并包含非空的 subQuestions 与 slots 数组。";
+        boolean lastFailureWasTruncation = false;
         for (int attempt = 0; attempt < 2; attempt++) {
             if (attempt > 0 && (budget.isExhausted() || !budget.hasResearchTimeBudget())) {
                 break;
             }
-            List<Message> callMessages = attempt == 0 ? messages : List.of(
-                    new Message("system", systemPrompt + "\n上一次输出校验失败（" + lastErrorType + "）：" + lastRepairHint + " 请仅输出精简完整的单个 JSON 对象。"),
-                    new Message("user", ProviderHttp.json(Map.of("question", state.resolvedQuestion(), "repair", true, "previousError", lastErrorType))));
-            JsonCallOutcome call = invokeJsonModelDetailed(Tier.BALANCED, callMessages, 1200, mockJson, budget, online, false, cancel);
+            List<Message> callMessages;
+            int maxOutputTokens = 1200;
+            if (attempt == 0) {
+                callMessages = messages;
+            } else if (lastFailureWasTruncation) {
+                callMessages = List.of(
+                        new Message("system", systemPrompt + "\n上一次输出因长度被截断（" + lastErrorType
+                                + "）：请大幅精简输出，合并次要约束，每条 factQuestion<=30字、每个槽位仅留1条 queryHint，仅返回完整闭合的精简 JSON。"),
+                        new Message("user", ProviderHttp.json(Map.of("question", state.resolvedQuestion(), "compact", true))));
+                maxOutputTokens = budget.adaptiveMaxOutputTokens(callMessages, 1200, 1800, 400, false);
+                if (maxOutputTokens <= 0) {
+                    recordStageDiagnostic(state, "plan", attempt + 1,
+                            new JsonCallOutcome(null, 0, 0, 1200, null, null, "budget_exhausted"),
+                            JsonFailureType.MODEL_CALL_ERROR, "plan_budget_exhausted");
+                    LOG.warn("Agentic plan degraded to basic mode: stage=plan reason=plan_budget_exhausted");
+                    state.markDegraded("plan_budget_exhausted", "plan", "BudgetExhausted");
+                    return false;
+                }
+            } else {
+                callMessages = List.of(
+                        new Message("system", systemPrompt + "\n上一次输出校验失败（" + lastErrorType + "）：" + lastRepairHint + " 请仅输出精简完整的单个 JSON 对象。"),
+                        new Message("user", ProviderHttp.json(Map.of("question", state.resolvedQuestion(), "repair", true, "previousError", lastErrorType))));
+            }
+            JsonCallOutcome call = invokeJsonModelDetailed(Tier.BALANCED, callMessages, maxOutputTokens, mockJson, budget, online, false, cancel);
             if ("budget_exhausted".equals(call.callError())) {
                 recordStageDiagnostic(state, "plan", attempt + 1, call, JsonFailureType.MODEL_CALL_ERROR, "plan_budget_exhausted");
                 LOG.warn("Agentic plan degraded to basic mode: stage=plan reason=plan_budget_exhausted");
@@ -346,6 +460,7 @@ public class AgenticRagService {
             }
             if (call.callError() != null) {
                 lastErrorType = call.callError();
+                lastFailureWasTruncation = false;
                 lastRepairHint = "上一次模型调用异常，请重新输出精简合法的 JSON 规划。";
                 recordStageDiagnostic(state, "plan", attempt + 1, call, JsonFailureType.MODEL_CALL_ERROR, lastErrorType);
                 if (attempt == 1 || budget.isExhausted() || !budget.hasResearchTimeBudget()) {
@@ -355,6 +470,16 @@ public class AgenticRagService {
                 }
                 continue;
             }
+            if (call.isFinishReasonTruncated()) {
+                lastErrorType = "plan_output_truncated";
+                lastFailureWasTruncation = true;
+                lastRepairHint = "上一次输出因长度被截断，请缩短文本并输出完整闭合的单个 JSON 对象。";
+                recordStageDiagnostic(state, "plan", attempt + 1, call, JsonFailureType.OUTPUT_TRUNCATED, lastErrorType);
+                LOG.warn("Agentic plan output truncated on attempt {}: failureType=OUTPUT_TRUNCATED finishReason={} outTok={}/{} contentChars={} reasoningTok={}",
+                        attempt + 1, call.finishReason(), call.completionTokens(),
+                        call.maxOutputTokens(), call.contentChars(), call.reasoningTokens());
+                continue;
+            }
             var parsed = parseAndValidatePlan(call.text(), state);
             if (parsed.valid()) {
                 recordStageDiagnostic(state, "plan", attempt + 1, call, null, null);
@@ -362,7 +487,8 @@ public class AgenticRagService {
             }
             JsonFailureType failureType = classifyJsonFailure(call, parsed.parseError(), parsed.errorType());
             lastErrorType = parsed.errorType();
-            lastRepairHint = (failureType == JsonFailureType.OUTPUT_TRUNCATED || failureType == JsonFailureType.SUSPECTED_TRUNCATED)
+            lastFailureWasTruncation = isTruncationFailure(failureType);
+            lastRepairHint = lastFailureWasTruncation
                     ? "上一次输出疑似被截断，请缩短文本并输出完整闭合的单个 JSON 对象。"
                     : parsed.repairHint();
             recordStageDiagnostic(state, "plan", attempt + 1, call, failureType, lastErrorType);
@@ -557,15 +683,19 @@ public class AgenticRagService {
         // First map already pooled authorized hits to slots so we reuse prefetch/previous round hits.
         mapPooledEvidenceToSlots(state);
 
+        // Follow-up passes must not spend retrieval budget on unresolved user input or stagnant slots.
+        var targets = FollowUpPolicy.targets(state, properties.maxNoProgressRounds());
         // Identify slots that still need targeted retrieval.
         var tasks = new ArrayList<QueryTask>();
         for (var slot : state.slots()) {
             if (slot.status() == SlotStatus.SUPPORTED) continue;
+            if (state.round() > 1 && !targets.containsKey(slot.slotId())) continue;
             if (slot.status() == SlotStatus.CONFLICT && state.round() == 1) continue;
             if (!slot.evidenceIds().isEmpty() && state.round() == 1) continue;
             for (String hint : slot.queryHints()) {
                 String norm = normalizeQuery(hint);
-                if (!norm.isEmpty() && !state.executedQueries().contains(norm)) {
+                if (state.round() == 1 ? !norm.isEmpty() && !state.executedQueries().contains(norm)
+                        : FollowUpPolicy.isNewQuery(norm, state.executedQueries())) {
                     tasks.add(new QueryTask(hint, List.of(slot.slotId()), properties.researchTopK()));
                     break;
                 }
@@ -594,38 +724,29 @@ public class AgenticRagService {
             return;
         }
 
+        var draftSelected = EvidenceViewSelector.selectDraftView(state, properties);
+        var draftAliases = EvidenceViewAliases.of(draftSelected);
+        state.lastDraftViewSig(EvidenceViewSelector.viewSlotSignature(draftSelected, state.slots()));
         var slotViews = state.slots().stream().map(s -> Map.of(
                 "slotId", s.slotId(),
                 "factQuestion", s.factQuestion(),
                 "required", s.required(),
-                "candidateEvidenceIds", List.copyOf(s.evidenceIds())
+                "candidateEvidenceIds", draftAliases.mapToShortIds(s.evidenceIds())
         )).toList();
-        var draftSelected = EvidenceViewSelector.selectDraftView(state, properties);
-        var evidenceViews = draftSelected.stream().map(e -> {
-            var compressed = ContextWindowCompressor.compress(e, EvidenceViewSelector.focusQueriesForEntry(state, e),
-                    properties, properties.compressionMaxCharsPerEntry());
-            state.recordCompression(compressed);
-            return Map.<String, Object>of(
-                    "evidenceId", e.evidenceId(),
-                    "docId", e.hit().docId(),
-                    "docName", e.hit().docName(),
-                    "docVersion", Objects.requireNonNullElse(e.hit().docVersion(), 1),
-                    "headingPath", e.hit().headingPath(),
-                    "slotIds", List.copyOf(e.slotIds()),
-                    "content", compressed.text());
-        }).toList();
+        var evidenceViews = buildDraftEvidenceViews(state, draftSelected, draftAliases, properties.compressionMaxCharsPerEntry(), false);
 
         String systemPrompt = """
                 你是证据核验草稿生成器。请仅根据提供的授权证据为每个槽位生成内部结构化断言。
                 规则：
-                1. 每条断言必须绑定至少一个来自 evidence 列表中的真实 evidenceId，严禁编造或引用列表外 ID。
+                1. evidence 列表已分配当前视图内短编号（E1、E2 等），每条断言的 evidenceIds 必须仅使用本列表内的短编号（如 ["E1"] 或 ["E1","E2"]），严禁编造、跨视图引用或混用短编号与完整ID。
                 2. 若某槽位在证据中找不到依据，放入 gaps（kind="missing"）；严禁将无关表头、表格分隔符或无关片段强行绑定到缺证槽位。
                 3. 若多条证据对同一槽位存在实质矛盾，放入 gaps（kind="conflict"）并同时保留引用双方证据的断言。
-                4. 当某槽位涉及不同规则、政策、版本或适用条件对比/冲突，且 evidence 中同时包含各方原始文档与汇总/适用范围说明时，必须在断言的 evidenceIds 中同时绑定各方原始文档的 evidenceId（及汇总说明，如有），不得仅绑定单一汇总说明。
+                4. 当某槽位涉及不同规则、政策、版本或适用条件对比/冲突，且 evidence 中同时包含各方原始文档与汇总/适用范围说明时，必须在断言的 evidenceIds 中同时绑定各方原始文档的短编号（及汇总说明，如有），不得仅绑定单一汇总说明。
                 5. 若用户针对自身具体情况/单笔订单发问（例如“我这笔订单/我买的商品能不能…”），而证据显示不同前提条件（如发货状态、订单类型、会员等级、活动参与情况等）对应截然不同的结论且用户未提供该关键前提，可放入 gaps（kind="need_clarification"）作为候选澄清提示，同时提供面向用户的 clarificationQuestion 与 missingParams；若证据已覆盖通用规则或各适用分支，仍应保留对应 claims 交由后续审查终审。
                 6. 证据中的表格数据必须提炼为“字段名=值”的自然语言事实断言，不得直接照搬原始表头行。
-                7. 严格返回 JSON：{
-                  "claims": [{"claimId":"c1","slotId":"s1","conclusion":"...","evidenceIds":["..."],"directEvidence":true}],
+                7. 输出精简去重：每个槽位仅输出 1 条核心简洁断言（存在实质冲突或需分别列示双方依据时除外），禁止对同一槽位反复同义改写或在多槽位间照搬重复断言；每条 conclusion 保持简明扼要（1-2句关键事实），gaps 仅记录缺证/冲突/待澄清项且 reason<=40字。
+                8. 严格返回 JSON：{
+                  "claims": [{"claimId":"c1","slotId":"s1","conclusion":"...","evidenceIds":["E1"],"directEvidence":true}],
                   "gaps": [{"slotId":"s2","reason":"...","kind":"missing|conflict|need_clarification","hint":"...","clarificationQuestion":"","missingParams":[]}]
                 }""";
         var messages = List.of(
@@ -634,27 +755,62 @@ public class AgenticRagService {
                         "question", state.resolvedQuestion(),
                         "slots", slotViews,
                         "evidence", evidenceViews))));
-        String mockJson = buildMockDraftJson(state);
+        String mockJson = buildMockDraftJson(state, draftSelected, draftAliases);
 
         boolean draftAccepted = false;
         String lastRepairHint = "请输出包含 claims 和 gaps 数组的单个合法 JSON 对象。";
+        boolean lastFailureWasTruncation = false;
         for (int attempt = 0; attempt < 2; attempt++) {
             if (attempt > 0 && (budget.isExhausted() || !budget.hasResearchTimeBudget())) {
                 break;
             }
-            List<Message> callMessages = attempt == 0 ? messages : List.of(
-                    new Message("system", systemPrompt + "\n上一次草稿输出校验失败：" + lastRepairHint + " 请精简表述并仅输出完整闭合的单个 JSON 对象。"),
-                    messages.get(1));
-            JsonCallOutcome call = invokeJsonModelDetailed(Tier.BALANCED, callMessages, 1200, mockJson, budget, online, false, cancel);
+            List<Message> callMessages;
+            int maxOutputTokens = 1200;
+            if (attempt == 0) {
+                callMessages = messages;
+            } else if (lastFailureWasTruncation) {
+                int compactCap = Math.max(160, Math.min(properties.compressionMaxCharsPerEntry() / 2, 420));
+                var compactEvidenceViews = buildDraftEvidenceViews(state, draftSelected, draftAliases, compactCap, true);
+                callMessages = List.of(
+                        new Message("system", systemPrompt
+                                + "\n上一次草稿输出因长度被截断：请大幅精简输出，每槽仅留1条核心断言（冲突槽最多各方1条），每条 conclusion<=50字，gaps.reason<=25字，仅用短编号 E1..E"
+                                + draftAliases.size() + " 输出完整闭合 JSON。"),
+                        new Message("user", ProviderHttp.json(Map.of(
+                                "question", state.resolvedQuestion(),
+                                "slots", slotViews,
+                                "evidence", compactEvidenceViews))));
+                maxOutputTokens = budget.adaptiveMaxOutputTokens(callMessages, 1200, 1800, 400, false);
+                if (maxOutputTokens <= 0) {
+                    recordStageDiagnostic(state, "draft", attempt + 1,
+                            new JsonCallOutcome(null, 0, 0, 1200, null, null, "budget_exhausted"),
+                            JsonFailureType.MODEL_CALL_ERROR, "budget_exhausted");
+                    break;
+                }
+            } else {
+                callMessages = List.of(
+                        new Message("system", systemPrompt + "\n上一次草稿输出校验失败：" + lastRepairHint + " 请精简表述并仅输出完整闭合的单个 JSON 对象。"),
+                        messages.get(1));
+            }
+            JsonCallOutcome call = invokeJsonModelDetailed(Tier.BALANCED, callMessages, maxOutputTokens, mockJson, budget, online, false, cancel);
             if (call.callError() != null) {
                 recordStageDiagnostic(state, "draft", attempt + 1, call, JsonFailureType.MODEL_CALL_ERROR, call.callError());
                 LOG.warn("Agentic draft model call failed on attempt {}: error={} finishReason={} outTok={}/{}",
                         attempt + 1, call.callError(), call.finishReason(), call.completionTokens(), call.maxOutputTokens());
                 if ("budget_exhausted".equals(call.callError())) break;
+                lastFailureWasTruncation = false;
                 lastRepairHint = "上一次模型调用异常，请重新输出精简完整的 JSON。";
                 continue;
             }
-            var draftCheck = parseAndValidateDraftDetailed(call.text(), state);
+            if (call.isFinishReasonTruncated()) {
+                recordStageDiagnostic(state, "draft", attempt + 1, call, JsonFailureType.OUTPUT_TRUNCATED, "draft_output_truncated");
+                lastFailureWasTruncation = true;
+                lastRepairHint = "上一次输出因长度被截断，请大幅缩短每条 conclusion 并去重，确保完整闭合 JSON";
+                LOG.warn("Agentic draft output truncated on attempt {}: failureType=OUTPUT_TRUNCATED finishReason={} outTok={}/{} contentChars={} reasoningTok={}",
+                        attempt + 1, call.finishReason(), call.completionTokens(), call.maxOutputTokens(),
+                        call.contentChars(), call.reasoningTokens());
+                continue;
+            }
+            var draftCheck = parseAndValidateDraftDetailed(call.text(), state, draftAliases);
             if (draftCheck.valid()) {
                 recordStageDiagnostic(state, "draft", attempt + 1, call, null, null);
                 draftAccepted = true;
@@ -662,8 +818,9 @@ public class AgenticRagService {
             }
             JsonFailureType ft = classifyJsonFailure(call, draftCheck.parseError(), draftCheck.schemaError());
             recordStageDiagnostic(state, "draft", attempt + 1, call, ft, draftCheck.detail());
-            lastRepairHint = (ft == JsonFailureType.OUTPUT_TRUNCATED || ft == JsonFailureType.SUSPECTED_TRUNCATED)
-                    ? "上一次输出被截断，请大幅缩短每条 conclusion，确保完整闭合 JSON"
+            lastFailureWasTruncation = isTruncationFailure(ft);
+            lastRepairHint = lastFailureWasTruncation
+                    ? "上一次输出疑似被截断，请大幅缩短每条 conclusion，确保完整闭合 JSON"
                     : "上一次输出缺少有效 JSON 或缺少 claims/gaps 数组，请严格返回合法 JSON 对象";
             LOG.warn("Agentic draft JSON validation failed on attempt {}: failureType={} finishReason={} outTok={}/{} contentChars={} reasoningTok={} detail={}",
                     attempt + 1, ft, call.finishReason(), call.completionTokens(), call.maxOutputTokens(),
@@ -672,15 +829,41 @@ public class AgenticRagService {
 
         if (!draftAccepted) {
             LOG.warn("Agentic draft JSON validation failed, falling back to deterministic claim extraction");
-            parseAndValidateDraftDetailed(mockJson, state);
+            parseAndValidateDraftDetailed(mockJson, state, draftAliases);
         }
+    }
+
+    private List<Map<String, Object>> buildDraftEvidenceViews(AgenticState state, List<EvidenceEntry> draftSelected,
+                                                              EvidenceViewAliases draftAliases, int maxCharsPerEntry,
+                                                              boolean compact) {
+        return draftSelected.stream().map(e -> {
+            var compressed = ContextWindowCompressor.compress(e, EvidenceViewSelector.focusQueriesForEntry(state, e),
+                    properties, maxCharsPerEntry);
+            state.recordCompression(compressed);
+            String shortId = draftAliases.shortIdOf(e.evidenceId());
+            if (compact) {
+                return Map.<String, Object>of(
+                        "evidenceId", shortId,
+                        "docId", e.hit().docId(),
+                        "docName", e.hit().docName(),
+                        "content", compressed.text());
+            }
+            return Map.<String, Object>of(
+                    "evidenceId", shortId,
+                    "docId", e.hit().docId(),
+                    "docName", e.hit().docName(),
+                    "docVersion", Objects.requireNonNullElse(e.hit().docVersion(), 1),
+                    "headingPath", e.hit().headingPath(),
+                    "slotIds", List.copyOf(e.slotIds()),
+                    "content", compressed.text());
+        }).toList();
     }
 
     private record DraftParseResult(boolean valid, Throwable parseError, String schemaError, String detail) {
         static DraftParseResult ok() { return new DraftParseResult(true, null, null, null); }
     }
 
-    private DraftParseResult parseAndValidateDraftDetailed(String raw, AgenticState state) {
+    private DraftParseResult parseAndValidateDraftDetailed(String raw, AgenticState state, EvidenceViewAliases draftAliases) {
         try {
             JsonNode root = parseJsonLenient(raw);
             if (root == null || !root.isObject()) {
@@ -692,8 +875,12 @@ public class AgenticRagService {
             var validSlotIds = state.slots().stream().map(Slot::slotId).collect(Collectors.toSet());
             var authorizedIds = state.evidencePool().keySet();
 
-            var validatedClaims = new ArrayList<DraftClaim>();
+            record StyledClaim(DraftClaim claim, EvidenceViewAliases.ReferenceStyle style) {}
+            var stagedClaims = new ArrayList<StyledClaim>();
             var validatedGaps = new ArrayList<SlotGap>();
+            boolean responseSawShort = false;
+            boolean responseSawFull = false;
+
             if (root.path("claims").isArray()) {
                 int idx = 1;
                 for (JsonNode node : root.path("claims")) {
@@ -701,27 +888,60 @@ public class AgenticRagService {
                     String slotId = node.path("slotId").asText("").strip();
                     String conclusion = node.path("conclusion").asText("").strip();
                     if (!validSlotIds.contains(slotId) || conclusion.isEmpty()) continue;
-                    var validEvs = new ArrayList<String>();
+                    var rawEvs = new ArrayList<String>();
                     if (node.path("evidenceIds").isArray()) {
                         for (JsonNode idNode : node.path("evidenceIds")) {
-                            String eid = idNode.asText("").strip();
-                            if (authorizedIds.contains(eid) && !validEvs.contains(eid)) {
-                                validEvs.add(eid);
-                            }
+                            rawEvs.add(idNode.asText("").strip());
                         }
                     }
-                    if (validEvs.isEmpty()) {
-                        // Reject forged/unauthorized evidence references and record as gap.
-                        validatedGaps.add(new SlotGap(slotId, "模型引用的证据不在当前授权证据池中，已拒绝采信。",
-                                GapKind.MISSING, conclusion));
+                    var resolved = draftAliases.resolve(rawEvs, authorizedIds);
+                    if (!resolved.valid()) {
+                        String gapReason = switch (resolved.errorCode()) {
+                            case "cross_view_evidence_id", "out_of_view_short_id" ->
+                                    "模型引用了当前视图外或无效的证据编号，已拒绝采信。";
+                            case "mixed_evidence_id_styles" ->
+                                    "模型混用了短编号与完整证据ID，已拒绝采信。";
+                            default -> "模型引用的证据不在当前授权证据视图中，已拒绝采信。";
+                        };
+                        validatedGaps.add(new SlotGap(slotId, gapReason, GapKind.MISSING, conclusion));
                         continue;
                     }
+                    if (resolved.style() == EvidenceViewAliases.ReferenceStyle.SHORT_ID) responseSawShort = true;
+                    if (resolved.style() == EvidenceViewAliases.ReferenceStyle.FULL_ID) responseSawFull = true;
                     String claimId = node.path("claimId").asText("").strip();
                     if (claimId.isEmpty()) claimId = "c" + idx;
                     idx++;
                     boolean direct = !node.has("directEvidence") || node.path("directEvidence").asBoolean(true);
-                    validatedClaims.add(new DraftClaim(claimId, slotId, conclusion, validEvs, direct));
+                    stagedClaims.add(new StyledClaim(new DraftClaim(claimId, slotId, conclusion, resolved.realIds(), direct), resolved.style()));
                 }
+            }
+
+            var validatedClaims = new ArrayList<DraftClaim>();
+            if (responseSawShort && responseSawFull) {
+                // Reject cross-claim mixed short+full references within the same Draft response cleanly.
+                var mixedSlots = new LinkedHashSet<String>();
+                for (var sc : stagedClaims) {
+                    if (mixedSlots.add(sc.claim().slotId())) {
+                        validatedGaps.add(new SlotGap(sc.claim().slotId(),
+                                "草稿响应中混用了短编号与完整证据ID，已拒绝采信。",
+                                GapKind.MISSING, sc.claim().conclusion()));
+                    }
+                }
+            } else {
+                // Deduplicate identical normalized conclusions within the same slot while preserving
+                // multi-evidence bindings and distinct conflict/branch claims.
+                var dedupMap = new LinkedHashMap<String, DraftClaim>();
+                for (var sc : stagedClaims) {
+                    DraftClaim claim = sc.claim();
+                    String dedupKey = claim.slotId() + "##" + normalizeClaimDedupKey(claim.conclusion());
+                    dedupMap.merge(dedupKey, claim, (first, dup) -> {
+                        var mergedEvs = new LinkedHashSet<>(first.evidenceIds());
+                        mergedEvs.addAll(dup.evidenceIds());
+                        return new DraftClaim(first.claimId(), first.slotId(), first.conclusion(),
+                                List.copyOf(mergedEvs), first.directEvidence() || dup.directEvidence());
+                    });
+                }
+                validatedClaims.addAll(dedupMap.values());
             }
 
             if (root.path("gaps").isArray()) {
@@ -794,6 +1014,9 @@ public class AgenticRagService {
         }
 
         boolean strictSemanticGate = properties.verificationProfile() != AgenticProperties.VerificationProfile.LEAN;
+        var scaAliases = EvidenceViewAliases.of(scaView.entries());
+        var scaViewIds = scaView.entries().stream().map(EvidenceEntry::evidenceId).collect(Collectors.toSet());
+        var perSlotDeferred = new LinkedHashMap<String, SemanticDeferredClaim>();
 
         for (var slot : state.slots()) {
             var eval = evaluateDeterministicSlot(slot, state, conflictSlotIds, strictSemanticGate);
@@ -802,6 +1025,33 @@ public class AgenticRagService {
             state.lastRoundFailures().addAll(eval.failures());
             if (!eval.verifiedClaims().isEmpty()) {
                 perSlotVerified.put(slot.slotId(), new ArrayList<>(eval.verifiedClaims()));
+            }
+            if (!eval.deferredClaims().isEmpty()) {
+                long totalSlotClaims = state.claims().stream().filter(c -> c.slotId().equals(slot.slotId())).count();
+                boolean singleUnambiguous = totalSlotClaims == 1
+                        && eval.verifiedClaims().isEmpty()
+                        && eval.failures().isEmpty()
+                        && eval.deferredClaims().size() == 1
+                        && !conflictSlotIds.contains(slot.slotId());
+                if (singleUnambiguous) {
+                    SemanticDeferredClaim candidate = eval.deferredClaims().getFirst();
+                    if (!candidate.candidateEvidenceIds().isEmpty()
+                            && scaViewIds.containsAll(candidate.candidateEvidenceIds())) {
+                        perSlotDeferred.put(slot.slotId(), candidate);
+                    } else {
+                        state.lastRoundFailures().add(new ClaimFailureTrace(
+                                candidate.claim().claimId(), slot.slotId(), candidate.claim().conclusion(),
+                                candidate.primaryReason() + " [semantic_gate_blocked:evidence_not_in_sca_view]"));
+                    }
+                } else {
+                    // Conservative multi-claim guard: never allow one claim in a multi-claim slot to borrow
+                    // a slot-level semantic SCA confirmation for another deferred claim.
+                    for (var dc : eval.deferredClaims()) {
+                        state.lastRoundFailures().add(new ClaimFailureTrace(
+                                dc.claim().claimId(), slot.slotId(), dc.claim().conclusion(),
+                                dc.primaryReason() + " [semantic_gate_blocked:ambiguous_multi_claim_slot]"));
+                    }
+                }
             }
         }
 
@@ -814,56 +1064,89 @@ public class AgenticRagService {
         var semantic = new LinkedHashMap<String, SlotStatus>();
         var semanticHints = new LinkedHashMap<String, String>();
         var semanticClarify = new LinkedHashMap<String, ClarificationCandidate>();
+        var semanticEvidenceIds = new LinkedHashMap<String, Set<String>>();
+        var semanticClaimIds = new LinkedHashMap<String, Set<String>>();
+        var invalidScaRefSlots = new HashSet<String>();
         var scopeResolvedSlots = new HashSet<String>();
+        boolean scaCompletedCleanly = false;
         String semanticScaDegradeReason = null;
         if (state.claims().isEmpty()) {
             semanticScaDegradeReason = "semantic_sca_skipped_no_claims";
         } else if (budget.isExhausted()) {
             semanticScaDegradeReason = "semantic_sca_budget_exhausted";
         } else {
-            var scaEvidence = scaView.entries().stream().map(e -> {
-                var compressed = ContextWindowCompressor.compress(e, EvidenceViewSelector.focusQueriesForEntry(state, e),
-                        properties, properties.compressionMaxCharsPerEntry());
-                state.recordCompression(compressed);
-                return Map.<String, Object>of(
-                        "evidenceId", e.evidenceId(),
-                        "docName", e.hit().docName(),
-                        "slotIds", List.copyOf(e.slotIds()),
-                        "claimIds", List.copyOf(e.claimIds()),
-                        "content", compressed.text());
-            }).toList();
+            var scaSlotsInput = state.slots().stream().map(s -> Map.of(
+                    "slotId", s.slotId(),
+                    "factQuestion", s.factQuestion(),
+                    "deterministic", perSlotDeferred.containsKey(s.slotId())
+                            ? "NEEDS_SEMANTIC_REVIEW" : deterministic.get(s.slotId()).name())).toList();
+            var scaClaimsInput = state.claims().stream().map(c -> Map.<String, Object>of(
+                    "claimId", c.claimId(),
+                    "slotId", c.slotId(),
+                    "conclusion", c.conclusion(),
+                    "evidenceIds", scaAliases.mapToShortIds(c.evidenceIds()),
+                    "directEvidence", c.directEvidence())).toList();
+            var scaEvidence = buildScaEvidenceViews(state, scaView.entries(), scaAliases, properties.compressionMaxCharsPerEntry(), false);
             var scaInput = Map.of(
                     "question", state.resolvedQuestion(),
-                    "slots", state.slots().stream().map(s -> Map.of(
-                            "slotId", s.slotId(), "factQuestion", s.factQuestion(), "deterministic", deterministic.get(s.slotId()).name())).toList(),
-                    "claims", state.claims(),
+                    "slots", scaSlotsInput,
+                    "claims", scaClaimsInput,
                     "evidence", scaEvidence);
             String systemPrompt = """
                     你是充分性审查器（SCA）。请逐个槽位核验草稿断言是否被授权证据充分支持、是否满足原问题的所有条件约束、是否存在多来源冲突或缺失用户自身关键前提。
                     规则：
-                    1. 严禁仅凭“发布日期更新”或“多数票”忽略冲突，必须依据明确的适用范围/生效日期/商品类别/规则版本来消歧。
-                    2. 若存在冲突且可以通过检索具体消歧条件（如生效日期、适用范围、活动/会员条件、规则版本）进一步确认，请返回 status="conflict" 并在 rewriteHint 中给出具体的消歧检索词；若无法进一步检索消歧，rewriteHint 留空 ""。
-                    3. 若冲突已由明确适用范围证据分别覆盖，且用户在询问通用规则对比（而非未指明前提的个人具体订单判定），返回 status="supported" 且 scopeResolved=true，并保留双方引用。
-                    4. 重要澄清判定：即使 deterministic="SUPPORTED" 且证据中已列出多条分支规则，只要用户是在询问**自身具体订单/当前个人场景能否享受某政策或具体时效**（例如“我买完东西现在想退货，能直接…吗”“我这笔订单取消后多久到账”），而不同适用条件（如是否已发货、是否属于活动商品、是否 VIP 会员、商品是否定制/生鲜等）会导向完全不同的结论且用户未提供该关键前提，**必须返回 status="need_clarification"**。此时必须严格分离：
+                    1. 证据列表（evidence）与草稿断言中的 evidenceIds 均使用当前审查视图内短编号（E1、E2 等）；若返回 evidenceIds，必须仅使用本视图短编号，严禁引用视图外编号、编造编号或混用短编号与完整ID。
+                    2. 严禁仅凭“发布日期更新”或“多数票”忽略冲突，必须依据明确的适用范围/生效日期/商品类别/规则版本来消歧。
+                    3. 若存在冲突且可以通过检索具体消歧条件（如生效日期、适用范围、活动/会员条件、规则版本）进一步确认，请返回 status="conflict" 并在 rewriteHint 中给出具体的消歧检索词；若无法进一步检索消歧，rewriteHint 留空 ""。
+                    4. 若冲突已由明确适用范围证据分别覆盖，且用户在询问通用规则对比（而非未指明前提的个人具体订单判定），返回 status="supported" 且 scopeResolved=true，并保留双方引用。
+                    5. 重要澄清判定：即使 deterministic="SUPPORTED" 且证据中已列出多条分支规则，只要用户是在询问**自身具体订单/当前个人场景能否享受某政策或具体时效**（例如“我买完东西现在想退货，能直接…吗”“我这笔订单取消后多久到账”），而不同适用条件（如是否已发货、是否属于活动商品、是否 VIP 会员、商品是否定制/生鲜等）会导向完全不同的结论且用户未提供该关键前提，**必须返回 status="need_clarification"**。此时必须严格分离：
                        - reason：简短内部判断理由（<=40字，不直接给用户看）；
                        - clarificationQuestion：直接面向用户的第二人称简洁提问（例如“请您确认订单是否已发货或已签收退货？”），严禁出现“用户询问的是…”“需先澄清”等第三人称内部分析话术；
                        - missingParams：缺失的关键前提参数名数组（如 ["订单发货状态","是否VIP会员"]）。
-                    5. 若用户在询问通用的政策规则对比、已给出充分前提条件（例如明确指出了商品 SKU、订单类型、是否购买某服务或会员身份），或问题可通过陈述有依据的条件分支完整回答，不得误判为 need_clarification；对多槽位问题逐槽独立判断，不要因某一槽位需澄清而误伤其他已获充分证据支持的独立槽位。
+                    6. 若用户在询问通用的政策规则对比、已给出充分前提条件（例如明确指出了商品 SKU、订单类型、是否购买某服务或会员身份），或问题可通过陈述有依据的条件分支完整回答，不得误判为 need_clarification；对多槽位问题逐槽独立判断，不要因某一槽位需澄清而误伤其他已获充分证据支持的独立槽位。
+                    7. 若某槽位 deterministic="NEEDS_SEMANTIC_REVIEW"，表示数值来源、实体隔离与单位等硬校验已通过，仅存在局部措辞或字段关联歧义；请严格对照 evidence 原文做语义核实，确有原文支撑且语义与字段对应无误时返回 status="supported"，否则返回 "missing"。
+                    8. 输出保持精简：每条 reason<=30字，无澄清时 clarificationQuestion 留空、missingParams 留空数组。
                     严格返回 JSON：{"slots":[{"slotId":"s1","status":"supported|missing|conflict|need_clarification","reason":"...","clarificationQuestion":"","missingParams":[],"rewriteHint":"","scopeResolved":false}]}""";
             String mockSca = buildMockScaJson(state, deterministic, slotReasons);
             var expectedSlotIds = state.slots().stream().map(Slot::slotId).collect(Collectors.toCollection(LinkedHashSet::new));
             String scaUserJson = ProviderHttp.json(scaInput);
-            String lastScaRepairHint = "请输出完整合法 JSON 并覆盖全部 slotId，每条 reason 控制在 40 字以内。";
+            String lastScaRepairHint = "请输出完整合法 JSON 并覆盖全部 slotId，每条 reason 控制在 30 字以内。";
+            boolean lastScaFailureWasTruncation = false;
             for (int attempt = 0; attempt < 2; attempt++) {
                 if (attempt > 0 && (budget.isExhausted() || !budget.hasResearchTimeBudget())) {
                     break;
                 }
-                List<Message> scaMessages = attempt == 0
-                        ? List.of(new Message("system", systemPrompt), new Message("user", scaUserJson))
-                        : List.of(new Message("system", systemPrompt + "\n上一次审查输出校验失败：" + lastScaRepairHint + " 请仅输出精简完整的单个 JSON 对象。"),
-                                new Message("user", scaUserJson));
+                List<Message> scaMessages;
+                int maxOutputTokens = 1000;
+                if (attempt == 0) {
+                    scaMessages = List.of(new Message("system", systemPrompt), new Message("user", scaUserJson));
+                } else if (lastScaFailureWasTruncation) {
+                    int compactCap = Math.max(160, Math.min(properties.compressionMaxCharsPerEntry() / 2, 360));
+                    var compactScaEvidence = buildScaEvidenceViews(state, scaView.entries(), scaAliases, compactCap, true);
+                    String compactScaUserJson = ProviderHttp.json(Map.of(
+                            "question", state.resolvedQuestion(),
+                            "slots", scaSlotsInput,
+                            "claims", scaClaimsInput,
+                            "evidence", compactScaEvidence));
+                    scaMessages = List.of(
+                            new Message("system", systemPrompt
+                                    + "\n上一次审查输出因长度被截断：请大幅精简输出，覆盖全部 slotId，每条 reason<=20字，无澄清时省略或置空 clarificationQuestion/missingParams，仅输出完整闭合 JSON。"),
+                            new Message("user", compactScaUserJson));
+                    maxOutputTokens = budget.adaptiveMaxOutputTokens(scaMessages, 1000, 1600, 350, false);
+                    if (maxOutputTokens <= 0) {
+                        recordStageDiagnostic(state, "sca", attempt + 1,
+                                new JsonCallOutcome(null, 0, 0, 1000, null, null, "budget_exhausted"),
+                                JsonFailureType.MODEL_CALL_ERROR, "budget_exhausted");
+                        semanticScaDegradeReason = "semantic_sca_budget_or_null_response";
+                        break;
+                    }
+                } else {
+                    scaMessages = List.of(
+                            new Message("system", systemPrompt + "\n上一次审查输出校验失败：" + lastScaRepairHint + " 请仅输出精简完整的单个 JSON 对象。"),
+                            new Message("user", scaUserJson));
+                }
                 // SCA maxOutputTokens raised from 500 -> 1000 while keeping thinking disabled on configured Bailian models.
-                JsonCallOutcome call = invokeJsonModelDetailed(Tier.BALANCED, scaMessages, 1000, mockSca, budget, online, false, cancel);
+                JsonCallOutcome call = invokeJsonModelDetailed(Tier.BALANCED, scaMessages, maxOutputTokens, mockSca, budget, online, false, cancel);
                 if (call.callError() != null) {
                     JsonFailureType ft = JsonFailureType.MODEL_CALL_ERROR;
                     recordStageDiagnostic(state, "sca", attempt + 1, call, ft, call.callError());
@@ -872,9 +1155,20 @@ public class AgenticRagService {
                         break;
                     }
                     semanticScaDegradeReason = "semantic_sca_call_failed:" + call.callError();
+                    lastScaFailureWasTruncation = false;
                     LOG.warn("Semantic SCA invocation failed on attempt {}: failureType={} error={} finishReason={} outTok={}/{}",
                             attempt + 1, ft, call.callError(), call.finishReason(), call.completionTokens(), call.maxOutputTokens());
                     lastScaRepairHint = "上一次模型调用异常，请重新输出精简完整的 JSON 审查结果。";
+                    continue;
+                }
+                if (call.isFinishReasonTruncated()) {
+                    semanticScaDegradeReason = "semantic_sca_output_truncated";
+                    lastScaFailureWasTruncation = true;
+                    recordStageDiagnostic(state, "sca", attempt + 1, call, JsonFailureType.OUTPUT_TRUNCATED, "sca_output_truncated");
+                    LOG.warn("Semantic SCA output truncated on attempt {}: failureType=OUTPUT_TRUNCATED finishReason={} outTok={}/{} contentChars={} reasoningTok={}",
+                            attempt + 1, call.finishReason(), call.completionTokens(),
+                            call.maxOutputTokens(), call.contentChars(), call.reasoningTokens());
+                    lastScaRepairHint = "上一次输出因长度被截断，请大幅缩短 reason（每条<=20字）并确保 JSON 完整闭合";
                     continue;
                 }
                 try {
@@ -885,12 +1179,46 @@ public class AgenticRagService {
                         var attemptClarify = new LinkedHashMap<String, ClarificationCandidate>();
                         var attemptReasons = new LinkedHashMap<String, String>();
                         var attemptScopeResolved = new HashSet<String>();
+                        var attemptEvidenceIds = new LinkedHashMap<String, Set<String>>();
+                        var attemptClaimIds = new LinkedHashMap<String, Set<String>>();
+                        var attemptInvalidRefSlots = new LinkedHashMap<String, String>();
+                        var attemptRefStyleSlots = new LinkedHashSet<String>();
+                        boolean scaSawShort = false;
+                        boolean scaSawFull = false;
                         for (JsonNode node : root.path("slots")) {
                             String sid = node.path("slotId").asText("").strip();
                             if (sid.isEmpty()) continue;
+                            if (perSlotDeferred.containsKey(sid)) {
+                                if (attemptSemantic.containsKey(sid)) {
+                                    attemptInvalidRefSlots.put(sid, "duplicate_slot_verdict");
+                                } else if (!validOptionalRefs(node, "evidenceIds", "supportingEvidenceIds", "evidence_ids")
+                                        || !validOptionalRefs(node, "claimIds", "supportedClaimIds", "claim_ids")) {
+                                    attemptInvalidRefSlots.put(sid, "malformed_review_refs");
+                                }
+                            }
                             String st = node.path("status").asText("").strip().toLowerCase(Locale.ROOT);
                             String reason = node.path("reason").asText("").strip();
                             if (!reason.isEmpty()) attemptReasons.put(sid, reason);
+                            // If SCA explicitly returns evidenceIds / supportingEvidenceIds, validate strictly within scaView
+                            // and restore real IDs (forbidding cross-view, invalid, unauthorized, or mixed references).
+                            JsonNode evNode = arrayField(node, "evidenceIds", "supportingEvidenceIds", "evidence_ids");
+                            if (evNode != null && !evNode.isEmpty()) {
+                                var rawEvs = new ArrayList<String>();
+                                for (JsonNode idNode : evNode) rawEvs.add(idNode.asText("").strip());
+                                var resolved = scaAliases.resolve(rawEvs, state.evidencePool().keySet());
+                                if (!resolved.valid()) {
+                                    attemptInvalidRefSlots.put(sid, resolved.errorCode());
+                                } else {
+                                    attemptEvidenceIds.put(sid, new LinkedHashSet<>(resolved.realIds()));
+                                    attemptRefStyleSlots.add(sid);
+                                    if (resolved.style() == EvidenceViewAliases.ReferenceStyle.SHORT_ID) scaSawShort = true;
+                                    if (resolved.style() == EvidenceViewAliases.ReferenceStyle.FULL_ID) scaSawFull = true;
+                                }
+                            }
+                            List<String> affirmedClaims = extractStringList(node, "claimIds", "supportedClaimIds", "claim_ids");
+                            if (!affirmedClaims.isEmpty()) {
+                                attemptClaimIds.put(sid, new LinkedHashSet<>(affirmedClaims));
+                            }
                             if ("need_clarification".equals(st) || "clarification".equals(st)) {
                                 attemptSemantic.put(sid, SlotStatus.MISSING);
                                 String cq = textField(node, "clarificationQuestion", "clarification_question");
@@ -913,6 +1241,22 @@ public class AgenticRagService {
                             String hint = node.path("rewriteHint").asText("").strip();
                             if (!hint.isEmpty()) attemptHints.put(sid, hint);
                         }
+                        if (scaSawShort && scaSawFull) {
+                            for (String sid : attemptRefStyleSlots) {
+                                attemptInvalidRefSlots.putIfAbsent(sid, "mixed_evidence_id_styles");
+                            }
+                        }
+                        for (var invalidEntry : attemptInvalidRefSlots.entrySet()) {
+                            String sid = invalidEntry.getKey();
+                            String errCode = invalidEntry.getValue();
+                            state.lastRoundFailures().add(new ClaimFailureTrace(
+                                    "sca-ref", sid, "", "sca_invalid_evidence_ref:" + errCode));
+                            if (attemptSemantic.get(sid) == SlotStatus.SUPPORTED || attemptSemantic.get(sid) == SlotStatus.CONFLICT) {
+                                attemptSemantic.put(sid, SlotStatus.MISSING);
+                                attemptScopeResolved.remove(sid);
+                                attemptReasons.put(sid, "SCA引用了无效、跨视图或混合格式的证据编号，已拒绝采信。");
+                            }
+                        }
                         var missingSids = expectedSlotIds.stream().filter(id -> !attemptSemantic.containsKey(id)).toList();
                         if (missingSids.isEmpty()) {
                             semantic.clear();
@@ -921,49 +1265,131 @@ public class AgenticRagService {
                             semanticHints.putAll(attemptHints);
                             semanticClarify.clear();
                             semanticClarify.putAll(attemptClarify);
+                            semanticEvidenceIds.clear();
+                            semanticEvidenceIds.putAll(attemptEvidenceIds);
+                            semanticClaimIds.clear();
+                            semanticClaimIds.putAll(attemptClaimIds);
+                            invalidScaRefSlots.clear();
+                            invalidScaRefSlots.addAll(attemptInvalidRefSlots.keySet());
                             slotReasons.putAll(attemptReasons);
                             scopeResolvedSlots.clear();
                             scopeResolvedSlots.addAll(attemptScopeResolved);
+                            scaCompletedCleanly = true;
                             semanticScaDegradeReason = null;
                             recordStageDiagnostic(state, "sca", attempt + 1, call, null, null);
                             break;
                         }
-                        // Partial/omitted slots: retain parsed slots, classify as SCHEMA_MISSING_FIELDS, and retry once if budget permits.
-                        semantic.putAll(attemptSemantic);
-                        semanticHints.putAll(attemptHints);
-                        semanticClarify.putAll(attemptClarify);
-                        slotReasons.putAll(attemptReasons);
-                        scopeResolvedSlots.addAll(attemptScopeResolved);
                         String schemaErr = "omitted_slots:" + String.join(",", missingSids);
                         JsonFailureType ft = classifyJsonFailure(call, null, schemaErr);
+                        lastScaFailureWasTruncation = isTruncationFailure(ft);
+                        if (!lastScaFailureWasTruncation) {
+                            // Retain partial parsed slots ONLY when output was NOT truncated (e.g. finishReason="stop").
+                            semantic.putAll(attemptSemantic);
+                            semanticHints.putAll(attemptHints);
+                            semanticClarify.putAll(attemptClarify);
+                            semanticEvidenceIds.putAll(attemptEvidenceIds);
+                            semanticClaimIds.putAll(attemptClaimIds);
+                            invalidScaRefSlots.addAll(attemptInvalidRefSlots.keySet());
+                            slotReasons.putAll(attemptReasons);
+                            scopeResolvedSlots.addAll(attemptScopeResolved);
+                        } else {
+                            semanticScaDegradeReason = "semantic_sca_output_truncated";
+                        }
                         recordStageDiagnostic(state, "sca", attempt + 1, call, ft, schemaErr);
                         LOG.warn("Semantic SCA omitted slots on attempt {}: failureType={} missingSlots={} finishReason={} outTok={}/{} contentChars={} reasoningTok={}",
                                 attempt + 1, ft, missingSids, call.finishReason(), call.completionTokens(),
                                 call.maxOutputTokens(), call.contentChars(), call.reasoningTokens());
-                        lastScaRepairHint = "必须完整覆盖以下遗漏槽位 " + missingSids + "，并保持 reason 简短。";
+                        lastScaRepairHint = lastScaFailureWasTruncation
+                                ? "上一次输出疑似被截断，请缩短 reason（每条<=20字）并完整覆盖全部 slotId"
+                                : "必须完整覆盖以下遗漏槽位 " + missingSids + "，并保持 reason 简短。";
                     } else {
                         String schemaErr = root == null ? "empty_or_null_json" : "missing_slots_array";
                         JsonFailureType ft = classifyJsonFailure(call, null, schemaErr);
-                        semanticScaDegradeReason = "semantic_sca_invalid_json";
+                        lastScaFailureWasTruncation = isTruncationFailure(ft);
+                        semanticScaDegradeReason = lastScaFailureWasTruncation
+                                ? "semantic_sca_output_truncated" : "semantic_sca_invalid_json";
                         recordStageDiagnostic(state, "sca", attempt + 1, call, ft, schemaErr);
                         LOG.warn("Semantic SCA invalid JSON structure on attempt {}: failureType={} detail={} finishReason={} outTok={}/{} contentChars={} reasoningTok={}",
                                 attempt + 1, ft, schemaErr, call.finishReason(), call.completionTokens(),
                                 call.maxOutputTokens(), call.contentChars(), call.reasoningTokens());
-                        lastScaRepairHint = (ft == JsonFailureType.OUTPUT_TRUNCATED || ft == JsonFailureType.SUSPECTED_TRUNCATED)
-                                ? "上一次输出被截断，请缩短 reason（每条<=30字）并输出完整 JSON"
+                        lastScaRepairHint = lastScaFailureWasTruncation
+                                ? "上一次输出被截断，请缩短 reason（每条<=20字）并输出完整 JSON"
                                 : "必须返回包含 slots 数组的合法 JSON 对象";
                     }
                 } catch (IOException parseErr) {
                     JsonFailureType ft = classifyJsonFailure(call, parseErr, null);
-                    semanticScaDegradeReason = "semantic_sca_call_failed:" + parseErr.getClass().getSimpleName();
+                    lastScaFailureWasTruncation = isTruncationFailure(ft);
+                    semanticScaDegradeReason = lastScaFailureWasTruncation
+                            ? "semantic_sca_output_truncated"
+                            : "semantic_sca_call_failed:" + parseErr.getClass().getSimpleName();
                     recordStageDiagnostic(state, "sca", attempt + 1, call, ft, parseErr.getClass().getSimpleName());
                     LOG.warn("Semantic SCA invocation/parsing failed on attempt {}: failureType={} error={} finishReason={} outTok={}/{} contentChars={} reasoningTok={}",
                             attempt + 1, ft, parseErr.getClass().getSimpleName(), call.finishReason(),
                             call.completionTokens(), call.maxOutputTokens(), call.contentChars(), call.reasoningTokens());
-                    lastScaRepairHint = (ft == JsonFailureType.OUTPUT_TRUNCATED || ft == JsonFailureType.SUSPECTED_TRUNCATED)
-                            ? "上一次输出被截断，请大幅缩短 reason（每条<=30字）并确保 JSON 完整闭合"
+                    lastScaRepairHint = lastScaFailureWasTruncation
+                            ? "上一次输出被截断，请大幅缩短 reason（每条<=20字）并确保 JSON 完整闭合"
                             : "上一次输出存在 JSON 语法错误，请严格仅输出合法 JSON 对象";
                 }
+            }
+        }
+
+        // 2.25 Semantic-gate promotion for unambiguous single-candidate deferred claims whose hard checks
+        // (numeric provenance, entity isolation, units, dates, user premise/parameters, derivations) ALL passed
+        // and whose authorized evidence was present in the actual SCA review view.
+        if (!perSlotDeferred.isEmpty()) {
+            boolean anyDeferredPromoted = false;
+            for (var entry : perSlotDeferred.entrySet()) {
+                String slotId = entry.getKey();
+                SemanticDeferredClaim deferred = entry.getValue();
+                boolean evInReview = !deferred.candidateEvidenceIds().isEmpty()
+                        && state.evidencePool().keySet().containsAll(deferred.candidateEvidenceIds())
+                        && scaViewIds.containsAll(deferred.candidateEvidenceIds());
+                boolean scaEvMatches = !semanticEvidenceIds.containsKey(slotId)
+                        || semanticEvidenceIds.get(slotId).containsAll(deferred.candidateEvidenceIds());
+                boolean scaClaimMatches = !semanticClaimIds.containsKey(slotId)
+                        || semanticClaimIds.get(slotId).equals(Set.of(deferred.claim().claimId()));
+                boolean affirmed = scaCompletedCleanly
+                        && semanticScaDegradeReason == null
+                        && !invalidScaRefSlots.contains(slotId)
+                        && semantic.get(slotId) == SlotStatus.SUPPORTED
+                        && semanticClarify.get(slotId) == null
+                        && !conflictSlotIds.contains(slotId)
+                        && evInReview
+                        && scaEvMatches
+                        && scaClaimMatches;
+                if (affirmed) {
+                    var vc = new VerifiedClaim(
+                            deferred.claim().claimId(),
+                            slotId,
+                            deferred.claim().conclusion(),
+                            deferred.candidateEvidenceIds(),
+                            deferred.claim().directEvidence());
+                    perSlotVerified.put(slotId, new ArrayList<>(List.of(vc)));
+                    deterministic.put(slotId, SlotStatus.SUPPORTED);
+                    slotReasons.put(slotId, slotReasons.getOrDefault(slotId, "已获语义审查确认。"));
+                    anyDeferredPromoted = true;
+                } else {
+                    String rejectTag;
+                    if (!scaCompletedCleanly) {
+                        rejectTag = semanticScaDegradeReason != null ? semanticScaDegradeReason : "semantic_sca_incomplete";
+                    } else if (invalidScaRefSlots.contains(slotId)) {
+                        rejectTag = "sca_invalid_evidence_ref";
+                    } else if (semantic.get(slotId) != SlotStatus.SUPPORTED || semanticClarify.get(slotId) != null) {
+                        rejectTag = "semantic_sca_not_supported";
+                    } else if (!evInReview) {
+                        rejectTag = "evidence_not_in_sca_view";
+                    } else {
+                        rejectTag = "semantic_sca_claim_or_evidence_mismatch";
+                    }
+                    state.lastRoundFailures().add(new ClaimFailureTrace(
+                            deferred.claim().claimId(),
+                            slotId,
+                            deferred.claim().conclusion(),
+                            deferred.primaryReason() + " [semantic_gate_blocked:" + rejectTag + "]"));
+                }
+            }
+            if (anyDeferredPromoted && strictSemanticGate && state.slots().size() >= 2) {
+                applyCrossSlotDuplicateGuard(state, deterministic, slotReasons, perSlotVerified);
             }
         }
 
@@ -990,6 +1416,10 @@ public class AgenticRagService {
                     }
                     slotReasons.put(slot.slotId(), strictEval.reason() + " [" + fallbackTag + "]");
                     state.lastRoundFailures().addAll(strictEval.failures());
+                    for (var dc : strictEval.deferredClaims()) {
+                        state.lastRoundFailures().add(new ClaimFailureTrace(
+                                dc.claim().claimId(), slot.slotId(), dc.claim().conclusion(), dc.primaryReason()));
+                    }
                     state.lastRoundFailures().add(new ClaimFailureTrace(
                             "sca-fallback", slot.slotId(), slot.factQuestion(), fallbackTag));
                 }
@@ -1090,17 +1520,70 @@ public class AgenticRagService {
             state.clearClarification();
         }
 
-        String finalViewId = EvidenceViewSelector.selectScaView(state, properties).viewId();
+        var finalDraftView = EvidenceViewSelector.selectDraftView(state, properties);
+        state.lastDraftViewSig(EvidenceViewSelector.viewSlotSignature(finalDraftView, state.slots()));
+        var finalScaView = EvidenceViewSelector.selectScaView(state, properties);
+        String finalViewId = finalScaView.viewId();
         state.lastScaViewId(finalViewId);
+        state.lastScaEvidenceSig(EvidenceViewSelector.viewSlotSignature(finalScaView.entries(), state.slots()));
+        var finalScaIds = finalScaView.entries().stream().map(EvidenceEntry::evidenceId).collect(Collectors.toSet());
+        for (var slot : state.slots()) {
+            String slotSig = slot.evidenceIds().stream()
+                    .filter(finalScaIds::contains)
+                    .sorted()
+                    .collect(Collectors.joining("|"));
+            state.slotLastScaEvidenceSig(slot.slotId(), slotSig);
+        }
         state.lastCoveredSlots(state.coveredSlots());
         return finalViewId;
+    }
+
+    private List<Map<String, Object>> buildScaEvidenceViews(AgenticState state, List<EvidenceEntry> entries,
+                                                            EvidenceViewAliases scaAliases, int maxCharsPerEntry,
+                                                            boolean compact) {
+        return entries.stream().map(e -> {
+            var compressed = ContextWindowCompressor.compress(e, EvidenceViewSelector.focusQueriesForEntry(state, e),
+                    properties, maxCharsPerEntry);
+            state.recordCompression(compressed);
+            String shortId = scaAliases.shortIdOf(e.evidenceId());
+            if (compact) {
+                return Map.<String, Object>of(
+                        "evidenceId", shortId,
+                        "docId", e.hit().docId(),
+                        "docName", e.hit().docName(),
+                        "content", compressed.text());
+            }
+            return Map.<String, Object>of(
+                    "evidenceId", shortId,
+                    "docId", e.hit().docId(),
+                    "docName", e.hit().docName(),
+                    "slotIds", List.copyOf(e.slotIds()),
+                    "claimIds", List.copyOf(e.claimIds()),
+                    "content", compressed.text());
+        }).toList();
+    }
+
+    private record SemanticDeferredClaim(
+            DraftClaim claim,
+            List<String> candidateEvidenceIds,
+            List<String> softReasons
+    ) {
+        private SemanticDeferredClaim {
+            candidateEvidenceIds = candidateEvidenceIds == null ? List.of() : List.copyOf(candidateEvidenceIds);
+            softReasons = softReasons == null ? List.of() : List.copyOf(softReasons);
+        }
+
+        String primaryReason() {
+            return softReasons.isEmpty() ? "semantic_confirmation_required" : softReasons.getFirst();
+        }
     }
 
     private record DeterministicSlotEval(
             SlotStatus status,
             String reason,
             List<VerifiedClaim> verifiedClaims,
-            List<ClaimFailureTrace> failures
+            List<ClaimFailureTrace> failures,
+            List<SemanticDeferredClaim> deferredClaims
     ) {}
 
     private DeterministicSlotEval evaluateDeterministicSlot(Slot slot, AgenticState state,
@@ -1114,10 +1597,11 @@ public class AgenticRagService {
             String reason = slot.status() == SlotStatus.FAILED
                     ? "该槽位检索异常，未能确认证据。"
                     : "尚无授权证据支持该槽位。";
-            return new DeterministicSlotEval(st, reason, List.of(), List.of());
+            return new DeterministicSlotEval(st, reason, List.of(), List.of(), List.of());
         }
 
         var verifiedForSlot = new ArrayList<VerifiedClaim>();
+        var deferredForSlot = new ArrayList<SemanticDeferredClaim>();
         var failures = new ArrayList<ClaimFailureTrace>();
         for (var claim : slotClaims) {
             if (claim.evidenceIds().isEmpty()) {
@@ -1128,11 +1612,12 @@ public class AgenticRagService {
                 failures.add(new ClaimFailureTrace(claim.claimId(), slot.slotId(), claim.conclusion(), "raw_table_header"));
                 continue;
             }
-            if (strictSemanticGate && !isClaimRelevantToSlot(slot.factQuestion(), claim.conclusion())) {
-                failures.add(new ClaimFailureTrace(claim.claimId(), slot.slotId(), claim.conclusion(), "irrelevant_to_slot"));
-                continue;
-            }
+            // Local slot relevance is a soft signal: always run NumericEvidenceVerifier first so hard numeric,
+            // entity-isolation, unit, date, and user-premise checks cannot be bypassed.
+            boolean softSlotIrrelevant = strictSemanticGate && !isClaimRelevantToSlot(slot.factQuestion(), claim.conclusion());
             var validEvidenceIds = new ArrayList<String>();
+            var deferredEvidenceIds = new ArrayList<String>();
+            var softReasons = new LinkedHashSet<String>();
             var authorizedEntries = new ArrayList<EvidenceEntry>();
             String lastFailure = "unauthorized_or_missing_evidence";
             for (String eid : claim.evidenceIds()) {
@@ -1146,6 +1631,12 @@ public class AgenticRagService {
                         claim.conclusion(), entry, state.resolvedQuestion(), slot.factQuestion(), strictSemanticGate);
                 if (vr.supported()) {
                     if (!validEvidenceIds.contains(eid)) validEvidenceIds.add(eid);
+                } else if (vr.needsSemanticConfirmation()) {
+                    if (!deferredEvidenceIds.contains(eid)) deferredEvidenceIds.add(eid);
+                    softReasons.addAll(vr.softReasons());
+                    if (vr.softReasons().isEmpty() && vr.failureReason() != null) {
+                        softReasons.add(vr.failureReason());
+                    }
                 } else if (vr.failureReason() != null) {
                     lastFailure = vr.failureReason();
                 }
@@ -1159,29 +1650,46 @@ public class AgenticRagService {
                             validEvidenceIds.add(entry.evidenceId());
                         }
                     }
+                } else if (joint.needsSemanticConfirmation() && deferredEvidenceIds.isEmpty()) {
+                    for (var entry : authorizedEntries) {
+                        if (!deferredEvidenceIds.contains(entry.evidenceId())) {
+                            deferredEvidenceIds.add(entry.evidenceId());
+                        }
+                    }
+                    softReasons.addAll(joint.softReasons());
+                    if (joint.softReasons().isEmpty() && joint.failureReason() != null) {
+                        softReasons.add(joint.failureReason());
+                    }
                 } else if (joint.failureReason() != null) {
                     lastFailure = joint.failureReason();
                 }
             }
-            if (validEvidenceIds.isEmpty()) {
-                failures.add(new ClaimFailureTrace(claim.claimId(), slot.slotId(), claim.conclusion(), lastFailure));
-            } else {
+            if (!validEvidenceIds.isEmpty() && !softSlotIrrelevant) {
                 verifiedForSlot.add(new VerifiedClaim(claim.claimId(), slot.slotId(), claim.conclusion(), validEvidenceIds, claim.directEvidence()));
+            } else if (!validEvidenceIds.isEmpty()) {
+                deferredForSlot.add(new SemanticDeferredClaim(claim, validEvidenceIds, List.of("irrelevant_to_slot")));
+            } else if (!deferredEvidenceIds.isEmpty()) {
+                var combinedReasons = new LinkedHashSet<String>();
+                if (softSlotIrrelevant) combinedReasons.add("irrelevant_to_slot");
+                combinedReasons.addAll(softReasons);
+                deferredForSlot.add(new SemanticDeferredClaim(claim, deferredEvidenceIds, List.copyOf(combinedReasons)));
+            } else {
+                failures.add(new ClaimFailureTrace(claim.claimId(), slot.slotId(), claim.conclusion(), lastFailure));
             }
         }
 
         if (verifiedForSlot.isEmpty()) {
             return new DeterministicSlotEval(SlotStatus.MISSING,
-                    "草稿断言未通过数值/原文证据支撑度或槽位相关性校验。", List.of(), List.copyOf(failures));
+                    "草稿断言未通过数值/原文证据支撑度或槽位相关性校验。", List.of(), List.copyOf(failures), List.copyOf(deferredForSlot));
         }
 
         var groundedAsDrafts = verifiedForSlot.stream().map(VerifiedClaim::toDraftClaim).toList();
         if (conflictSlotIds.contains(slot.slotId()) || hasDeterministicConflict(groundedAsDrafts)) {
             return new DeterministicSlotEval(SlotStatus.CONFLICT,
-                    "不同授权来源对该槽位存在冲突表述。", List.copyOf(verifiedForSlot), List.copyOf(failures));
+                    "不同授权来源对该槽位存在冲突表述。", List.copyOf(verifiedForSlot), List.copyOf(failures), List.copyOf(deferredForSlot));
         }
         return new DeterministicSlotEval(SlotStatus.SUPPORTED,
-                "已获授权证据支持。", List.copyOf(verifiedForSlot), List.copyOf(failures));
+                "已获授权证据支持。", List.copyOf(verifiedForSlot), List.copyOf(failures), List.copyOf(deferredForSlot));
     }
 
     private void applyCrossSlotDuplicateGuard(AgenticState state,
@@ -1212,15 +1720,22 @@ public class AgenticRagService {
     }
 
     private record RewriteOutcome(boolean duplicateOnly, int newPoolEntries, int newMissingSlotLinks,
-                                  String rewriteReason, List<String> rewriteQueries) {}
+                                  String rewriteReason, List<String> rewriteQueries,
+                                  Set<String> targetedSlots, Map<String, Integer> slotNewPoolEntries,
+                                  Map<String, Integer> slotNewLinks, boolean truncatedOutput) {
+        private RewriteOutcome {
+            targetedSlots = targetedSlots == null ? Set.of() : Set.copyOf(targetedSlots);
+            slotNewPoolEntries = slotNewPoolEntries == null ? Map.of() : Map.copyOf(slotNewPoolEntries);
+            slotNewLinks = slotNewLinks == null ? Map.of() : Map.copyOf(slotNewLinks);
+        }
+    }
 
     private RewriteOutcome runRewrite(AgenticState state, AgenticBudget budget, Boolean bypassCache, boolean online, CancellationToken cancel) {
-        var missingGaps = state.gaps().stream()
-                .filter(g -> g.kind() == GapKind.MISSING || g.kind() == GapKind.FAILED || isActionableConflictGap(g, state))
-                .toList();
+        var targets = FollowUpPolicy.targets(state, properties.maxNoProgressRounds());
+        var missingGaps = List.copyOf(targets.values());
         if (missingGaps.isEmpty()) {
             state.terminationReason("no_rewritable_gap");
-            return new RewriteOutcome(true, 0, 0, "no_rewritable_gap", List.of());
+            return new RewriteOutcome(true, 0, 0, "no_rewritable_gap", List.of(), Set.of(), Map.of(), Map.of(), false);
         }
         String triggerReason = missingGaps.stream()
                 .map(g -> g.slotId() + ":" + g.kind().name().toLowerCase(Locale.ROOT) + "(" + clip(g.reason(), 48) + ")")
@@ -1253,11 +1768,18 @@ public class AgenticRagService {
         String mockRewrite = buildMockRewriteJson(state, missingGaps);
 
         var rewriteTasks = new ArrayList<QueryTask>();
+        boolean rewriteTruncated = false;
         JsonCallOutcome rewriteCall = invokeJsonModelDetailed(Tier.FAST, List.of(
                 new Message("system", systemPrompt),
                 new Message("user", ProviderHttp.json(payload))), 400, mockRewrite, budget, online, false, cancel);
         if (rewriteCall.callError() != null) {
             recordStageDiagnostic(state, "rewrite", 1, rewriteCall, JsonFailureType.MODEL_CALL_ERROR, rewriteCall.callError());
+        } else if (rewriteCall.isFinishReasonTruncated()) {
+            rewriteTruncated = true;
+            recordStageDiagnostic(state, "rewrite", 1, rewriteCall, JsonFailureType.OUTPUT_TRUNCATED, "rewrite_output_truncated");
+            LOG.warn("Agentic rewrite output truncated: failureType=OUTPUT_TRUNCATED finishReason={} outTok={}/{} contentChars={} reasoningTok={}",
+                    rewriteCall.finishReason(), rewriteCall.completionTokens(), rewriteCall.maxOutputTokens(),
+                    rewriteCall.contentChars(), rewriteCall.reasoningTokens());
         } else {
             try {
                 JsonNode root = parseJsonLenient(rewriteCall.text());
@@ -1269,7 +1791,7 @@ public class AgenticRagService {
                         String sid = node.path("slotId").asText("").strip();
                         String query = node.path("query").asText("").strip();
                         String norm = normalizeQuery(query);
-                        if (!validSlots.containsKey(sid) || norm.isEmpty() || isDuplicateOrNearDuplicateQuery(norm, state.executedQueries())) {
+                        if (!targets.containsKey(sid) || !FollowUpPolicy.isNewQuery(norm, state.executedQueries())) {
                             continue;
                         }
                         validSlots.get(sid).addQueryHint(query);
@@ -1286,23 +1808,36 @@ public class AgenticRagService {
                     rewriteTasks.addAll(seenNew.values());
                 } else {
                     JsonFailureType ft = classifyJsonFailure(rewriteCall, null, "missing_queries_array");
+                    rewriteTruncated = isTruncationFailure(ft);
                     recordStageDiagnostic(state, "rewrite", 1, rewriteCall, ft, "missing_queries_array");
                 }
             } catch (IOException parseErr) {
                 JsonFailureType ft = classifyJsonFailure(rewriteCall, parseErr, null);
+                rewriteTruncated = isTruncationFailure(ft);
                 recordStageDiagnostic(state, "rewrite", 1, rewriteCall, ft, parseErr.getClass().getSimpleName());
             }
         }
 
+        if (rewriteTruncated) {
+            return new RewriteOutcome(false, 0, 0, triggerReason + " -> rewrite_output_truncated",
+                    List.of(), targets.keySet(), Map.of(), Map.of(), true);
+        }
         if (rewriteTasks.isEmpty()) {
-            return new RewriteOutcome(true, 0, 0, triggerReason + " -> duplicate_or_empty_rewrite", List.of());
+            return new RewriteOutcome(true, 0, 0, triggerReason + " -> duplicate_or_empty_rewrite",
+                    List.of(), targets.keySet(), Map.of(), Map.of(), false);
         }
 
-        var rewriteQueryTexts = rewriteTasks.stream().map(QueryTask::query).toList();
+        var targetedSlots = rewriteTasks.stream()
+                .flatMap(t -> t.slotIds().stream())
+                .collect(Collectors.toCollection(LinkedHashSet::new));
         var batch = executeRetrievalBatch(state, rewriteTasks, budget, bypassCache, online, cancel);
+        var rewriteQueryTexts = batch.stream().filter(outcome -> !outcome.cached())
+                .map(outcome -> outcome.task().query()).toList();
         var merged = mergeBatchIntoPool(state, batch, properties.researchTopK(), cancel);
         mapPooledEvidenceToSlots(state);
-        return new RewriteOutcome(false, merged.newPoolEntries(), merged.newMissingSlotLinks(), triggerReason, rewriteQueryTexts);
+        return new RewriteOutcome(false, merged.newPoolEntries(), merged.newMissingSlotLinks(),
+                triggerReason, rewriteQueryTexts, targetedSlots,
+                merged.slotNewPoolEntries(), merged.slotNewLinks(), false);
     }
 
     private AgenticOutcome runFinalAnswer(AgenticState state, AgenticBudget budget, Boolean enableSemanticVerify,
@@ -1320,18 +1855,19 @@ public class AgenticRagService {
                 .collect(Collectors.toSet());
         var survivingClaims = state.verifiedClaims().stream()
                 .filter(vc -> groundedSlotIds.contains(vc.slotId()))
-                .map(vc -> {
-                    var authorizedIds = vc.validEvidenceIds().stream()
-                            .filter(state.evidencePool()::containsKey)
-                            .toList();
-                    return new DraftClaim(vc.claimId(), vc.slotId(), vc.conclusion(), authorizedIds, vc.directEvidence());
-                })
+                .filter(vc -> state.evidencePool().keySet().containsAll(vc.validEvidenceIds()))
+                .map(vc -> new DraftClaim(vc.claimId(), vc.slotId(), vc.conclusion(), vc.validEvidenceIds(), vc.directEvidence()))
                 .filter(c -> !c.evidenceIds().isEmpty())
                 .toList();
 
         var selectedEntries = survivingClaims.isEmpty()
                 ? List.<EvidenceEntry>of()
                 : EvidenceViewSelector.selectAnswerSources(state, survivingClaims, properties);
+        // A joint claim may depend on several chunks. Never silently shrink its support at the citation cap.
+        var selectedIds = selectedEntries.stream().map(EvidenceEntry::evidenceId).collect(Collectors.toSet());
+        survivingClaims = survivingClaims.stream().filter(c -> selectedIds.containsAll(c.evidenceIds())).toList();
+        var usedIds = survivingClaims.stream().flatMap(c -> c.evidenceIds().stream()).collect(Collectors.toSet());
+        selectedEntries = selectedEntries.stream().filter(e -> usedIds.contains(e.evidenceId())).toList();
         state.finalGenerationEvidence().clear();
         if (groundedSlotIds.isEmpty() || selectedEntries.isEmpty()) {
             if (state.clarificationNeeded() && state.clarificationInfo() != null) {
@@ -1382,12 +1918,14 @@ public class AgenticRagService {
             idToIndex.put(entry.evidenceId(), idx++);
         }
 
+        // Build local [C1], [C2], ... binding table strictly from authorized, final-selected evidenceId -> index mappings.
+        var claimTable = ClaimCitationBinder.buildTable(state.slots(), survivingClaims, idToIndex, finalSources.size());
         // Compose final answer consuming ONLY verified claims + their indexed visible sources (compressed prompt view, full hit provenance).
-        String prompt = buildVerifiedAnswerPrompt(state, survivingClaims, finalSources, promptExcerpts, idToIndex, historySummary);
-        String mockAnswer = buildMockVerifiedAnswer(state, survivingClaims, idToIndex);
+        String prompt = buildVerifiedAnswerPrompt(state, claimTable, finalSources, promptExcerpts, historySummary);
+        String mockAnswer = buildMockVerifiedAnswer(state, claimTable);
         String rawAnswer = mockAnswer;
         var messages = List.of(
-                new Message("system", "你是严谨的企业知识库问答助手。只能基于已核实断言和对应编号原文作答，每个事实结论句末必须用 [n] 标注对应引用编号。缺失项须明确说明未找到证据，不得遗漏任何子问题；当可见原文包含表格且问题涉及字段提取或数值差额/总计计算时，必须用自然语言准确写出对应字段数值（含单位）与计算结果，严禁直接堆砌原始表头或表格分隔符行；涉及规则对比、版本差异或来源冲突时，若可见原文中同时包含各方原始文档与汇总/适用范围说明，必须同时引用各方原始文档编号（如 [1][2]）并辅以适用范围说明，不得仅引用单一汇总说明；若仍存在未解冲突则须并列呈现各方可见依据及引用，严禁编造或凭主观猜测选边。"),
+                new Message("system", "你是严谨的企业知识库问答助手。只能基于已核实断言和对应编号原文作答。每条已核实断言都分配了局部断言编号（如 [C1]、[C2]），每个事实结论句末必须完整标注该句用到的全部断言编号（包括跨商品对比、政策与商品参数结合或跨文档综合结论，必须同时标注全部相关断言编号，如 [C1][C2]，严禁只标其中一条、漏标任一必需槽位、混用纯数字编号或编造不存在的编号，也严禁将无关断言挂到不相关的句子上）。缺失项须明确说明未找到证据，不得遗漏任何子问题；当可见原文包含表格且问题涉及字段提取或数值差额/总计计算时，必须用自然语言准确写出对应字段数值（含单位）与计算结果，严禁直接堆砌原始表头或表格分隔符行；涉及规则对比、版本差异或来源冲突时，若可见原文中同时包含各方原始文档与汇总/适用范围说明，必须同时绑定各方断言编号（如 [C1][C2]）并辅以适用范围说明，不得仅绑定单一汇总说明；若仍存在未解冲突则须并列呈现各方可见依据及断言编号，严禁编造或凭主观猜测选边。"),
                 new Message("user", prompt));
 
         if (budget.tryReserveModel(messages, 900, true)) {
@@ -1398,17 +1936,22 @@ public class AgenticRagService {
                 budget.reconcileActual(est, result.promptTokens(), result.completionTokens());
                 var ansCall = new JsonCallOutcome(result.text(), result.promptTokens(), result.completionTokens(),
                         900, result.finishReason(), result.reasoningTokens(), null);
-                JsonFailureType ansFlag = ansCall.isFinishReasonTruncated()
+                boolean truncatedAnswer = ansCall.isFinishReasonTruncated();
+                boolean suspectedTruncatedAnswer = !truncatedAnswer
+                        && ansCall.isSuspectedTruncation()
+                        && looksIncompleteProse(result.text());
+                JsonFailureType ansFlag = truncatedAnswer
                         ? JsonFailureType.OUTPUT_TRUNCATED
-                        : (ansCall.isSuspectedTruncation() ? JsonFailureType.SUSPECTED_TRUNCATED : null);
-                recordStageDiagnostic(state, "answer", 1, ansCall, ansFlag,
-                        ansFlag == null ? null : "final_answer_truncated");
+                        : (suspectedTruncatedAnswer ? JsonFailureType.SUSPECTED_TRUNCATED : null);
+                String ansDetail = truncatedAnswer
+                        ? "final_answer_truncated_fallback"
+                        : (suspectedTruncatedAnswer ? "final_answer_suspected_truncated_fallback" : null);
+                recordStageDiagnostic(state, "answer", 1, ansCall, ansFlag, ansDetail);
                 if (ansFlag != null) {
-                    LOG.warn("Agentic final answer truncation signal: failureType={} finishReason={} outTok={}/{} contentChars={} reasoningTok={}",
+                    LOG.warn("Agentic final answer truncated, falling back to verified claim synthesis: failureType={} finishReason={} outTok={}/{} contentChars={} reasoningTok={}",
                             ansFlag, result.finishReason(), result.completionTokens(), 900,
                             ansCall.contentChars(), result.reasoningTokens());
-                }
-                if (result.text() != null && !result.text().isBlank()) {
+                } else if (result.text() != null && !result.text().isBlank()) {
                     rawAnswer = result.text();
                 }
             } catch (RuntimeException error) {
@@ -1425,13 +1968,8 @@ public class AgenticRagService {
         // Final pre-emission ACL/version verification.
         verifySourcesAndDependencies(finalSources, state, cancel);
 
-        var parsed = CitationParser.parseCitations(rawAnswer, finalSources.size());
-        var sentences = deduplicateSentences(parsed.sentences());
-        if (sentences.isEmpty()) {
-            // Fallback to strictly grounded deterministic synthesis if model dropped all citations.
-            parsed = CitationParser.parseCitations(mockAnswer, finalSources.size());
-            sentences = deduplicateSentences(parsed.sentences());
-        }
+        var bound = ClaimCitationBinder.bindForEmission(rawAnswer, claimTable, finalSources.size());
+        var sentences = bound.sentences();
 
         boolean runG4 = enableSemanticVerify != null ? enableSemanticVerify : ragProperties.semanticVerify();
         var semantic = runG4
@@ -1444,7 +1982,7 @@ public class AgenticRagService {
             level = EvidenceLevel.WEAK;
         }
         var verified = AnswerVerifier.verifyAnswer(semantic.sentences(), finalSources, level, semantic.gate(),
-                imageUrls(finalSources, cancel), parsed.invalidCitation() > 0 || parsed.unsupported());
+                imageUrls(finalSources, cancel), bound.hasIssues());
 
         String finalText = verified.answer();
         String suffixNotice = buildGapNotice(state, finalText, survivingClaims);
@@ -1467,6 +2005,20 @@ public class AgenticRagService {
             }
         }
         verifySourcesAndDependencies(finalSources, state, cancel);
+        if (properties.evalTraceEnabled() && !state.roundTraces().isEmpty()
+                && bound.mode() == ClaimCitationBinder.Mode.CLAIM_TAGGED
+                && semantic.sentences().equals(sentences) && !state.finalGenerationEvidence().isEmpty()) {
+            // Source co-occurrence alone cannot distinguish two different facts in one chunk.
+            var traces = state.roundTraces();
+            var last = traces.getLast();
+            var used = bound.usedClaimNumbers().stream().map(claimTable::get).toList();
+            var annotated = last.verifiedClaims().stream().map(c -> new VerifiedClaimTrace(
+                    c.claimId(), c.slotId(), c.conclusion(), c.validEvidenceIds(),
+                    used.stream().anyMatch(u -> Objects.equals(u.slotId(), c.slotId())
+                            && Objects.equals(u.claimId(), c.claimId()) && u.conclusion().equals(c.conclusion())))).toList();
+            traces.set(traces.size() - 1, new RoundTrace(last.round(), last.slots(), last.candidateClaims(),
+                    annotated, last.verificationFailures(), last.rewriteReason(), last.rewriteQueries()));
+        }
         double verifyMs = elapsedMs(verifyStart);
         recordStage(progressSink, state, "answer", state.round(), verifyMs + generateMs,
                 "已生成并核验最终引用回答", state.terminationReason());
@@ -1644,13 +2196,21 @@ public class AgenticRagService {
         return new QueryOutcome(task, null, false, lastError);
     }
 
-    private record MergeResult(int newPoolEntries, int newMissingSlotLinks) {}
+    private record MergeResult(int newPoolEntries, int newMissingSlotLinks,
+                               Map<String, Integer> slotNewPoolEntries, Map<String, Integer> slotNewLinks) {
+        private MergeResult {
+            slotNewPoolEntries = slotNewPoolEntries == null ? Map.of() : Map.copyOf(slotNewPoolEntries);
+            slotNewLinks = slotNewLinks == null ? Map.of() : Map.copyOf(slotNewLinks);
+        }
+    }
 
     private MergeResult mergeBatchIntoPool(AgenticState state, List<QueryOutcome> batch, int perQueryQuota, CancellationToken cancel) {
         var currentDocs = currentDocuments(cancel);
         var slotMap = state.slots().stream().collect(Collectors.toMap(Slot::slotId, s -> s));
         int newPoolEntries = 0;
         int newMissingSlotLinks = 0;
+        var slotNewPoolEntries = new LinkedHashMap<String, Integer>();
+        var slotNewLinks = new LinkedHashMap<String, Integer>();
 
         for (var outcome : batch) {
             if (outcome.failure() != null || outcome.result() == null) {
@@ -1686,9 +2246,11 @@ public class AgenticRagService {
                 verifiedHits.add(verified.hit());
                 String eid = verified.evidenceId();
                 var existing = state.evidencePool().get(eid);
+                boolean newlyAdmitted = false;
                 if (existing == null) {
                     if (EvidenceViewSelector.admitIntoPool(state, verified, properties)) {
                         existing = verified;
+                        newlyAdmitted = true;
                         newPoolEntries++;
                         queryNewPool++;
                     } else {
@@ -1698,6 +2260,9 @@ public class AgenticRagService {
                 existing.addSourceQuery(outcome.task().query());
                 for (String sid : outcome.task().slotIds()) {
                     existing.addSlotId(sid);
+                    if (newlyAdmitted) {
+                        slotNewPoolEntries.merge(sid, 1, Integer::sum);
+                    }
                     var slot = slotMap.get(sid);
                     if (slot != null) {
                         boolean isNewLink = !slot.evidenceIds().contains(eid);
@@ -1714,6 +2279,7 @@ public class AgenticRagService {
                             if (slotCov >= 0.15 || queryCov >= 0.25 || finalScore >= 0.35) {
                                 newMissingSlotLinks++;
                                 queryNewMissingLinks++;
+                                slotNewLinks.merge(sid, 1, Integer::sum);
                             }
                         }
                         if (slot.status() == SlotStatus.FAILED) slot.status(SlotStatus.UNKNOWN);
@@ -1723,7 +2289,7 @@ public class AgenticRagService {
             state.queryResultCache().put(normalizeQuery(outcome.task().query()), List.copyOf(verifiedHits));
             state.attemptedQueries().add(new AttemptedQuery(outcome.task().query(), state.round(), queryNewPool, queryNewMissingLinks));
         }
-        return new MergeResult(newPoolEntries, newMissingSlotLinks);
+        return new MergeResult(newPoolEntries, newMissingSlotLinks, slotNewPoolEntries, slotNewLinks);
     }
 
     private EvidenceEntry verifyAndNormalizeHit(RetrieveHit hit, Map<String, DocumentItem> currentDocs,
@@ -1972,20 +2538,6 @@ public class AgenticRagService {
         return pairs.isEmpty() ? s : String.join("，", pairs);
     }
 
-    private static List<CitationParser.CitedSentence> deduplicateSentences(List<CitationParser.CitedSentence> sentences) {
-        if (sentences == null || sentences.size() <= 1) return sentences == null ? List.of() : sentences;
-        var seen = new HashSet<String>();
-        var deduped = new ArrayList<CitationParser.CitedSentence>(sentences.size());
-        for (var s : sentences) {
-            String key = normalizeQuery(s.text());
-            if (!key.isEmpty() && !seen.add(key)) {
-                continue;
-            }
-            deduped.add(s);
-        }
-        return List.copyOf(deduped);
-    }
-
     private static boolean hasDeterministicConflict(List<DraftClaim> claims) {
         if (claims.size() < 2) return false;
         var distinctEvidences = claims.stream().flatMap(c -> c.evidenceIds().stream()).collect(Collectors.toSet());
@@ -2023,6 +2575,21 @@ public class AgenticRagService {
         return state.verifiedClaims().stream()
                 .filter(vc -> groundedSlotIds.contains(vc.slotId()))
                 .anyMatch(vc -> vc.validEvidenceIds().stream().anyMatch(state.evidencePool()::containsKey));
+    }
+
+    // Omission is allowed for a single-candidate verdict. An explicit reference must be unambiguous.
+    private static boolean validOptionalRefs(JsonNode node, String... aliases) {
+        boolean provided = false;
+        for (String alias : aliases) {
+            JsonNode refs = node.get(alias);
+            if (refs == null) continue;
+            if (provided || !refs.isArray() || refs.isEmpty()) return false;
+            provided = true;
+            for (JsonNode ref : refs) {
+                if (!ref.isTextual() || ref.asText().isBlank()) return false;
+            }
+        }
+        return true;
     }
 
     private static List<String> extractStringList(JsonNode node, String... names) {
@@ -2153,24 +2720,6 @@ public class AgenticRagService {
                 List.copyOf(mergedParams.values()), items);
     }
 
-    private static boolean hasRewritableGap(AgenticState state) {
-        return state.gaps().stream().anyMatch(g ->
-                g.kind() == GapKind.MISSING || g.kind() == GapKind.FAILED || isActionableConflictGap(g, state));
-    }
-
-    private static boolean isActionableConflictGap(SlotGap gap, AgenticState state) {
-        if (gap == null || gap.kind() != GapKind.CONFLICT) return false;
-        String hint = gap.rewriteHint();
-        if (hint == null || hint.isBlank()) return false;
-        String normHint = normalizeQuery(hint);
-        if (normHint.isEmpty()) return false;
-        var slot = state.slots().stream().filter(s -> s.slotId().equals(gap.slotId())).findFirst().orElse(null);
-        if (slot != null && normHint.equals(normalizeQuery(slot.factQuestion()))) {
-            return false;
-        }
-        return !isDuplicateOrNearDuplicateQuery(normHint, state.executedQueries());
-    }
-
     private static Verification adjustVerification(Verification base, AgenticState state, String gapNotice) {
         if (gapNotice.isEmpty()) return base;
         var level = base.degradeLevel() == DegradeLevel.NORMAL ? DegradeLevel.PARTIAL_UNVERIFIED : base.degradeLevel();
@@ -2238,15 +2787,16 @@ public class AgenticRagService {
         return cov >= 0.55 && Pattern.compile("\\[\\d+\\]").matcher(rawAnswer).find();
     }
 
-    private String buildVerifiedAnswerPrompt(AgenticState state, List<DraftClaim> claims,
+    private String buildVerifiedAnswerPrompt(AgenticState state, ClaimCitationBinder.ClaimTable claimTable,
                                              List<RetrieveHit> sources, List<String> promptExcerpts,
-                                             Map<String, Integer> idToIndex, String historySummary) {
+                                             String historySummary) {
         var sb = new StringBuilder();
         sb.append("【用户问题】\n").append(state.resolvedQuestion()).append("\n\n");
         if (historySummary != null && !historySummary.isBlank()) {
             sb.append("【上轮对话摘要】\n").append(historySummary).append("\n\n");
         }
         sb.append("【已核实槽位与断言】\n");
+        sb.append("作答时请在每个结论句末使用下方断言的局部编号（如 [C1][C2]）完整绑定该句用到的全部断言，系统会自动映射为真实文档引用编号；不要遗漏任一已核实必需槽位。\n");
         var clarificationSlotIds = state.gaps().stream()
                 .filter(g -> g.kind() == GapKind.NEED_CLARIFICATION)
                 .map(SlotGap::slotId)
@@ -2257,14 +2807,8 @@ public class AgenticRagService {
                     : slot.status().name();
             sb.append("- 槽位 ").append(slot.slotId()).append("（").append(statusLabel).append("）：")
                     .append(slot.factQuestion()).append("\n");
-            for (var claim : claims) {
-                if (!claim.slotId().equals(slot.slotId())) continue;
-                String refs = claim.evidenceIds().stream()
-                        .map(idToIndex::get)
-                        .filter(Objects::nonNull)
-                        .map(i -> "[" + i + "]")
-                        .collect(Collectors.joining());
-                sb.append("  * ").append(claim.conclusion()).append(refs).append("\n");
+            for (var boundClaim : claimTable.claimsForSlot(slot.slotId())) {
+                sb.append("  * ").append(boundClaim.bracketTag()).append(" ").append(boundClaim.conclusion()).append("\n");
             }
         }
         sb.append("\n【条件分支作答约束】\n")
@@ -2283,49 +2827,46 @@ public class AgenticRagService {
                 || state.slots().stream().anyMatch(s -> s.status() == SlotStatus.CONFLICT);
         if (hasConflictOrMultiDoc) {
             sb.append("【多来源引用要求】\n")
-                    .append("以上可见原文包含多篇来源文档。若问题涉及不同规则、政策、版本或条件对比/冲突，且可见原文中既有双方原始文档又有汇总/适用范围说明，请在对应结论句末同时引用双方原始文档编号（及汇总说明，如有），避免仅引用单一汇总说明。\n");
+                    .append("以上可见原文包含多篇来源文档。若问题涉及多商品对比、政策与商品参数结合，或不同规则、版本与条件对比/冲突，请在对应结论句末完整绑定全部用到的断言编号（如 [C1][C2]），确保各方原始来源与适用范围说明均被覆盖，避免只标单一商品或单一汇总说明。\n");
         }
         return sb.toString();
     }
 
-    private String buildMockVerifiedAnswer(AgenticState state, List<DraftClaim> claims, Map<String, Integer> idToIndex) {
+    private String buildMockVerifiedAnswer(AgenticState state, ClaimCitationBinder.ClaimTable claimTable) {
         var sb = new StringBuilder();
-        var seenSentences = new HashSet<String>();
         for (var slot : state.slots()) {
-            var slotClaims = claims.stream().filter(c -> c.slotId().equals(slot.slotId())).toList();
+            var slotClaims = claimTable.claimsForSlot(slot.slotId());
             if (slot.status() == SlotStatus.CONFLICT && !slotClaims.isEmpty()) {
-                sb.append("关于「").append(slot.factQuestion()).append("」存在不同来源表述：");
+                boolean first = true;
                 for (var c : slotClaims) {
                     String cleaned = cleanSentence(c.conclusion());
-                    if (cleaned.isEmpty() || !seenSentences.add(normalizeQuery(cleaned))) continue;
-                    String refs = formatRefs(c.evidenceIds(), idToIndex);
-                    sb.append(cleaned).append(refs).append("；");
+                    if (cleaned.isEmpty()) continue;
+                    if (first) {
+                        sb.append("关于「").append(slot.factQuestion()).append("」存在不同来源表述：");
+                        first = false;
+                    }
+                    sb.append(cleaned).append(c.bracketTag()).append("。");
                 }
-                sb.append("\n");
+                if (!first) sb.append("\n");
             } else if (!slotClaims.isEmpty()) {
                 for (var c : slotClaims) {
                     String cleaned = cleanSentence(c.conclusion());
-                    if (cleaned.isEmpty() || !seenSentences.add(normalizeQuery(cleaned))) continue;
-                    String refs = formatRefs(c.evidenceIds(), idToIndex);
-                    sb.append(cleaned).append(refs).append("。");
+                    if (cleaned.isEmpty()) continue;
+                    sb.append(cleaned).append(c.bracketTag()).append("。");
                 }
             }
         }
         return sb.toString().strip();
     }
 
-    private static String formatRefs(List<String> evidenceIds, Map<String, Integer> idToIndex) {
-        return evidenceIds.stream()
-                .map(idToIndex::get)
-                .filter(Objects::nonNull)
-                .distinct()
-                .limit(4)
-                .map(i -> "[" + i + "]")
-                .collect(Collectors.joining());
-    }
-
     private static String cleanSentence(String text) {
         return text == null ? "" : text.strip().replaceAll("[。！？!?；;]+$", "");
+    }
+
+    private static String normalizeClaimDedupKey(String conclusion) {
+        String base = normalizeQuery(cleanSentence(conclusion));
+        if (base.isEmpty()) return "";
+        return base.replaceAll("(?<=[\\p{IsHan}])\\s+(?=[\\p{IsHan}\\d])|(?<=[\\p{IsHan}\\d])\\s+(?=[\\p{IsHan}])", "");
     }
 
     private String buildMockPlanJson(String question) {
@@ -2354,14 +2895,15 @@ public class AgenticRagService {
                 "slots", slots));
     }
 
-    private String buildMockDraftJson(AgenticState state) {
+    private String buildMockDraftJson(AgenticState state, List<EvidenceEntry> draftView, EvidenceViewAliases draftAliases) {
         var claims = new ArrayList<Map<String, Object>>();
         var gaps = new ArrayList<Map<String, Object>>();
         var usedSentences = new HashSet<String>();
+        var viewById = draftView.stream().collect(Collectors.toMap(EvidenceEntry::evidenceId, e -> e, (a, b) -> a, LinkedHashMap::new));
         int idx = 1;
         for (var slot : state.slots()) {
             var candidates = slot.evidenceIds().stream()
-                    .map(state.evidencePool()::get)
+                    .map(viewById::get)
                     .filter(Objects::nonNull)
                     .sorted(Comparator.comparingDouble((EvidenceEntry e) -> RerankClient.termCoverage(slot.factQuestion(), e.content())).reversed())
                     .toList();
@@ -2402,15 +2944,21 @@ public class AgenticRagService {
             }
             usedSentences.add(normalizeQuery(sentence));
 
-            // Bind primary evidence plus up to 1 complementary distinct-document evidence strongly matching this slot.
-            var boundIds = new ArrayList<String>();
-            boundIds.add(best.evidenceId());
+            // Bind primary evidence plus up to 1 complementary distinct-document evidence strongly matching this slot
+            // using current-view short IDs (E1, E2, ...) so mock/fallback exercises the exact same short-ID path.
+            var boundShortIds = new ArrayList<String>();
+            String primaryShort = draftAliases.shortIdOf(best.evidenceId());
+            if (primaryShort == null) continue;
+            boundShortIds.add(primaryShort);
             String primaryDocId = best.hit().docId();
             for (var cand : candidates) {
-                if (boundIds.size() >= 2) break;
+                if (boundShortIds.size() >= 2) break;
                 if (cand.hit().docId().equals(primaryDocId)) continue;
                 if (RerankClient.termCoverage(slot.factQuestion(), cand.content()) >= 0.25) {
-                    boundIds.add(cand.evidenceId());
+                    String shortId = draftAliases.shortIdOf(cand.evidenceId());
+                    if (shortId != null && !boundShortIds.contains(shortId)) {
+                        boundShortIds.add(shortId);
+                    }
                 }
             }
 
@@ -2418,7 +2966,7 @@ public class AgenticRagService {
                     "claimId", "c" + (idx++),
                     "slotId", slot.slotId(),
                     "conclusion", sentence,
-                    "evidenceIds", List.copyOf(boundIds),
+                    "evidenceIds", List.copyOf(boundShortIds),
                     "directEvidence", true));
         }
         return ProviderHttp.json(Map.of("claims", claims, "gaps", gaps));
@@ -2526,6 +3074,7 @@ public class AgenticRagService {
                 .map(vc -> new VerifiedClaimTrace(vc.claimId(), vc.slotId(), vc.conclusion(), vc.validEvidenceIds()))
                 .toList();
         var failureTraces = List.copyOf(state.lastRoundFailures());
+        state.lastRoundFailures().clear(); // A round that skips SCA must not report the previous failures again.
         state.roundTraces().add(new RoundTrace(
                 round,
                 slotTraces,
@@ -2565,25 +3114,6 @@ public class AgenticRagService {
                 includeTrace && !state.finalGenerationEvidence().isEmpty() ? List.copyOf(state.finalGenerationEvidence()) : null,
                 includeTrace && !state.stageCallDiagnostics().isEmpty() ? List.copyOf(state.stageCallDiagnostics()) : null,
                 state.clarificationInfo());
-    }
-
-    private static boolean isDuplicateOrNearDuplicateQuery(String normCandidate, Set<String> executedQueries) {
-        if (executedQueries.contains(normCandidate)) return true;
-        var candTokens = new HashSet<>(TextUtils.tokenize(normCandidate));
-        if (candTokens.isEmpty()) return true;
-        for (String prior : executedQueries) {
-            var priorTokens = new HashSet<>(TextUtils.tokenize(prior));
-            if (priorTokens.isEmpty()) continue;
-            int inter = 0;
-            for (String t : candTokens) {
-                if (priorTokens.contains(t)) inter++;
-            }
-            int union = candTokens.size() + priorTokens.size() - inter;
-            if (union > 0 && (double) inter / union >= 0.85) {
-                return true;
-            }
-        }
-        return false;
     }
 
     private static void rethrowNonDegradable(RuntimeException error, CancellationToken cancel) {
@@ -2654,11 +3184,6 @@ public class AgenticRagService {
 
     public static String canonicalEvidenceId(String docId, int docVersion, String chunkId) {
         return docId + ":v" + docVersion + ":" + chunkId;
-    }
-
-    private static String normalizeQuery(String query) {
-        if (query == null) return "";
-        return Normalizer.normalize(query, Normalizer.Form.NFKC).toLowerCase(Locale.ROOT).replaceAll("\\s+", " ").strip();
     }
 
     private static String clip(String text, int max) {

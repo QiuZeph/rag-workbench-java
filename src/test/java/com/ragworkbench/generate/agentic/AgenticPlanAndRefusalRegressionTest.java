@@ -1131,7 +1131,12 @@ class AgenticPlanAndRefusalRegressionTest {
                         """);
             }
             if (sys.contains("检索缺口改写器")) {
-                return stopResult("{\"queries\":[]}");
+                return stopResult("""
+                        {"queries":[{"slotId":"s1","query":"不应调度已回答项"},
+                                    {"slotId":"s2","query":"物流声明价值费率"},
+                                    {"slotId":"s3","query":"不应调度待澄清项"},
+                                    {"slotId":"unknown","query":"不应调度未知项"}]}
+                        """);
             }
             return stopResult("机械键盘 K87 的保修期为 24 个月[1]。");
         });
@@ -1143,6 +1148,7 @@ class AgenticPlanAndRefusalRegressionTest {
 
         assertThat(resA.citations()).isNotEmpty();
         assertThat(resA.agentic().finalGenerationEvidence()).isNotEmpty();
+        assertThat(resA.agentic().roundTraces().getFirst().rewriteQueries()).containsExactly("物流声明价值费率");
         assertThat(resA.agentic().clarification()).isNotNull();
         assertThat(resA.agentic().clarification().required()).isTrue();
         assertThat(resA.agentic().clarification().partialAnswerProvided()).isTrue();

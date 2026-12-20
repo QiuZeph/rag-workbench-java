@@ -20,6 +20,7 @@ from .adapters.ragas_adapter import evaluate_with_ragas
 from .badcase import append_badcases, classify_badcase
 from .budget import BudgetConfig, BudgetController, BudgetExceededError, estimate_dry_run_cost
 from .cache import CheckpointStore, EvalCache, build_cache_key, compute_sample_hash
+from .calibrated_eval import load_corpus_manifest
 from .client import JavaEvalClient
 from .models import EvalCase
 from .preflight import run_preflight_checks
@@ -200,6 +201,7 @@ def run_evaluation(
                 "set allow_live=true in config, export RAG_EVAL_ALLOW_LIVE=true, and pass --allow-live."
             )
 
+    use_ragas = config.get("enable_ragas", True) is True
     dataset_dir = repo_root / config["dataset_dir"]
     effective_split = split or config.get("split", "all")
     cases = load_dataset(dataset_dir, effective_split)
@@ -217,7 +219,7 @@ def run_evaluation(
     experiment_id = str(config.get("experiment_id") or "")
 
     if mode == "dry-run":
-        est = estimate_dry_run_cost(len(cases), models_cfg, ask_mode=effective_ask_mode)
+        est = estimate_dry_run_cost(len(cases), models_cfg, include_ragas=use_ragas, ask_mode=effective_ask_mode)
         return {
             "mode": "dry-run",
             "ask_mode": effective_ask_mode,
@@ -232,7 +234,7 @@ def run_evaluation(
 
     if mode == "live" and not skip_preflight:
         pf = run_preflight_checks(
-            config=config,
+            config={**config, "split": effective_split},
             models_cfg=models_cfg,
             repo_root=repo_root,
             check_java=True,
@@ -310,7 +312,23 @@ def run_evaluation(
     use_deepeval_for_business = mode == "live" and is_deepeval_installed() and deepeval_scorer_override is None
 
     def _collect_judge_input(case: EvalCase, rec: dict[str, Any]) -> None:
-        """ALWAYS collect judge inputs even for cached/checkpointed execution records!"""
+        """Also enforce the execution guard on cached/checkpointed records."""
+        if mode == "live" and effective_ask_mode == "deep" and config.get("stop_on_execution_error"):
+            diagnostics = rec.get("stage_call_diagnostics") or []
+            failure = next((d.get("failureType") for d in diagnostics if d.get("failureType")), None)
+            term = rec.get("actual_termination")
+            if not failure:
+                if rec.get("degraded_to_basic"):
+                    failure = "degraded_to_basic"
+                elif not term or not diagnostics:
+                    failure = "missing agentic trace"
+                elif term in ("timeout", "budget_exhausted", "budget_or_timeout", "retrieval_budget_exhausted", "error"):
+                    failure = term
+                elif not (rec.get("answer") or "").strip():
+                    failure = "empty answer"
+            if failure:
+                raise RuntimeError(f"Execution stopped at {case.case_id}: {failure}")
+
         entry: dict[str, Any] = {
             "case_id": case.case_id,
             "dataset_version": case.dataset_version,
@@ -481,7 +499,7 @@ def run_evaluation(
         ag_meta = ask_res.get("agentic") or {}
         usage_meta = ask_res.get("usage") or {}
         compact_citations = [
-            {"docId": c.get("docId"), "chunkId": c.get("chunkId"), "snippet": c.get("snippet")}
+            {"index": c.get("index"), "docId": c.get("docId"), "chunkId": c.get("chunkId"), "snippet": c.get("snippet")}
             for c in (ask_res.get("citations") or [])
         ]
         clar_meta = ag_meta.get("clarification") if isinstance(ag_meta.get("clarification"), dict) else None
@@ -562,6 +580,8 @@ def run_evaluation(
             "retrieved_contexts": retrieved_contexts,
             "generation_contexts": generation_contexts,
             "generation_evidence_ids": generation_evidence_ids,
+            "generation_sources": [{"docId": e.get("docId"), "chunkId": e.get("chunkId")}
+                                   for e in final_gen_ev] if generation_context_source == "final_generation_evidence" else [],
             "generation_context_source": generation_context_source,
             "round_traces": round_traces,
             "stage_call_diagnostics": stage_call_diagnostics,
@@ -587,11 +607,15 @@ def run_evaluation(
     ragas_result = None
     deepeval_result = None
     if mode == "live" and judge_inputs and not stopped_due_to_budget:
-        ragas_result = evaluate_with_ragas(
-            judge_inputs, models_cfg, budget,
-            mode="live", judge_cache=judge_cache, metric_version=metric_version,
-            scorer_override=ragas_scorer_override,
-        )
+        if use_ragas:
+            ragas_result = evaluate_with_ragas(
+                judge_inputs, models_cfg, budget,
+                mode="live", judge_cache=judge_cache, metric_version=metric_version,
+                scorer_override=ragas_scorer_override,
+            )
+        else:
+            ragas_result = {"status": "disabled_by_config", "framework": "ragas",
+                            "total_candidate_samples": len(judge_inputs), "metrics": {}}
         deepeval_result = evaluate_with_deepeval_live(
             judge_inputs, models_cfg, budget,
             mode="live", judge_cache=judge_cache, metric_version=metric_version,
@@ -636,13 +660,14 @@ def run_evaluation(
         "metric_version": metric_version,
         "prompt_version": config.get("prompt_version"),
         "answer_model": ans_model,
-        "judge_model": judge_model,
+        "judge_model": judge_model if use_ragas else "disabled",
         "chunking_config": chunk_cfg,
         "retrieval_config": ret_cfg,
         "git_commit": git_commit_short(repo_root),
         "checkpoint_rejected_count": checkpoint_rejected,
         "stopped_due_to_budget": stopped_due_to_budget,
     }
+    corpus_manifest = load_corpus_manifest(repo_root, config["corpus_dir"]) if config.get("corpus_dir") else None
     report = aggregate_report(
         run_id=effective_run_id,
         metadata=metadata,
@@ -654,6 +679,7 @@ def run_evaluation(
         ragas_result=ragas_result,
         deepeval_result=deepeval_result,
         generalization_metrics=compute_generalization_metrics(records),
+        corpus_manifest=corpus_manifest,
     )
     paths = write_reports(out_dir, report, ks=ks)
     return {"mode": mode, "run_id": effective_run_id, "paths": paths, "report": report}

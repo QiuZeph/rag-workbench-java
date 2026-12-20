@@ -18,6 +18,20 @@ import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 
 class ProviderHttpTest {
     @Test
+    void reportsOnlyUpstreamStatusWithoutResponseBody() {
+        var request = HttpRequest.newBuilder(URI.create("http://localhost")).build();
+        for (int status : new int[]{401, 429, 503}) {
+            var error = assertThrows(RagException.class, () ->
+                    ProviderHttp.exchange(ignored -> new ProviderHttp.Response(status, "private".getBytes()),
+                            request, InputStream::read));
+            assertThat(error.status()).isEqualTo(HttpStatus.BAD_GATEWAY);
+            assertThat(error.detail().details()).containsOnlyKeys("upstreamStatus").containsEntry("upstreamStatus", status);
+            assertThat(error.detail().retryable()).isEqualTo(status != 401);
+            assertThat(error.detail().toString()).doesNotContain("private");
+        }
+    }
+
+    @Test
     void timesOutAndClosesStalledResponseBody() throws Exception {
         var closed = new CountDownLatch(1);
         var readExited = new CountDownLatch(1);

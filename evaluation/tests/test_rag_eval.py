@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import io
 import json
 import os
 import sys
@@ -136,6 +137,19 @@ class TestBudgetAndSafetyGates(unittest.TestCase):
         ctrl.record_actual("m1", 300, None)  # untracked third-party call keeps estimate reserved
         self.assertEqual(ctrl.snapshot()["untracked_third_party_calls"], 1)
 
+    def test_http_diagnostics_keep_only_error_code_and_status(self) -> None:
+        client = JavaEvalClient("http://localhost", "live", BudgetController(BudgetConfig(max_retries=0), mode="live"))
+        for body in (b'{"error":{"code":"PROVIDER_HTTP_ERROR","message":"private","details":{"upstreamStatus":429}}}',
+                     b"private", b'{"error":{"code":"private text"}}'):
+            failure = urllib.error.HTTPError("http://localhost", 502, "", {}, io.BytesIO(body))
+            with mock.patch.object(urllib.request, "urlopen", side_effect=failure):
+                with self.assertRaises(urllib.error.HTTPError) as raised:
+                    client.retrieve_debug(query="private")
+            self.assertEqual(raised.exception.code, 502)
+            self.assertNotIn("private", str(raised.exception))
+            if b"429" in body:
+                self.assertIn("PROVIDER_HTTP_ERROR upstreamStatus=429", str(raised.exception))
+
     def test_retry_on_http_429(self) -> None:
         sleeps: list[float] = []
         ctrl = BudgetController(BudgetConfig(max_retries=2, base_backoff_ms=10), mode="live", sleep_fn=sleeps.append)
@@ -215,6 +229,61 @@ class TestCacheIsolationAndCheckpoint(unittest.TestCase):
 
 
 class TestResumeRagasDeepEvalAndPreflight(unittest.TestCase):
+    def test_execution_guard_stops_before_next_request_and_on_resume(self) -> None:
+        cfg = json.loads((EVAL_ROOT / "configs/default.json").read_text(encoding="utf-8"))
+        fake = _FakeJavaLiveClient()
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {"RAG_EVAL_ALLOW_LIVE": "true"}):
+            cfg.update(allow_live=True, enable_ragas=False, restrict_to_corpus_docs=False,
+                       split="dev_debug", output_dir=td, cache_dir=td + "/cache", stop_on_execution_error=True)
+            for resume in (False, True):
+                with self.assertRaisesRegex(RuntimeError, "Execution stopped"):
+                    run_evaluation(config=cfg, models_cfg={}, mode="live", repo_root=REPO_ROOT, max_samples=2,
+                                   ask_mode="deep", run_id="guard", resume=resume, allow_live_flag=True,
+                                   skip_preflight=True, client_override=fake)
+                self.assertEqual(fake.ask_calls, 1)
+
+    def test_execution_guard_detects_stage_errors_and_java_budget_reasons(self) -> None:
+        cfg = json.loads((EVAL_ROOT / "configs/default.json").read_text(encoding="utf-8"))
+        for reason in ("budget_or_timeout", "retrieval_budget_exhausted", "OUTPUT_TRUNCATED"):
+            fake = _FakeJavaLiveClient()
+            response = fake.ask(question="test")
+            trace = {"stage": "plan"}
+            if reason == "OUTPUT_TRUNCATED":
+                trace["failureType"] = reason
+            else:
+                response["agentic"]["terminationReason"] = reason
+            response["agentic"]["stageCallDiagnostics"] = [trace]
+            with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {"RAG_EVAL_ALLOW_LIVE": "true"}):
+                cfg.update(allow_live=True, enable_ragas=False, restrict_to_corpus_docs=False,
+                           split="dev_debug", output_dir=td, cache_dir=td + "/cache", stop_on_execution_error=True)
+                with mock.patch.object(fake, "ask", return_value=response), self.assertRaisesRegex(RuntimeError, reason):
+                    run_evaluation(config=cfg, models_cfg={}, mode="live", repo_root=REPO_ROOT, max_samples=1,
+                                   ask_mode="deep", run_id="guard", allow_live_flag=True, skip_preflight=True,
+                                   client_override=fake)
+
+    def test_disabled_ragas_skips_judge_and_keeps_local_metrics(self) -> None:
+        cfg = json.loads((EVAL_ROOT / "configs/default.json").read_text(encoding="utf-8"))
+        models = json.loads((EVAL_ROOT / "configs/models.json").read_text(encoding="utf-8"))
+        models.pop("judge_model", None)
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {"RAG_EVAL_ALLOW_LIVE": "true"}):
+            cfg.update(allow_live=True, enable_ragas=False, restrict_to_corpus_docs=False,
+                       split="dev_debug", output_dir=td, cache_dir=td + "/cache")
+            args = dict(config=cfg, models_cfg=models, repo_root=REPO_ROOT, max_samples=1)
+            dry = run_evaluation(**args, mode="dry-run", run_id="dry")
+            self.assertEqual(dry["estimate"]["estimated_requests"]["judge_model"], 0)
+            with mock.patch("rag_eval.preflight.check_ragas_compat") as deps, \
+                    mock.patch("rag_eval.preflight.check_deepeval_compat", return_value=(True, "ok")):
+                pf = run_preflight_checks(config=cfg, models_cfg=models, repo_root=REPO_ROOT)
+                deps.assert_not_called()
+                self.assertTrue(pf["ready_for_live"], pf["blockers"])
+            with mock.patch("rag_eval.runner.evaluate_with_ragas") as judge:
+                out = run_evaluation(**args, mode="live", run_id="no-judge", allow_live_flag=True,
+                                     skip_preflight=True, client_override=_FakeJavaLiveClient(),
+                                     deepeval_scorer_override=lambda *_: (1.0, 0))
+                judge.assert_not_called()
+                self.assertEqual(out["report"]["ragas"]["status"], "disabled_by_config")
+                self.assertEqual(out["report"]["deepeval"]["status"], "completed")
+
     def test_resume_preserves_ragas_inputs_and_retries_single_failed_metric(self) -> None:
         cfg = json.loads((EVAL_ROOT / "configs" / "default.json").read_text(encoding="utf-8"))
         models = json.loads((EVAL_ROOT / "configs" / "models.json").read_text(encoding="utf-8"))
@@ -471,6 +540,10 @@ class TestBadCaseAndEndToEndOffline(unittest.TestCase):
             self.assertEqual(dr["ask_mode"], expected_mode)
             self.assertEqual(dr["estimate"]["num_samples"], 5)
 
+    @unittest.skipUnless(
+        os.environ.get("RAG_EVAL_RUN_HOLDOUT_AUDIT") == "true",
+        "Opt-in holdout audit: set RAG_EVAL_RUN_HOLDOUT_AUDIT=true to inspect v2.0.0 datasets/corpus.",
+    )
     def test_v2_dataset_audit_passes_anti_leakage_and_splits(self) -> None:
         from rag_eval.leakage import audit_dataset
         report = audit_dataset(EVAL_ROOT / "datasets" / "v2.0.0", EVAL_ROOT / "corpus" / "v2.0.0")
@@ -1225,7 +1298,7 @@ class TestBadCaseAndEndToEndOffline(unittest.TestCase):
                     return {
                         "answer": "蓝牙耳机 Pro 降噪深度 42dB[1]。\n需要进一步确认：请您确认订单是否已发货？",
                         "evidenceLevel": "NORMAL",
-                        "citations": [{"docId": "d1", "chunkId": "c1", "snippet": "cit-snippet"}],
+                        "citations": [{"index": 1, "docId": "d1", "chunkId": "c1", "snippet": "cit-snippet"}],
                         "toolsCalled": ["retrieve"],
                         "agentic": {
                             "terminationReason": "clarification_needed",
@@ -1234,6 +1307,9 @@ class TestBadCaseAndEndToEndOffline(unittest.TestCase):
                             "retrievalsUsed": 1,
                             "modelCalls": 4,
                             "actualTokens": 120,
+                            "roundTraces": [{"round": 1, "verifiedClaims": [
+                                {"slotId": "s1", "claimId": "a", "validEvidenceIds": ["d1:v1:c1"], "boundInAnswer": True}
+                            ]}],
                             "finalGenerationEvidence": [
                                 {"evidenceId": "d1:v1:c1", "docId": "d1", "docName": "product_catalog_faq.md", "chunkId": "c1", "content": "actual-final-gen-ev"}
                             ],
@@ -1285,6 +1361,11 @@ class TestBadCaseAndEndToEndOffline(unittest.TestCase):
         # Partial answer + clarification MUST keep real final_generation_evidence even with terminationReason=clarification_needed
         self.assertEqual(recs["ec-051"]["generation_context_source"], "final_generation_evidence")
         self.assertEqual(recs["ec-051"]["generation_contexts"], ["actual-final-gen-ev"])
+        links = next(case["citation_links"] for case in out["report"]["trace_audit"]["cases"] if case["case_id"] == "ec-051")
+        self.assertTrue(links["mapping_checked"])
+        self.assertEqual(links["invalid"], [])
+        self.assertTrue(links["links"][0]["bound_in_answer"])
+        self.assertEqual(links["links"][0]["co_cited"], 1)
         self.assertTrue(recs["ec-051"]["agentic_summary"]["clarification"]["partialAnswerProvided"])
         self.assertTrue(recs["ec-051"]["clarification_triggered"])
         # Legacy / pure clarification without partialAnswerProvided stays empty & none_refused_or_clarified

@@ -6,6 +6,13 @@ import math
 from pathlib import Path
 from typing import Any
 
+from .calibrated_eval import (
+    evaluate_records_calibrated,
+    render_calibrated_markdown,
+    write_calibrated_reports,
+)
+from .trace_audit import audit_records
+
 
 def percentile(values: list[float], p: float) -> float:
     if not values:
@@ -35,6 +42,7 @@ def aggregate_report(
     ragas_result: dict[str, Any] | None = None,
     deepeval_result: dict[str, Any] | None = None,
     generalization_metrics: dict[str, Any] | None = None,
+    corpus_manifest: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     scheme_summary: dict[str, dict[str, float]] = {}
     for scheme in schemes:
@@ -94,6 +102,16 @@ def aggregate_report(
         for cat, m_map in sorted(by_category.items())
     }
 
+    calibrated_eval = evaluate_records_calibrated(
+        records,
+        metadata=metadata,
+        legacy_python_rule_metrics=rule_summary,
+        legacy_retrieval_comparison=scheme_summary,
+        schemes=schemes,
+        ks=ks,
+        corpus_manifest=corpus_manifest,
+    )
+
     return {
         "run_id": run_id,
         "disclaimer": (
@@ -125,6 +143,8 @@ def aggregate_report(
             "total_model_calls": int(sum(calls_list)),
         },
         "budget": budget_snapshot,
+        "trace_audit": audit_records(records),
+        "calibrated_eval": calibrated_eval,
         "badcases": badcases,
         "records": records,
     }
@@ -286,5 +306,53 @@ def write_reports(out_dir: Path, report: dict[str, Any], ks: list[int]) -> dict[
         for bc in report["badcases"]:
             lines.append(f"- `{bc['case_id']}`（{bc['split']} / {bc['category']}）：标签 `{bc['labels']}` — {bc['holdout_leakage_note']}")
 
+    audit = report.get("trace_audit")
+    if audit:
+        lines.extend(["", "## 8. 流程复核（不计入评分）", "",
+                      f"含逐轮记录 {audit['trace_count']} 题，可核对引用 {audit['citation_audited_count']} 题。",
+                      "同句引用仅表示来源编号共同出现。未覆盖的断言可能未用于回答，需要人工复核。缺少轨迹时不推断通过或失败。",
+                      f"规则触发次数（含同题多轮） `{audit['rule_counts']}`"])
+        for item in audit["cases"]:
+            if item["flags"]:
+                lines.append(f"- `{item['case_id']}` — {', '.join(item['flags'])}")
+
+    calibrated = report.get("calibrated_eval")
+    if calibrated:
+        lines.append(
+            render_calibrated_markdown(
+                calibrated,
+                run_id=str(report.get("run_id", "unknown")),
+                metadata=meta,
+                ks=ks,
+                standalone=False,
+            ).rstrip("\n")
+        )
+
     md_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    return {"json": str(json_path), "csv": str(csv_path), "markdown": str(md_path)}
+    out_paths = {"json": str(json_path), "csv": str(csv_path), "markdown": str(md_path)}
+    if calibrated:
+        replay_payload = {
+            "run_id": report.get("run_id", "unknown"),
+            "version": calibrated.get("version"),
+            "baseline_metric_version": calibrated.get("baseline_metric_version"),
+            "source_metadata": {
+                "mode": meta.get("mode"),
+                "ask_mode": meta.get("ask_mode"),
+                "dataset_version": meta.get("dataset_version"),
+                "split": meta.get("split"),
+                "corpus_version": meta.get("corpus_version"),
+                "answer_model": meta.get("answer_model"),
+                "judge_model": meta.get("judge_model"),
+                "git_commit": meta.get("git_commit"),
+            },
+            "legacy_preserved": {
+                "counts": report.get("counts") or {},
+                "python_rule_metrics": report.get("python_rule_metrics") or {},
+                "retrieval_comparison": report.get("retrieval_comparison") or {},
+                "badcase_count": len(report.get("badcases") or []),
+                "badcase_ids": [b.get("case_id") for b in (report.get("badcases") or [])],
+            },
+            "calibrated_eval": calibrated,
+        }
+        out_paths.update(write_calibrated_reports(out_dir, replay_payload, ks=ks))
+    return out_paths

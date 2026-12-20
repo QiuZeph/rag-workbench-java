@@ -21,15 +21,19 @@
 在仓库根目录 `rag-workbench-java` 下执行：
 
 ```powershell
-# 1. 运行 Python 单元测试
-py -m unittest discover -s evaluation/tests -p "test_*.py" -v
+# 1. 运行 Python 单元测试（日常请按白名单指定用例，避免触碰独立样本）
+py -B -m unittest -v evaluation.tests.test_rag_eval.TestRetrievalMetricsAndSchemes evaluation.tests.test_rag_eval.TestBudgetAndSafetyGates evaluation.tests.test_rag_eval.TestCacheIsolationAndCheckpoint
 
 # 2. 5 题 dry-run 预估 Token 与成本（零请求）
 $env:PYTHONPATH="evaluation/src"; py -m rag_eval --mode dry-run --split dev_debug --max-samples 5
 
-# 3. 50 题 offline 全量对照评测并生成 JSON/CSV/Markdown 报告
-$env:PYTHONPATH="evaluation/src"; py -m rag_eval --mode offline --run-id demo-offline-v1
+# 3. 仅开发集 offline 对照评测并生成 JSON/CSV/Markdown 报告
+$env:PYTHONPATH="evaluation/src"; py -m rag_eval --mode offline --split dev_debug --run-id demo-dev-v1
 ```
+
+> **独立测试集（holdout）防误触说明**：
+> - `test_v2_dataset_audit_passes_anti_leakage_and_splits` 默认跳过，仅在显式设置环境变量 `RAG_EVAL_RUN_HOLDOUT_AUDIT=true`（精确匹配）时执行，以防全量单测误触 `v2.0.0` 独立集与语料审计。
+> - 注意：`v1.0.0` 全量数据集同样包含独立样本（`test_holdout`），全量单测或 `--split all` 离线评测会触及这些样本；日常验证请只运行白名单用例（及 `dev_debug` 子集）。
 
 ## 三、可选依赖清单（仅 `live` 模式需要，未自动安装）
 

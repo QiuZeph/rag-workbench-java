@@ -71,8 +71,11 @@ def run_preflight_checks(
 
     allow_official_openai = bool(config.get("allow_official_openai_endpoint", False))
 
+    use_ragas = config.get("enable_ragas", True) is True
     # 1. Model slots & environment variables (NEVER print secret values)
     for role_key in ("answer_model", "judge_model", "embedding_model"):
+        if role_key == "judge_model" and not use_ragas:
+            continue
         slot = models_cfg.get(role_key) or {}
         m_name = slot.get("name", "")
         url_env = slot.get("base_url_env", "")
@@ -105,9 +108,11 @@ def run_preflight_checks(
         add("endpoint.no_stray_openai_key", True, "OPENAI_API_KEY not set (or explicitly allowed)", blocking=True)
 
     # 2. Required frameworks for full LIVE evaluation (blocking when require_frameworks=True)
-    rg_ok, rg_detail = check_ragas_compat()
+    if use_ragas:
+        rg_ok, rg_detail = check_ragas_compat()
     de_ok, de_detail = check_deepeval_compat()
-    add("framework.ragas", rg_ok, rg_detail, blocking=require_frameworks)
+    if use_ragas:
+        add("framework.ragas", rg_ok, rg_detail, blocking=require_frameworks)
     add("framework.deepeval", de_ok, de_detail, blocking=require_frameworks)
 
     # 3. Live triple-gate flags (default OFF)

@@ -276,13 +276,53 @@ public final class EvidenceViewSelector {
         return String.join(" ", parts);
     }
 
-    private static String stableViewId(List<EvidenceEntry> view, List<Slot> slots) {
-        var ids = view.stream().map(EvidenceEntry::evidenceId).sorted().collect(Collectors.joining("|"));
+    public static String evidenceSignature(List<EvidenceEntry> view) {
+        if (view == null || view.isEmpty()) return "";
+        return view.stream().map(EvidenceEntry::evidenceId).sorted().collect(Collectors.joining("|"));
+    }
+
+    /**
+     * Stable signature combining visible evidence IDs with each slot's status and its exact visible
+     * evidence relations (sorted IDs, not mere counts), so new slot-to-evidence links within an
+     * unchanged global pool still trigger re-evaluation while genuinely unchanged views skip cleanly.
+     */
+    public static String viewSlotSignature(List<EvidenceEntry> view, List<Slot> slots) {
+        var viewIds = view == null
+                ? Set.<String>of()
+                : view.stream().map(EvidenceEntry::evidenceId).collect(Collectors.toSet());
+        var ids = evidenceSignature(view);
+        if (slots == null || slots.isEmpty()) {
+            return ids + "##";
+        }
+        var entrySlotIds = new HashMap<String, Set<String>>();
+        if (view != null) {
+            for (var entry : view) {
+                for (String sid : entry.slotIds()) {
+                    entrySlotIds.computeIfAbsent(sid, k -> new LinkedHashSet<>()).add(entry.evidenceId());
+                }
+            }
+        }
         var slotSig = slots.stream()
                 .sorted(Comparator.comparing(Slot::slotId))
-                .map(s -> s.slotId() + "=" + s.status().name() + ":" + s.evidenceIds().size())
+                .map(s -> {
+                    var visibleForSlot = new TreeSet<String>();
+                    for (String eid : s.evidenceIds()) {
+                        if (viewIds.contains(eid)) {
+                            visibleForSlot.add(eid);
+                        }
+                    }
+                    var fromEntries = entrySlotIds.get(s.slotId());
+                    if (fromEntries != null) {
+                        visibleForSlot.addAll(fromEntries);
+                    }
+                    return s.slotId() + "=" + s.status().name() + ":[" + String.join("+", visibleForSlot) + "]";
+                })
                 .collect(Collectors.joining(","));
-        String seed = ids + "##" + slotSig;
+        return ids + "##" + slotSig;
+    }
+
+    private static String stableViewId(List<EvidenceEntry> view, List<Slot> slots) {
+        String seed = viewSlotSignature(view, slots);
         try {
             byte[] digest = MessageDigest.getInstance("SHA-256").digest(seed.getBytes(StandardCharsets.UTF_8));
             return HexFormat.of().formatHex(digest, 0, 12);

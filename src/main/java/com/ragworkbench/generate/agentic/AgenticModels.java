@@ -144,7 +144,12 @@ public final class AgenticModels {
         }
     }
 
-    public record VerifiedClaimTrace(String claimId, String slotId, String conclusion, List<String> validEvidenceIds) {
+    public record VerifiedClaimTrace(String claimId, String slotId, String conclusion, List<String> validEvidenceIds,
+                                     @JsonInclude(JsonInclude.Include.NON_NULL) Boolean boundInAnswer) {
+        public VerifiedClaimTrace(String claimId, String slotId, String conclusion, List<String> validEvidenceIds) {
+            this(claimId, slotId, conclusion, validEvidenceIds, null);
+        }
+
         public VerifiedClaimTrace {
             validEvidenceIds = validEvidenceIds == null ? List.of() : List.copyOf(validEvidenceIds);
         }
@@ -404,6 +409,10 @@ public final class AgenticModels {
         private String degradeErrorType;
         private RouteDecision route;
         private String lastScaViewId;
+        private String lastDraftViewSig;
+        private String lastScaEvidenceSig;
+        private final LinkedHashMap<String, Integer> slotNoProgressRounds = new LinkedHashMap<>();
+        private final LinkedHashMap<String, String> slotLastScaEvidenceSig = new LinkedHashMap<>();
         private int lastCoveredSlots;
         private int consecutiveNoProgressRounds;
         private int compressedProcessedCount;
@@ -496,6 +505,28 @@ public final class AgenticModels {
 
         public String lastScaViewId() { return lastScaViewId; }
         public void lastScaViewId(String id) { this.lastScaViewId = id; }
+        public String lastDraftViewSig() { return lastDraftViewSig; }
+        public void lastDraftViewSig(String sig) { this.lastDraftViewSig = sig; }
+        public String lastScaEvidenceSig() { return lastScaEvidenceSig; }
+        public void lastScaEvidenceSig(String sig) { this.lastScaEvidenceSig = sig; }
+        public int slotNoProgressRounds(String slotId) {
+            return slotId == null ? 0 : slotNoProgressRounds.getOrDefault(slotId, 0);
+        }
+        public int incrementSlotNoProgressRounds(String slotId) {
+            if (slotId == null || slotId.isBlank()) return 0;
+            int next = slotNoProgressRounds.getOrDefault(slotId, 0) + 1;
+            slotNoProgressRounds.put(slotId, next);
+            return next;
+        }
+        public void resetSlotNoProgressRounds(String slotId) {
+            if (slotId != null) slotNoProgressRounds.remove(slotId);
+        }
+        public String slotLastScaEvidenceSig(String slotId) {
+            return slotId == null ? null : slotLastScaEvidenceSig.get(slotId);
+        }
+        public void slotLastScaEvidenceSig(String slotId, String sig) {
+            if (slotId != null && !slotId.isBlank()) slotLastScaEvidenceSig.put(slotId, sig == null ? "" : sig);
+        }
         public int lastCoveredSlots() { return lastCoveredSlots; }
         public void lastCoveredSlots(int count) { this.lastCoveredSlots = count; }
         public int consecutiveNoProgressRounds() { return consecutiveNoProgressRounds; }

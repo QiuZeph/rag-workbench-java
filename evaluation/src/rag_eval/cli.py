@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 
 from .budget import BudgetConfig, BudgetController
+from .calibrated_eval import load_corpus_manifest, replay_report, write_calibrated_reports
 from .client import JavaEvalClient
 from .leakage import audit_dataset
 from .preflight import run_preflight_checks
@@ -27,14 +28,42 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--preflight", action="store_true", help="Run pre-flight readiness checks without calling any LLM")
     p.add_argument("--check-java", action="store_true", help="During --preflight, also probe Java /api/health and /api/docs")
     p.add_argument("--audit-dataset", action="store_true", help="Run offline dataset quality & anti-leakage audit (no holdout text printed)")
+    p.add_argument("--replay-report", default=None, help="Path to an existing report.json to replay offline with v2 calibrated evaluation (read-only on source)")
+    p.add_argument("--corpus-manifest", default=None, help="Optional corpus manifest.json path for --replay-report gold reachability audit")
+    p.add_argument("--replay-out", default=None, help="Optional output directory to write standalone report_v2.json and report_v2.md (never modifies original report)")
     return p
 
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     repo_root = Path.cwd()
+
+    if args.replay_report:
+        src_path = Path(args.replay_report)
+        if not src_path.is_absolute():
+            src_path = repo_root / src_path
+        raw_report = json.loads(src_path.read_text(encoding="utf-8"))
+        manifest = (
+            load_corpus_manifest(repo_root, args.corpus_manifest, strict=True)
+            if args.corpus_manifest is not None
+            else None
+        )
+        payload = replay_report(raw_report, corpus_manifest=manifest, repo_root=repo_root)
+        if args.replay_out:
+            out_dir = Path(args.replay_out)
+            if not out_dir.is_absolute():
+                out_dir = repo_root / out_dir
+            paths = write_calibrated_reports(out_dir, payload)
+            print(f"Replayed '{payload['run_id']}' ({payload['version']}). Reports: {paths}")
+        else:
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return 0
+
     config = json.loads((repo_root / args.config).read_text(encoding="utf-8"))
     models_cfg = json.loads((repo_root / args.models).read_text(encoding="utf-8"))
+
+    if args.split:
+        config["split"] = args.split
 
     if args.audit_dataset:
         report = audit_dataset(repo_root / config["dataset_dir"], repo_root / config["corpus_dir"])

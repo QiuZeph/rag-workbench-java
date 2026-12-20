@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 import urllib.error
 import urllib.request
 from typing import Any
@@ -34,7 +35,23 @@ class JavaEvalClient:
                 return exc.code in (429, 502, 503, 504)
             return isinstance(exc, (urllib.error.URLError, TimeoutError))
 
-        return self.budget.execute_with_retry(_do, _retryable)
+        try:
+            return self.budget.execute_with_retry(_do, _retryable)
+        except urllib.error.HTTPError as exc:
+            # Keep the HTTPError type. Never attach response text, headers or user data to logs.
+            try:
+                with exc:
+                    error = json.loads(exc.read(8192))["error"]
+                code = error["code"]
+                if isinstance(code, str) and re.fullmatch(r"[A-Z][A-Z0-9_]{1,63}", code):
+                    note = f"{path}: {code}"
+                    status = (error.get("details") or {}).get("upstreamStatus")
+                    if type(status) is int and 400 <= status <= 599:
+                        note += f" upstreamStatus={status}"
+                    exc.msg = note
+            except (ValueError, TypeError, KeyError, AttributeError, OSError, RecursionError):
+                pass  # Non-JSON errors retain the original HTTP status.
+            raise
 
     def get_health(self, *, allow_preflight: bool = False) -> dict[str, Any]:
         return self._request("GET", "/api/health", None, bypass_live_gate=allow_preflight)

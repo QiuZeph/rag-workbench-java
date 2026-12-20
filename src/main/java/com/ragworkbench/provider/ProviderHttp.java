@@ -109,8 +109,8 @@ public final class ProviderHttp {
         try (var response = transport.send(request); var ignored = cancel.onCancel(() -> closeQuietly(response))) {
             int code = response.status();
             if (code < 200 || code >= 300) {
-                throw error("PROVIDER_HTTP_ERROR", "模型服务请求失败。", HttpStatus.BAD_GATEWAY,
-                        code == 408 || code == 429 || code >= 500);
+                throw new RagException("PROVIDER_HTTP_ERROR", "模型服务请求失败。", HttpStatus.BAD_GATEWAY,
+                        code == 408 || code == 429 || code >= 500, Map.of("upstreamStatus", code));
             }
             return reader.read(response.body());
         } catch (InterruptedException e) {

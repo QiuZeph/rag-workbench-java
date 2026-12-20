@@ -68,6 +68,33 @@ public final class AgenticBudget {
         }
     }
 
+    public long availableTokens(boolean forFinalAnswer) {
+        if (isExhausted()) return 0L;
+        long cap = forFinalAnswer
+                ? limits.maxTotalTokens()
+                : Math.max(0L, limits.maxTotalTokens() - limits.reservedAnswerTokens());
+        return Math.max(0L, cap - reservedTokens.get());
+    }
+
+    /**
+     * Computes an adaptive maxOutputTokens for a truncation retry strictly within the remaining token budget
+     * (never exceeding maxTotalTokens and never encroaching on reservedAnswerTokens when {@code !forFinalAnswer}).
+     * Returns 0 when remaining headroom cannot cover {@code minAcceptableOutputTokens}.
+     */
+    public int adaptiveMaxOutputTokens(List<Message> messages, int baseMaxOutputTokens,
+                                       int targetMaxOutputTokens, int minAcceptableOutputTokens,
+                                       boolean forFinalAnswer) {
+        long remaining = availableTokens(forFinalAnswer);
+        long promptEst = estimatePromptTokens(messages);
+        long headroom = remaining - promptEst;
+        int minRequired = Math.max(1, minAcceptableOutputTokens);
+        if (headroom < minRequired) {
+            return 0;
+        }
+        int upper = Math.max(Math.max(1, baseMaxOutputTokens), targetMaxOutputTokens);
+        return (int) Math.min(upper, headroom);
+    }
+
     public void reconcileActual(long estimated, long actual) {
         reconcileActual(estimated, 0L, 0L, actual);
     }
