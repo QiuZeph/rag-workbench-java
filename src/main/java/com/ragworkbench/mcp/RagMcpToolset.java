@@ -23,6 +23,9 @@ import io.modelcontextprotocol.server.McpServerFeatures.SyncToolSpecification;
 import io.modelcontextprotocol.spec.McpSchema.CallToolResult;
 import io.modelcontextprotocol.spec.McpSchema.JsonSchema;
 import io.modelcontextprotocol.spec.McpSchema.Tool;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 
 import java.util.Arrays;
@@ -39,10 +42,13 @@ import java.util.stream.Stream;
 
 @Component
 public final class RagMcpToolset {
+    private static final Logger LOG = LoggerFactory.getLogger(RagMcpToolset.class);
     public static final Map<String, Boolean> ANNOTATIONS = Map.of(
             "readOnlyHint", true, "idempotentHint", true, "destructiveHint", false, "openWorldHint", false);
     private static final String ACCESS_DESCRIPTION =
             "accessRole 由调用方提供，用于前置过滤。admin 或省略角色时跳过角色过滤。此参数未绑定 SSO/IdP 身份认证。";
+    private static final String FIXED_ACCESS_DESCRIPTION =
+            "已启用服务端固定身份模式，角色与部门由服务端可信配置强制决定，调用方不可传入或覆盖。此模式不等同于完整 SSO/IdP 认证。";
     private static final Map<String, Object> TEXT = stringSchema(4000);
     private static final Map<String, Object> BOOLEAN = Map.of("type", "boolean");
     private static final String ALL = "all";
@@ -54,17 +60,25 @@ public final class RagMcpToolset {
     private final ChatService chat;
     private final Repository repository;
     private final McpRequestDeadline deadlines;
+    private final McpIdentityProperties identity;
     private final Semaphore toolCalls;
     private final List<RegisteredTool> tools;
 
+    @Autowired
     RagMcpToolset(ObjectMapper json, HybridRetrievalService retrieval, ChatService chat, Repository repository,
-                  McpRequestDeadline deadlines, McpHttpProperties limits) {
+                  McpRequestDeadline deadlines, McpHttpProperties limits, McpIdentityProperties identity) {
         this.json = json;
         this.retrieval = retrieval;
         this.chat = chat;
         this.repository = repository;
         this.deadlines = deadlines;
+        this.identity = Objects.requireNonNull(identity, "identity");
         this.toolCalls = new Semaphore(limits.maxConcurrentCalls());
+        if (this.identity.isFixed()) {
+            LOG.info("MCP toolset initialized with server-side fixed identity mode (not full SSO/IdP)");
+        } else if (this.identity.accessRole() != null || this.identity.department() != null) {
+            LOG.warn("MCP identity access-role/department configured while mode=caller-supplied; fixed identity is NOT active");
+        }
 
         var search = retrievalSchema();
         search.put("query", TEXT);
@@ -85,6 +99,11 @@ public final class RagMcpToolset {
                 tool("search_knowledge_base", "检索知识库并返回证据、定位坐标与相关性分数。", search, List.of("query"), this::search),
                 tool("list_documents", "列出知识库中的文档，默认仅包含已索引的文档。", list, List.of(), this::list),
                 tool("ask_knowledge_base", "根据知识库证据回答单轮问题，并返回引用与核验结果；当缺少用户前提时返回结构化 clarification（含 missingParams、clarificationQuestion 与 partialAnswerProvided），供上层 Agent 决定补参或追问。", ask, List.of("question"), this::ask));
+    }
+
+    RagMcpToolset(ObjectMapper json, HybridRetrievalService retrieval, ChatService chat, Repository repository,
+                  McpRequestDeadline deadlines, McpHttpProperties limits) {
+        this(json, retrieval, chat, repository, deadlines, limits, McpIdentityProperties.callerSupplied());
     }
 
     List<SyncToolSpecification> tools() {
@@ -121,7 +140,8 @@ public final class RagMcpToolset {
     private RegisteredTool tool(String name, String description, Map<String, Object> fields, List<String> required,
                                 BiFunction<ApiInput, CancellationToken, Object> handler) {
         var schema = new JsonSchema("object", Map.copyOf(fields), required, false, null, null);
-        var specification = new SyncToolSpecification(new Tool(name, description + " " + ACCESS_DESCRIPTION, schema),
+        String accessNote = identity.isFixed() ? FIXED_ACCESS_DESCRIPTION : ACCESS_DESCRIPTION;
+        var specification = new SyncToolSpecification(new Tool(name, description + " " + accessNote, schema),
                 (exchange, arguments) -> {
                     if (!tryAcquireCall()) {
                         return error("RATE_LIMIT_EXCEEDED", "工具并发数已达上限。", true);
@@ -138,9 +158,15 @@ public final class RagMcpToolset {
 
     private CallToolResult invoke(String toolName, Map<String, Object> fields, BiFunction<ApiInput, CancellationToken, Object> handler,
                                   Map<String, Object> arguments, CancellationToken cancel) {
-        try (var span = LangfuseTracer.active().startSpan("mcp." + toolName, Map.of("tool", toolName))) {
+        try (var span = LangfuseTracer.active().startSpan("mcp." + toolName, Map.of(
+                "tool", toolName,
+                "identityMode", identity.isFixed() ? "fixed" : "caller_supplied"))) {
             try {
                 cancel.throwIfCancelled();
+                if (identity.isFixed() && arguments != null
+                        && (arguments.containsKey("accessRole") || arguments.containsKey("department"))) {
+                    throw new RagException("INVALID_REQUEST", "服务端固定身份模式下不允许传入或覆盖 accessRole/department。");
+                }
                 var input = new ApiInput(arguments == null ? null : json.valueToTree(arguments));
                 input.rejectUnknown(fields.keySet());
                 var result = json.writeValueAsString(handler.apply(input, cancel));
@@ -172,7 +198,7 @@ public final class RagMcpToolset {
     private Object search(ApiInput input, CancellationToken cancel) {
         var request = new RetrieveRequest(input.requiredText("query"), input.ids("docIds", 0), input.integer("topK", 1, 50),
                 input.bool("enableGlossary"), input.bool("enableHyde"), input.bool("enableRerank"), input.bool("enableParentExpand"),
-                input.role(), input.department(), input.headings(), input.bool("bypassCache"));
+                effectiveRole(input), effectiveDepartment(input), input.headings(), input.bool("bypassCache"));
         var result = retrieval.retrieve(request, cancel);
         var evidence = result.finalTop().stream().map(hit -> withPages(hit, hit.positions())).toList();
         return Map.of("originalQuery", result.originalQuery(), "rewrittenQuery", result.rewrittenQuery(),
@@ -187,7 +213,7 @@ public final class RagMcpToolset {
         }), DocumentStatus.INDEXED.value());
         var type = input.enumeration("pipelineType", PipelineType::fromValue);
         String q = Objects.requireNonNullElse(input.strippedText("q"), "").toLowerCase(Locale.ROOT);
-        var access = AccessPolicy.effectiveFilters(new RetrievalFilters(input.role(), input.department(), null));
+        var access = AccessPolicy.effectiveFilters(new RetrievalFilters(effectiveRole(input), effectiveDepartment(input), null));
         List<DocumentItem> documents;
         cancel.throwIfCancelled();
         try (var interrupt = cancel.interruptCurrentThread()) {
@@ -216,8 +242,8 @@ public final class RagMcpToolset {
     }
 
     private Object ask(ApiInput input, CancellationToken cancel) {
-        var request = new AskRequest(input.requiredText("question"), input.bool("fastMode"), input.role(),
-                input.department(), input.ids("docIds", 0), input.headings(), input.integer("topK", 1, 50),
+        var request = new AskRequest(input.requiredText("question"), input.bool("fastMode"), effectiveRole(input),
+                effectiveDepartment(input), input.ids("docIds", 0), input.headings(), input.integer("topK", 1, 50),
                 input.bool("bypassCache"), input.enumeration("mode", ChatMode::fromValue));
         var answer = chat.ask(request, cancel);
         var citations = answer.citations().stream().map(item -> withPages(item, item.positions())).toList();
@@ -250,15 +276,25 @@ public final class RagMcpToolset {
         return node;
     }
 
-    private static Map<String, Object> accessSchema() {
+    private String effectiveRole(ApiInput input) {
+        return identity.isFixed() ? identity.accessRole() : input.role();
+    }
+
+    private String effectiveDepartment(ApiInput input) {
+        return identity.isFixed() ? identity.department() : input.department();
+    }
+
+    private Map<String, Object> accessSchema() {
         var result = new LinkedHashMap<String, Object>();
-        result.put("accessRole", Map.of("type", "string", "pattern", "^[a-zA-Z0-9_-]{1,64}$"));
-        result.put("department", Map.of("type", "string", "minLength", 1, "maxLength", 64,
-                "description", "部门，去除首尾空白后为 1–64 个 UTF-8 字节。"));
+        if (!identity.isFixed()) {
+            result.put("accessRole", Map.of("type", "string", "pattern", "^[a-zA-Z0-9_-]{1,64}$"));
+            result.put("department", Map.of("type", "string", "minLength", 1, "maxLength", 64,
+                    "description", "部门，去除首尾空白后为 1–64 个 UTF-8 字节。"));
+        }
         return result;
     }
 
-    private static Map<String, Object> retrievalSchema() {
+    private Map<String, Object> retrievalSchema() {
         var result = accessSchema();
         result.put("docIds", Map.of("type", "array", "items", stringSchema(128), "maxItems", 1000));
         result.put("headingPath", Map.of("type", "array", "items", TEXT, "maxItems", 20));

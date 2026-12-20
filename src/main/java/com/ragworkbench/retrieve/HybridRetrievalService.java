@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.ragworkbench.config.RagProperties;
 import com.ragworkbench.contract.*;
 import com.ragworkbench.error.RagException;
+import com.ragworkbench.observability.LangfuseTracer;
 import com.ragworkbench.provider.*;
 import com.ragworkbench.shared.AccessPolicy;
 import com.ragworkbench.shared.QueryCacheKey;
@@ -17,6 +18,7 @@ import io.micrometer.core.instrument.MeterRegistry;
 import org.openapitools.jackson.nullable.JsonNullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
@@ -45,17 +47,36 @@ public class HybridRetrievalService {
     private final ObjectMapper json;
     private final MeterRegistry meters;
     private final long overallTimeoutMs;
+    private final RetrievalFallbackProperties fallbackProperties;
 
     @Autowired
     public HybridRetrievalService(Repository repository, DocStoreConnection store, CacheService cache,
                                   EmbeddingClient embed, RerankClient rerank, ModelGateway gateway,
+                                  RagProperties properties, ObjectMapper json, MeterRegistry meters,
+                                  ObjectProvider<RetrievalFallbackProperties> fallbackProperties) {
+        this(repository, store, cache, embed, rerank, gateway, properties, json, meters, 30_000L,
+                fallbackProperties == null ? RetrievalFallbackProperties.disabled()
+                        : fallbackProperties.getIfAvailable(RetrievalFallbackProperties::disabled));
+    }
+
+    public HybridRetrievalService(Repository repository, DocStoreConnection store, CacheService cache,
+                                  EmbeddingClient embed, RerankClient rerank, ModelGateway gateway,
                                   RagProperties properties, ObjectMapper json, MeterRegistry meters) {
-        this(repository, store, cache, embed, rerank, gateway, properties, json, meters, 30_000L);
+        this(repository, store, cache, embed, rerank, gateway, properties, json, meters, 30_000L,
+                RetrievalFallbackProperties.disabled());
     }
 
     HybridRetrievalService(Repository repository, DocStoreConnection store, CacheService cache,
                            EmbeddingClient embed, RerankClient rerank, ModelGateway gateway,
                            RagProperties properties, ObjectMapper json, MeterRegistry meters, long overallTimeoutMs) {
+        this(repository, store, cache, embed, rerank, gateway, properties, json, meters, overallTimeoutMs,
+                RetrievalFallbackProperties.disabled());
+    }
+
+    HybridRetrievalService(Repository repository, DocStoreConnection store, CacheService cache,
+                           EmbeddingClient embed, RerankClient rerank, ModelGateway gateway,
+                           RagProperties properties, ObjectMapper json, MeterRegistry meters, long overallTimeoutMs,
+                           RetrievalFallbackProperties fallbackProperties) {
         this.repository = repository;
         this.store = store;
         this.cache = cache;
@@ -66,6 +87,7 @@ public class HybridRetrievalService {
         this.json = json;
         this.meters = meters;
         this.overallTimeoutMs = overallTimeoutMs;
+        this.fallbackProperties = fallbackProperties == null ? RetrievalFallbackProperties.disabled() : fallbackProperties;
     }
 
     public RetrieveDebugResult retrieve(RetrieveRequest input, CancellationToken cancel) {
@@ -76,11 +98,11 @@ public class HybridRetrievalService {
         var timings = new Timings();
         cancel.throwIfCancelled();
         try (var registration = cancel.interruptCurrentThread();
-             var span = com.ragworkbench.observability.LangfuseTracer.active().startSpan("retrieve.hybrid", Map.of(
+             var span = LangfuseTracer.active().startSpan("retrieve.hybrid", Map.of(
                      "queryChars", input.query() == null ? 0 : input.query().length(),
                      "topK", input.topK() == null ? 5 : input.topK()));
              var parallel = new Parallel(cancel, overallTimeoutMs)) {
-            var result = retrieve(input, options, cancel, timings, parallel);
+            var result = retrieve(input, options, cancel, timings, parallel, span);
             span.setAttribute("hits", result.finalTop().size());
             span.setAttribute("cacheHit", Boolean.TRUE.equals(result.cacheHit()));
             return result;
@@ -93,7 +115,7 @@ public class HybridRetrievalService {
     }
 
     private RetrieveDebugResult retrieve(RetrieveRequest input, RetrievalOptions options, CancellationToken cancel,
-                                          Timings timings, Parallel parallel) {
+                                          Timings timings, Parallel parallel, LangfuseTracer.Scope span) {
         var filters = AccessPolicy.effectiveFilters(new RetrievalFilters(input.accessRole(), input.department(), input.headingPath()));
         int topK = input.topK() == null ? 5 : input.topK();
         int candidates = properties.rerank().candidates();
@@ -130,42 +152,63 @@ public class HybridRetrievalService {
         var rewrite = enabled(input.enableGlossary()) && route.intent() != RouteIntent.CHITCHAT
                 ? timings.measure("glossary", () -> GlossaryRewriter.rewrite(input.query(), terms, embed, options.domain(), cancel))
                 : new GlossaryRewriter.Result(input.query(), List.of(), List.of(), false);
-        var hyde = new HydeRecall(null, false, List.of());
+        var hyde = new HydeRecall(null, false, List.of(), null);
         boolean relax = false;
+        boolean embeddingDegraded = false;
+        boolean allowEmbeddingFallback = fallbackProperties.enabled()
+                && !options.vectorOnly()
+                && options.budget() == null
+                && !options.strictEmbedding();
         List<RetrieveHit> bm25Top = List.of(), vectorTop = List.of(), hydeTop = List.of(), rrfTop = List.of(), finalTop = List.of();
         if (route.intent() != RouteIntent.CHITCHAT) {
             var searches = new Searches(limit, docIds, filters, timings, options.vectorOnly());
             String query = rewrite.rewrittenQuery();
             String lexicalQuery = String.join(" ", Stream.concat(Stream.of(input.query(), query), rewrite.expansionTerms().stream()).toList());
-            var bm25Future = parallel.start(() -> searches.lexical(lexicalQuery, .3));
-            var vectorFuture = parallel.start(() -> {
-                float[] embedding = timings.measure("vector", () -> embed.embed(List.of(query)).getFirst());
-                return new OriginalRecall(embedding, searches.semantic(embedding, .1));
-            });
+            var hydeAbort = new CancellationToken();
             boolean useHyde = options.allowLlm() && !options.vectorOnly() && enabled(input.enableHyde())
                     && HydeGenerator.shouldHyde(query, route, new HydeGenerator.Options(options.fastMode(), options.slaMs(),
                     rewrite.ambiguous() || options.ambiguous(), options.noHydeTerms()));
-            var hydeFuture = useHyde ? parallel.start(() -> timings.measure("hyde", () -> hyde(query, options, searches, useCache, cancel)))
+            var bm25Future = parallel.start(() -> searches.lexical(lexicalQuery, .3));
+            var vectorFuture = parallel.start(() -> recallPrimaryVector(query, searches, allowEmbeddingFallback,
+                    useHyde ? hydeAbort : null, cancel, parallel, timings));
+            var hydeFuture = useHyde ? parallel.start(() -> timings.measure("hyde",
+                    () -> hyde(query, options, searches, useCache, cancel, hydeAbort)))
                     : CompletableFuture.completedFuture(hyde);
             parallel.awaitAll(List.of(bm25Future, vectorFuture, hydeFuture));
             var original = vectorFuture.join();
             hyde = hydeFuture.join();
+            embeddingDegraded = original.embeddingDegraded();
             var fresh = ensureCurrentAccess(snapshot, selected, filters, cancel);
             var bm25 = filter(bm25Future.join(), fresh, filters);
-            var vector = filter(original.hits(), fresh, filters);
-            var hydeHits = filter(hyde.hits(), fresh, filters);
+            var vector = embeddingDegraded ? new Filtered(List.of(), false) : filter(original.hits(), fresh, filters);
+            var hydeHits = embeddingDegraded ? new Filtered(List.of(), false) : filter(hyde.hits(), fresh, filters);
             stale |= bm25.stripped() || vector.stripped() || hydeHits.stripped();
-            hyde = new HydeRecall(hyde.doc(), hyde.rollback() || useHyde && hyde.doc() != null
-                    && !hyde.doc().isBlank() && HydeGenerator.shouldRollback(vector.hits().size(), hydeHits.hits().size()), hydeHits.hits());
-            if (hyde.rollback()) hyde = new HydeRecall(hyde.doc(), true, List.of());
+            if (embeddingDegraded) {
+                if (useHyde) {
+                    hyde = new HydeRecall(hyde.doc(), true, List.of(), null);
+                }
+                recordEmbeddingDegradation(original.degradeFailure(), "bm25_fallback",
+                        useHyde ? "suppressed" : "inactive", input.query(), docIds.size(), span);
+            } else {
+                if (hyde.embedFailure() != null) {
+                    recordEmbeddingDegradation(hyde.embedFailure(), "hyde_rollback", "rollback",
+                            input.query(), docIds.size(), span);
+                }
+                hyde = new HydeRecall(hyde.doc(), hyde.rollback() || useHyde && hyde.doc() != null
+                        && !hyde.doc().isBlank() && HydeGenerator.shouldRollback(vector.hits().size(), hydeHits.hits().size()),
+                        hydeHits.hits(), hyde.embedFailure());
+                if (hyde.rollback()) hyde = new HydeRecall(hyde.doc(), true, List.of(), hyde.embedFailure());
+            }
             if (bm25.hits().isEmpty() && vector.hits().isEmpty() && hyde.hits().isEmpty() && !docIds.isEmpty()) {
                 relax = true;
                 var relaxedBm25 = parallel.start(() -> searches.lexical(lexicalQuery, .1));
-                var relaxedVector = parallel.start(() -> searches.semantic(original.embedding(), .03));
+                var relaxedVector = embeddingDegraded
+                        ? CompletableFuture.completedFuture(List.<SearchHit>of())
+                        : parallel.start(() -> searches.semantic(original.embedding(), .03));
                 parallel.awaitAll(List.of(relaxedBm25, relaxedVector));
                 fresh = ensureCurrentAccess(snapshot, selected, filters, cancel);
                 bm25 = filter(relaxedBm25.join(), fresh, filters);
-                vector = filter(relaxedVector.join(), fresh, filters);
+                vector = embeddingDegraded ? new Filtered(List.of(), false) : filter(relaxedVector.join(), fresh, filters);
                 stale |= bm25.stripped() || vector.stripped();
             }
             var versions = fresh;
@@ -173,7 +216,7 @@ public class HybridRetrievalService {
                     new RetrieveScores(hit.score(), null, null, null, hit.score()), null)).toList();
             vectorTop = vectorTop(vector.hits(), topK, versions);
             hydeTop = vectorTop(hyde.hits(), topK, versions);
-            var weights = weights(query, options, !hyde.hits().isEmpty());
+            var weights = weights(query, options, !hyde.hits().isEmpty(), embeddingDegraded);
             var lexical = bm25.hits();
             var semantic = vector.hits();
             var hypothetical = hyde.hits();
@@ -187,11 +230,12 @@ public class HybridRetrievalService {
             parallel.awaitAll(expanded);
             finalTop = expanded.stream().map(CompletableFuture::join).toList();
         }
+        span.setAttribute("embeddingDegraded", embeddingDegraded);
         ensureCurrentAccess(snapshot, selected, filters, cancel);
         var result = new RetrieveDebugResult(input.query(), rewrite.rewrittenQuery(), rewrite.expansionTerms(), rewrite.termHits(),
                 route, JsonNullable.of(hyde.doc()), hyde.rollback(), relax, bm25Top, vectorTop, hydeTop, false, filters,
                 rrfTop, finalTop, timings.result());
-        if (key != null && !hyde.rollback() && !stale) {
+        if (key != null && !hyde.rollback() && !stale && !embeddingDegraded) {
             try {
                 cache.setQueryCache(key, json.writeValueAsString(result));
             } catch (RuntimeException | IOException ignored) {
@@ -263,33 +307,93 @@ public class HybridRetrievalService {
         return new Filtered(allowed, allowed.size() != hits.size());
     }
 
-    private record OriginalRecall(float[] embedding, List<SearchHit> hits) {}
-    private record HydeRecall(String doc, boolean rollback, List<SearchHit> hits) {}
+    private record OriginalRecall(float[] embedding, List<SearchHit> hits,
+                                  EmbeddingFallbackPolicy.RecoverableFailure degradeFailure) {
+        static OriginalRecall degraded(EmbeddingFallbackPolicy.RecoverableFailure failure) {
+            return new OriginalRecall(null, List.of(), failure);
+        }
 
-    private HydeRecall hyde(String query, RetrievalOptions options, Searches searches, boolean useCache, CancellationToken cancel) {
+        boolean embeddingDegraded() {
+            return degradeFailure != null;
+        }
+    }
+
+    private record HydeRecall(String doc, boolean rollback, List<SearchHit> hits,
+                              EmbeddingFallbackPolicy.RecoverableFailure embedFailure) {}
+
+    private OriginalRecall recallPrimaryVector(String query, Searches searches, boolean allowFallback,
+                                               CancellationToken hydeAbort, CancellationToken cancel,
+                                               Parallel parallel, Timings timings) {
+        float[] embedding;
+        try {
+            embedding = timings.measure("vector", () -> embed.embed(List.of(query)).getFirst());
+        } catch (RuntimeException error) {
+            cancel.throwIfCancelled();
+            parallel.throwIfExpired();
+            if (!allowFallback) throw error;
+            var failure = EmbeddingFallbackPolicy.classifyRecoverable(error);
+            if (failure == null) throw error;
+            if (hydeAbort != null) hydeAbort.cancel();
+            return OriginalRecall.degraded(failure);
+        }
+        return new OriginalRecall(embedding, searches.semantic(embedding, .1), null);
+    }
+
+    private void recordEmbeddingDegradation(EmbeddingFallbackPolicy.RecoverableFailure failure, String outcome,
+                                            String hydeBranch, String query, int docScopeSize, LangfuseTracer.Scope span) {
+        meters.counter("rag_retrieval_embedding_fallback_total",
+                "outcome", outcome, "reason", failure.reason(), "hyde", hydeBranch).increment();
+        span.setAttribute("degradeMode", outcome);
+        span.setAttribute("degradeReason", failure.reason());
+        span.setAttribute("hydeBranch", hydeBranch);
+        LOG.warn("Embedding provider temporarily unavailable outcome={} reason={} errorCode={} upstreamStatus={} hydeBranch={} queryChars={} docScopeSize={}",
+                outcome, failure.reason(), failure.errorCode(),
+                failure.upstreamStatus() == null ? "none" : failure.upstreamStatus(),
+                hydeBranch, query == null ? 0 : query.length(), docScopeSize);
+    }
+
+    private HydeRecall hyde(String query, RetrievalOptions options, Searches searches, boolean useCache,
+                            CancellationToken cancel, CancellationToken hydeAbort) {
         var hydeCancel = new CancellationToken();
         long timeout = options.slaMs() != null ? options.slaMs() : Math.max(3_000L, properties.routeTimeoutMs() * 2L);
         long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeout);
         var generated = new AtomicReference<String>();
-        try (var registration = cancel.onCancel(hydeCancel::cancel)) {
+        var embedFailed = new AtomicReference<EmbeddingFallbackPolicy.RecoverableFailure>();
+        try (var regParent = cancel.onCancel(hydeCancel::cancel);
+             var regAbort = hydeAbort.onCancel(hydeCancel::cancel)) {
             return hydeCancel.within(timeout, () -> {
                 long remaining = Math.max(1L, TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime()));
                 int modelTimeout = (int) Math.min(remaining, Integer.MAX_VALUE);
                 String doc = HydeGenerator.hypothetical(query, gateway, useCache ? cache : null,
                         options.budget(), hydeCancel, options.rateLimited(), modelTimeout);
-                if (doc.isBlank()) return new HydeRecall(null, false, List.of());
+                if (doc.isBlank()) return new HydeRecall(null, false, List.of(), null);
                 generated.set(doc);
                 hydeCancel.throwIfCancelled();
-                var vectors = embed.embed(List.of(doc));
+                List<float[]> vectors;
+                try {
+                    vectors = embed.embed(List.of(doc));
+                } catch (RuntimeException error) {
+                    embedFailed.set(EmbeddingFallbackPolicy.classifyRecoverable(error));
+                    throw error;
+                }
                 hydeCancel.throwIfCancelled();
-                return new HydeRecall(doc, false, searches.semantic(vectors.getFirst(), .1));
+                return new HydeRecall(doc, false, searches.semantic(vectors.getFirst(), .1), null);
             });
         } catch (TimeoutException error) {
             hydeCancel.cancel();
-            return new HydeRecall(generated.get(), true, List.of());
+            return new HydeRecall(generated.get(), true, List.of(), null);
         } catch (RuntimeException error) {
+            cancel.throwIfCancelled();
+            if (error instanceof RagException rag
+                    && ("EVAL_BUDGET_EXCEEDED".equals(rag.detail().code())
+                    || "RATE_LIMIT_EXCEEDED".equals(rag.detail().code()))) {
+                throw error;
+            }
+            if (hydeAbort.isCancelled()) {
+                return new HydeRecall(generated.get(), true, List.of(), null);
+            }
             ModelGateway.rethrowControlFailure(error, cancel);
-            return new HydeRecall(generated.get(), true, List.of());
+            return new HydeRecall(generated.get(), true, List.of(), embedFailed.get());
         } finally {
             hydeCancel.cancel();
         }
@@ -329,8 +433,9 @@ public class HybridRetrievalService {
                 .map(ChunkItem::content).orElse(null);
     }
 
-    private static RrfFusion.Weights weights(String query, RetrievalOptions options, boolean hasHyde) {
+    private static RrfFusion.Weights weights(String query, RetrievalOptions options, boolean hasHyde, boolean embeddingDegraded) {
         if (options.vectorOnly()) return new RrfFusion.Weights(0, 1, 0);
+        if (embeddingDegraded) return new RrfFusion.Weights(1, 0, 0);
         if (hasHyde) return options.fixedWeights() ? new RrfFusion.Weights(.4, .4, .2) : new RrfFusion.Weights(.45, .35, .2);
         return RrfFusion.queryWeights(!options.fixedWeights()
                 && (query.codePointCount(0, query.length()) <= 6 || QueryRouter.hasFactSignal(query)));
@@ -461,6 +566,13 @@ public class HybridRetrievalService {
                 if (e.getCause() instanceof RuntimeException error) throw error;
                 if (e.getCause() instanceof Error error) throw error;
                 throw new IllegalStateException(e.getCause());
+            }
+        }
+
+        void throwIfExpired() {
+            if (deadline - System.nanoTime() <= 0) {
+                throw new RagException("RETRIEVAL_TIMEOUT", "检索超时，请稍后重试。",
+                        HttpStatus.GATEWAY_TIMEOUT, true, Map.of());
             }
         }
 

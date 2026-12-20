@@ -7,9 +7,22 @@ import java.util.List;
 
 public record RetrievalOptions(EvalBudget budget, boolean vectorOnly, boolean fixedWeights, boolean fastMode,
                                Integer slaMs, boolean ambiguous, List<String> noHydeTerms, List<String> corpusIds,
-                               boolean isolateCache, boolean allowLlm, String domain, boolean rateLimited) {
+                               boolean isolateCache, boolean allowLlm, String domain, boolean rateLimited,
+                               boolean strictEmbedding) {
+    public RetrievalOptions(EvalBudget budget, boolean vectorOnly, boolean fixedWeights, boolean fastMode,
+                            Integer slaMs, boolean ambiguous, List<String> noHydeTerms, List<String> corpusIds,
+                            boolean isolateCache, boolean allowLlm, String domain, boolean rateLimited) {
+        this(budget, vectorOnly, fixedWeights, fastMode, slaMs, ambiguous, noHydeTerms, corpusIds,
+                isolateCache, allowLlm, domain, rateLimited, false);
+    }
+
     public static RetrievalOptions defaults() {
-        return new RetrievalOptions(null, false, false, false, null, false, null, null, false, true, null, false);
+        return new RetrievalOptions(null, false, false, false, null, false, null, null, false, true, null, false, false);
+    }
+
+    public RetrievalOptions withStrictEmbedding(boolean strict) {
+        return new RetrievalOptions(budget, vectorOnly, fixedWeights, fastMode, slaMs, ambiguous, noHydeTerms,
+                corpusIds, isolateCache, allowLlm, domain, rateLimited, strict);
     }
 
     QueryCacheKey.RetrievalOptions cacheOptions() {
