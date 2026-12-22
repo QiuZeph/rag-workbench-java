@@ -1,0 +1,1181 @@
+{
+  "summary": {
+    "benchmark_name": "real-pdf-table-structure-integrity-v1",
+    "parser_mode": "pdfbox-native",
+    "pipeline_stages": [
+      "PdfBoxParser",
+      "ReadingOrderNormalizer",
+      "TableMerger"
+    ],
+    "evaluation_status": "OK",
+    "integrity_valid": true,
+    "integrity_errors": [],
+    "headline_strict_structure_integrity_rate": 0.0,
+    "documents_in_manifest": 9,
+    "documents_evaluated": 9,
+    "missing_documents": [],
+    "sha256_mismatch_documents": [],
+    "all_sha256_verified": true,
+    "evaluated_pages": 17,
+    "non_table_pages": 12,
+    "total_pred_tables": 0,
+    "matched_pred_tables": 0,
+    "table_precision": null,
+    "false_positive_table_count": 0,
+    "false_positive_non_table_pages": 0,
+    "false_positive_page_rate": 0.0,
+    "all_tables": {
+      "count": 7,
+      "detected_count": 0,
+      "undetected_count": 7,
+      "document_missing_or_error_count": 0,
+      "sha256_mismatch_table_count": 0,
+      "exact_match_count": 0,
+      "strict_exact_match_count": 0,
+      "grid_exact_match_count": 0,
+      "span_exact_match_count": 0,
+      "span_mismatch_count": 0,
+      "content_drift_same_grid_count": 0,
+      "misaligned_count": 0,
+      "table_detection_rate": 0.0,
+      "structure_integrity_rate_exact": 0.0,
+      "strict_structure_integrity_rate": 0.0,
+      "grid_only_structure_integrity_rate": 0.0,
+      "span_exact_match_rate": 0.0,
+      "shape_exact_match_rate": 0.0,
+      "header_exact_match_rate": 0.0,
+      "macro_header_cell_f1": 0.0,
+      "macro_cell_position_accuracy": 0.0,
+      "micro_cell_position_accuracy": 0.0,
+      "macro_non_empty_cell_position_recall": 0.0,
+      "micro_non_empty_cell_position_recall": 0.0,
+      "total_grid_cells": 392,
+      "exact_grid_cells": 0,
+      "non_empty_gold_cells": 239,
+      "non_empty_matched_at_pos": 0,
+      "total_gold_spans": 38,
+      "total_pred_spans": 0,
+      "matched_spans": 0,
+      "micro_span_precision": 0.0,
+      "micro_span_recall": 0.0,
+      "micro_span_f1": 0.0
+    },
+    "regular_grid_tables": {
+      "count": 4,
+      "detected_count": 0,
+      "undetected_count": 4,
+      "document_missing_or_error_count": 0,
+      "sha256_mismatch_table_count": 0,
+      "exact_match_count": 0,
+      "strict_exact_match_count": 0,
+      "grid_exact_match_count": 0,
+      "span_exact_match_count": 0,
+      "span_mismatch_count": 0,
+      "content_drift_same_grid_count": 0,
+      "misaligned_count": 0,
+      "table_detection_rate": 0.0,
+      "structure_integrity_rate_exact": 0.0,
+      "strict_structure_integrity_rate": 0.0,
+      "grid_only_structure_integrity_rate": 0.0,
+      "span_exact_match_rate": 0.0,
+      "shape_exact_match_rate": 0.0,
+      "header_exact_match_rate": 0.0,
+      "macro_header_cell_f1": 0.0,
+      "macro_cell_position_accuracy": 0.0,
+      "micro_cell_position_accuracy": 0.0,
+      "macro_non_empty_cell_position_recall": 0.0,
+      "micro_non_empty_cell_position_recall": 0.0,
+      "total_grid_cells": 152,
+      "exact_grid_cells": 0,
+      "non_empty_gold_cells": 98,
+      "non_empty_matched_at_pos": 0,
+      "total_gold_spans": 0,
+      "total_pred_spans": 0,
+      "matched_spans": 0,
+      "micro_span_precision": null,
+      "micro_span_recall": null,
+      "micro_span_f1": null
+    },
+    "merged_cell_tables": {
+      "count": 3,
+      "detected_count": 0,
+      "undetected_count": 3,
+      "document_missing_or_error_count": 0,
+      "sha256_mismatch_table_count": 0,
+      "exact_match_count": 0,
+      "strict_exact_match_count": 0,
+      "grid_exact_match_count": 0,
+      "span_exact_match_count": 0,
+      "span_mismatch_count": 0,
+      "content_drift_same_grid_count": 0,
+      "misaligned_count": 0,
+      "table_detection_rate": 0.0,
+      "structure_integrity_rate_exact": 0.0,
+      "strict_structure_integrity_rate": 0.0,
+      "grid_only_structure_integrity_rate": 0.0,
+      "span_exact_match_rate": 0.0,
+      "shape_exact_match_rate": 0.0,
+      "header_exact_match_rate": 0.0,
+      "macro_header_cell_f1": 0.0,
+      "macro_cell_position_accuracy": 0.0,
+      "micro_cell_position_accuracy": 0.0,
+      "macro_non_empty_cell_position_recall": 0.0,
+      "micro_non_empty_cell_position_recall": 0.0,
+      "total_grid_cells": 240,
+      "exact_grid_cells": 0,
+      "non_empty_gold_cells": 141,
+      "non_empty_matched_at_pos": 0,
+      "total_gold_spans": 38,
+      "total_pred_spans": 0,
+      "matched_spans": 0,
+      "micro_span_precision": 0.0,
+      "micro_span_recall": 0.0,
+      "micro_span_f1": 0.0
+    }
+  },
+  "documents": [
+    {
+      "doc_id": "url_table_sample",
+      "display_name": "table+图片 + url.pdf",
+      "source_category": "local_tutorial_attachment",
+      "status": "ok",
+      "sha256_expected": "4c2d118b7b362c25dbf23419ef24099d72b122de0f7c97bc6ffcd49f4d2c1459",
+      "sha256_actual": "4c2d118b7b362c25dbf23419ef24099d72b122de0f7c97bc6ffcd49f4d2c1459",
+      "sha256_verified": true,
+      "parser_route": "pdfbox-native",
+      "evaluated_pages": [
+        1,
+        2,
+        3
+      ],
+      "gold_table_count": 1,
+      "pred_table_count": 0,
+      "table_statuses": [
+        "UNDETECTED"
+      ],
+      "false_positive_count": 0
+    },
+    {
+      "doc_id": "gree_2025_dividend",
+      "display_name": "格力电器：2025年年度权益分派实施公告.pdf",
+      "source_category": "local_tutorial_public_filing",
+      "status": "ok",
+      "sha256_expected": "aa733b7c2964bbca894dfa49fd39240fa2fec419cf9d24210e25c86cf8a0f50e",
+      "sha256_actual": "aa733b7c2964bbca894dfa49fd39240fa2fec419cf9d24210e25c86cf8a0f50e",
+      "sha256_verified": true,
+      "parser_route": "pdfbox-native",
+      "evaluated_pages": [
+        1,
+        2,
+        3,
+        4
+      ],
+      "gold_table_count": 1,
+      "pred_table_count": 0,
+      "table_statuses": [
+        "UNDETECTED"
+      ],
+      "false_positive_count": 0
+    },
+    {
+      "doc_id": "gree_2026_h1_summary",
+      "display_name": "格力电器：2026年半年度报告摘要.pdf",
+      "source_category": "local_tutorial_public_filing",
+      "status": "ok",
+      "sha256_expected": "fe7baa0daf4d54f174fc5ec5e7bc03893952ff61b3cf20fba4d3fcd2bfe43c03",
+      "sha256_actual": "fe7baa0daf4d54f174fc5ec5e7bc03893952ff61b3cf20fba4d3fcd2bfe43c03",
+      "sha256_verified": true,
+      "parser_route": "pdfbox-native",
+      "evaluated_pages": [
+        1,
+        2,
+        3,
+        4
+      ],
+      "gold_table_count": 3,
+      "pred_table_count": 0,
+      "table_statuses": [
+        "UNDETECTED",
+        "UNDETECTED",
+        "UNDETECTED"
+      ],
+      "false_positive_count": 0
+    },
+    {
+      "doc_id": "gree_2026_h1_fund_occupation",
+      "display_name": "格力电器：2026年半年度非经营性资金占用及其他关联资金往来情况.pdf",
+      "source_category": "local_tutorial_public_filing",
+      "status": "ok",
+      "sha256_expected": "45240e9b621e3125a238bc193324b58d53c8ec2ea928fdebdf4805dc714edd25",
+      "sha256_actual": "45240e9b621e3125a238bc193324b58d53c8ec2ea928fdebdf4805dc714edd25",
+      "sha256_verified": true,
+      "parser_route": "pdfbox-native",
+      "evaluated_pages": [
+        1
+      ],
+      "gold_table_count": 2,
+      "pred_table_count": 0,
+      "table_statuses": [
+        "UNDETECTED",
+        "UNDETECTED"
+      ],
+      "false_positive_count": 0
+    },
+    {
+      "doc_id": "gree_2026_director_resignation",
+      "display_name": "格力电器：关于董事辞任的公告.pdf",
+      "source_category": "local_tutorial_public_filing",
+      "status": "ok",
+      "sha256_expected": "3bb9de590ac844a913458900e4043d244232e2ed5dddb687cce74c366b87dd10",
+      "sha256_actual": "3bb9de590ac844a913458900e4043d244232e2ed5dddb687cce74c366b87dd10",
+      "sha256_verified": true,
+      "parser_route": "pdfbox-native",
+      "evaluated_pages": [
+        1
+      ],
+      "gold_table_count": 0,
+      "pred_table_count": 0,
+      "table_statuses": [],
+      "false_positive_count": 0
+    },
+    {
+      "doc_id": "ragflow_bench_doc1",
+      "display_name": "Doc1.pdf",
+      "source_category": "ragflow_ref_benchmark",
+      "status": "ok",
+      "sha256_expected": "bf3d4017b88c95ae7a4bfff284a94aa65f13e3ffcaba8e4d04530dd753a7cf42",
+      "sha256_actual": "bf3d4017b88c95ae7a4bfff284a94aa65f13e3ffcaba8e4d04530dd753a7cf42",
+      "sha256_verified": true,
+      "parser_route": "pdfbox-native",
+      "evaluated_pages": [
+        1
+      ],
+      "gold_table_count": 0,
+      "pred_table_count": 0,
+      "table_statuses": [],
+      "false_positive_count": 0
+    },
+    {
+      "doc_id": "ragflow_bench_doc2",
+      "display_name": "Doc2.pdf",
+      "source_category": "ragflow_ref_benchmark",
+      "status": "ok",
+      "sha256_expected": "a090d583dc6db9119d319ac5b8bf479f91513addacc0d8c552eb02ef9daa371a",
+      "sha256_actual": "a090d583dc6db9119d319ac5b8bf479f91513addacc0d8c552eb02ef9daa371a",
+      "sha256_verified": true,
+      "parser_route": "pdfbox-native",
+      "evaluated_pages": [
+        1
+      ],
+      "gold_table_count": 0,
+      "pred_table_count": 0,
+      "table_statuses": [],
+      "false_positive_count": 0
+    },
+    {
+      "doc_id": "ragflow_bench_doc3",
+      "display_name": "Doc3.pdf",
+      "source_category": "ragflow_ref_benchmark",
+      "status": "ok",
+      "sha256_expected": "598203b21a58a9f9a8223b813935721021fb044e10d7ee77c05fac788d52f2e0",
+      "sha256_actual": "598203b21a58a9f9a8223b813935721021fb044e10d7ee77c05fac788d52f2e0",
+      "sha256_verified": true,
+      "parser_route": "pdfbox-native",
+      "evaluated_pages": [
+        1
+      ],
+      "gold_table_count": 0,
+      "pred_table_count": 0,
+      "table_statuses": [],
+      "false_positive_count": 0
+    },
+    {
+      "doc_id": "ragflow_plus_form_example",
+      "display_name": "test.pdf (OpenOffice PDF Form Example)",
+      "source_category": "ragflow_ref_sdk_form",
+      "status": "ok",
+      "sha256_expected": "129bc2b734e361dab87b19aab1f19b7a2f924e05f156a4c2dada2267cd2f9a79",
+      "sha256_actual": "129bc2b734e361dab87b19aab1f19b7a2f924e05f156a4c2dada2267cd2f9a79",
+      "sha256_verified": true,
+      "parser_route": "pdfbox-native",
+      "evaluated_pages": [
+        1
+      ],
+      "gold_table_count": 0,
+      "pred_table_count": 0,
+      "table_statuses": [],
+      "false_positive_count": 0
+    }
+  ],
+  "tables": [
+    {
+      "doc_id": "url_table_sample",
+      "table_id": "url_table_p2_t1",
+      "page": 2,
+      "caption": "链接信息表",
+      "layout_type": "regular_grid",
+      "has_merged_cells": false,
+      "status": "UNDETECTED",
+      "detected": false,
+      "gold_shape": [
+        4,
+        2
+      ],
+      "pred_shape": [
+        0,
+        0
+      ],
+      "shape_exact_match": false,
+      "header_exact_match": false,
+      "header_cell_f1": 0.0,
+      "cell_position_accuracy": 0.0,
+      "non_empty_cell_position_recall": 0.0,
+      "total_grid_cells": 8,
+      "exact_grid_cells": 0,
+      "non_empty_gold_cells": 8,
+      "non_empty_matched_at_pos": 0,
+      "grid_exact_match": false,
+      "html_present": false,
+      "html_valid": false,
+      "html_shape": [
+        0,
+        0
+      ],
+      "html_shape_exact_match": false,
+      "gold_merged_spans": [],
+      "pred_merged_spans": [],
+      "gold_span_count": 0,
+      "pred_span_count": 0,
+      "matched_span_count": 0,
+      "span_precision": 0.0,
+      "span_recall": 0.0,
+      "span_f1": 0.0,
+      "span_exact_match": false,
+      "strict_exact_match": false,
+      "missing_spans": [],
+      "extra_spans": [],
+      "misaligned_spans": [],
+      "span_errors": [
+        {
+          "kind": "table_undetected",
+          "message": "No matching TABLE block detected on target page"
+        }
+      ],
+      "pred_block_id": null,
+      "pred_needs_review": null,
+      "mismatches_sample": [],
+      "plain_text_cell_recovery_rate": 1.0
+    },
+    {
+      "doc_id": "gree_2025_dividend",
+      "table_id": "gree_div_p3_t1",
+      "page": 3,
+      "caption": "以下A股股东的现金红利由公司自行派发",
+      "layout_type": "regular_grid",
+      "has_merged_cells": false,
+      "status": "UNDETECTED",
+      "detected": false,
+      "gold_shape": [
+        4,
+        3
+      ],
+      "pred_shape": [
+        0,
+        0
+      ],
+      "shape_exact_match": false,
+      "header_exact_match": false,
+      "header_cell_f1": 0.0,
+      "cell_position_accuracy": 0.0,
+      "non_empty_cell_position_recall": 0.0,
+      "total_grid_cells": 12,
+      "exact_grid_cells": 0,
+      "non_empty_gold_cells": 12,
+      "non_empty_matched_at_pos": 0,
+      "grid_exact_match": false,
+      "html_present": false,
+      "html_valid": false,
+      "html_shape": [
+        0,
+        0
+      ],
+      "html_shape_exact_match": false,
+      "gold_merged_spans": [],
+      "pred_merged_spans": [],
+      "gold_span_count": 0,
+      "pred_span_count": 0,
+      "matched_span_count": 0,
+      "span_precision": 0.0,
+      "span_recall": 0.0,
+      "span_f1": 0.0,
+      "span_exact_match": false,
+      "strict_exact_match": false,
+      "missing_spans": [],
+      "extra_spans": [],
+      "misaligned_spans": [],
+      "span_errors": [
+        {
+          "kind": "table_undetected",
+          "message": "No matching TABLE block detected on target page"
+        }
+      ],
+      "pred_block_id": null,
+      "pred_needs_review": null,
+      "mismatches_sample": [],
+      "plain_text_cell_recovery_rate": 1.0
+    },
+    {
+      "doc_id": "gree_2026_h1_summary",
+      "table_id": "gree_semi_p2_t1",
+      "page": 2,
+      "caption": "1. 公司简介",
+      "layout_type": "colspan_irregular",
+      "has_merged_cells": true,
+      "status": "UNDETECTED",
+      "detected": false,
+      "gold_shape": [
+        7,
+        5
+      ],
+      "pred_shape": [
+        0,
+        0
+      ],
+      "shape_exact_match": false,
+      "header_exact_match": false,
+      "header_cell_f1": 0.0,
+      "cell_position_accuracy": 0.0,
+      "non_empty_cell_position_recall": 0.0,
+      "total_grid_cells": 35,
+      "exact_grid_cells": 0,
+      "non_empty_gold_cells": 21,
+      "non_empty_matched_at_pos": 0,
+      "grid_exact_match": false,
+      "html_present": false,
+      "html_valid": false,
+      "html_shape": [
+        0,
+        0
+      ],
+      "html_shape_exact_match": false,
+      "gold_merged_spans": [
+        [
+          0,
+          2,
+          0,
+          3
+        ],
+        [
+          1,
+          1,
+          1,
+          4
+        ],
+        [
+          2,
+          1,
+          2,
+          2
+        ],
+        [
+          2,
+          3,
+          2,
+          4
+        ],
+        [
+          3,
+          1,
+          3,
+          2
+        ],
+        [
+          3,
+          3,
+          3,
+          4
+        ],
+        [
+          4,
+          1,
+          4,
+          2
+        ],
+        [
+          4,
+          3,
+          4,
+          4
+        ],
+        [
+          5,
+          1,
+          5,
+          2
+        ],
+        [
+          5,
+          3,
+          5,
+          4
+        ],
+        [
+          6,
+          1,
+          6,
+          2
+        ],
+        [
+          6,
+          3,
+          6,
+          4
+        ]
+      ],
+      "pred_merged_spans": [],
+      "gold_span_count": 12,
+      "pred_span_count": 0,
+      "matched_span_count": 0,
+      "span_precision": 0.0,
+      "span_recall": 0.0,
+      "span_f1": 0.0,
+      "span_exact_match": false,
+      "strict_exact_match": false,
+      "missing_spans": [
+        [
+          0,
+          2,
+          0,
+          3
+        ],
+        [
+          1,
+          1,
+          1,
+          4
+        ],
+        [
+          2,
+          1,
+          2,
+          2
+        ],
+        [
+          2,
+          3,
+          2,
+          4
+        ],
+        [
+          3,
+          1,
+          3,
+          2
+        ],
+        [
+          3,
+          3,
+          3,
+          4
+        ],
+        [
+          4,
+          1,
+          4,
+          2
+        ],
+        [
+          4,
+          3,
+          4,
+          4
+        ],
+        [
+          5,
+          1,
+          5,
+          2
+        ],
+        [
+          5,
+          3,
+          5,
+          4
+        ],
+        [
+          6,
+          1,
+          6,
+          2
+        ],
+        [
+          6,
+          3,
+          6,
+          4
+        ]
+      ],
+      "extra_spans": [],
+      "misaligned_spans": [],
+      "span_errors": [
+        {
+          "kind": "table_undetected",
+          "message": "No matching TABLE block detected on target page"
+        }
+      ],
+      "pred_block_id": null,
+      "pred_needs_review": null,
+      "mismatches_sample": [],
+      "plain_text_cell_recovery_rate": 1.0
+    },
+    {
+      "doc_id": "gree_2026_h1_summary",
+      "table_id": "gree_semi_p2_t2",
+      "page": 2,
+      "caption": "2. 主要会计数据和财务指标",
+      "layout_type": "regular_grid",
+      "has_merged_cells": false,
+      "status": "UNDETECTED",
+      "detected": false,
+      "gold_shape": [
+        11,
+        4
+      ],
+      "pred_shape": [
+        0,
+        0
+      ],
+      "shape_exact_match": false,
+      "header_exact_match": false,
+      "header_cell_f1": 0.0,
+      "cell_position_accuracy": 0.0,
+      "non_empty_cell_position_recall": 0.0,
+      "total_grid_cells": 44,
+      "exact_grid_cells": 0,
+      "non_empty_gold_cells": 44,
+      "non_empty_matched_at_pos": 0,
+      "grid_exact_match": false,
+      "html_present": false,
+      "html_valid": false,
+      "html_shape": [
+        0,
+        0
+      ],
+      "html_shape_exact_match": false,
+      "gold_merged_spans": [],
+      "pred_merged_spans": [],
+      "gold_span_count": 0,
+      "pred_span_count": 0,
+      "matched_span_count": 0,
+      "span_precision": 0.0,
+      "span_recall": 0.0,
+      "span_f1": 0.0,
+      "span_exact_match": false,
+      "strict_exact_match": false,
+      "missing_spans": [],
+      "extra_spans": [],
+      "misaligned_spans": [],
+      "span_errors": [
+        {
+          "kind": "table_undetected",
+          "message": "No matching TABLE block detected on target page"
+        }
+      ],
+      "pred_block_id": null,
+      "pred_needs_review": null,
+      "mismatches_sample": [],
+      "plain_text_cell_recovery_rate": 0.9318
+    },
+    {
+      "doc_id": "gree_2026_h1_summary",
+      "table_id": "gree_semi_p3_t1",
+      "page": 3,
+      "caption": "3. 公司股东数量及持股情况",
+      "layout_type": "complex_nested_header",
+      "has_merged_cells": true,
+      "status": "UNDETECTED",
+      "detected": false,
+      "gold_shape": [
+        16,
+        8
+      ],
+      "pred_shape": [
+        0,
+        0
+      ],
+      "shape_exact_match": false,
+      "header_exact_match": false,
+      "header_cell_f1": 0.0,
+      "cell_position_accuracy": 0.0,
+      "non_empty_cell_position_recall": 0.0,
+      "total_grid_cells": 128,
+      "exact_grid_cells": 0,
+      "non_empty_gold_cells": 62,
+      "non_empty_matched_at_pos": 0,
+      "grid_exact_match": false,
+      "html_present": false,
+      "html_valid": false,
+      "html_shape": [
+        0,
+        0
+      ],
+      "html_shape_exact_match": false,
+      "gold_merged_spans": [
+        [
+          0,
+          0,
+          0,
+          1
+        ],
+        [
+          0,
+          2,
+          0,
+          3
+        ],
+        [
+          0,
+          4,
+          0,
+          5
+        ],
+        [
+          0,
+          6,
+          0,
+          7
+        ],
+        [
+          1,
+          0,
+          1,
+          7
+        ],
+        [
+          2,
+          0,
+          3,
+          0
+        ],
+        [
+          2,
+          1,
+          3,
+          1
+        ],
+        [
+          2,
+          2,
+          3,
+          2
+        ],
+        [
+          2,
+          3,
+          3,
+          4
+        ],
+        [
+          2,
+          5,
+          3,
+          5
+        ],
+        [
+          2,
+          6,
+          2,
+          7
+        ],
+        [
+          4,
+          3,
+          4,
+          4
+        ],
+        [
+          5,
+          3,
+          5,
+          4
+        ],
+        [
+          6,
+          3,
+          6,
+          4
+        ],
+        [
+          7,
+          3,
+          7,
+          4
+        ],
+        [
+          8,
+          3,
+          8,
+          4
+        ],
+        [
+          9,
+          3,
+          9,
+          4
+        ],
+        [
+          10,
+          3,
+          10,
+          4
+        ],
+        [
+          11,
+          3,
+          11,
+          4
+        ],
+        [
+          12,
+          3,
+          12,
+          4
+        ],
+        [
+          13,
+          3,
+          13,
+          4
+        ],
+        [
+          14,
+          0,
+          14,
+          1
+        ],
+        [
+          14,
+          2,
+          14,
+          7
+        ],
+        [
+          15,
+          0,
+          15,
+          1
+        ],
+        [
+          15,
+          2,
+          15,
+          7
+        ]
+      ],
+      "pred_merged_spans": [],
+      "gold_span_count": 25,
+      "pred_span_count": 0,
+      "matched_span_count": 0,
+      "span_precision": 0.0,
+      "span_recall": 0.0,
+      "span_f1": 0.0,
+      "span_exact_match": false,
+      "strict_exact_match": false,
+      "missing_spans": [
+        [
+          0,
+          0,
+          0,
+          1
+        ],
+        [
+          0,
+          2,
+          0,
+          3
+        ],
+        [
+          0,
+          4,
+          0,
+          5
+        ],
+        [
+          0,
+          6,
+          0,
+          7
+        ],
+        [
+          1,
+          0,
+          1,
+          7
+        ],
+        [
+          2,
+          0,
+          3,
+          0
+        ],
+        [
+          2,
+          1,
+          3,
+          1
+        ],
+        [
+          2,
+          2,
+          3,
+          2
+        ],
+        [
+          2,
+          3,
+          3,
+          4
+        ],
+        [
+          2,
+          5,
+          3,
+          5
+        ],
+        [
+          2,
+          6,
+          2,
+          7
+        ],
+        [
+          4,
+          3,
+          4,
+          4
+        ],
+        [
+          5,
+          3,
+          5,
+          4
+        ],
+        [
+          6,
+          3,
+          6,
+          4
+        ],
+        [
+          7,
+          3,
+          7,
+          4
+        ],
+        [
+          8,
+          3,
+          8,
+          4
+        ],
+        [
+          9,
+          3,
+          9,
+          4
+        ],
+        [
+          10,
+          3,
+          10,
+          4
+        ],
+        [
+          11,
+          3,
+          11,
+          4
+        ],
+        [
+          12,
+          3,
+          12,
+          4
+        ],
+        [
+          13,
+          3,
+          13,
+          4
+        ],
+        [
+          14,
+          0,
+          14,
+          1
+        ],
+        [
+          14,
+          2,
+          14,
+          7
+        ],
+        [
+          15,
+          0,
+          15,
+          1
+        ],
+        [
+          15,
+          2,
+          15,
+          7
+        ]
+      ],
+      "extra_spans": [],
+      "misaligned_spans": [],
+      "span_errors": [
+        {
+          "kind": "table_undetected",
+          "message": "No matching TABLE block detected on target page"
+        }
+      ],
+      "pred_block_id": null,
+      "pred_needs_review": null,
+      "mismatches_sample": [],
+      "plain_text_cell_recovery_rate": 0.7903
+    },
+    {
+      "doc_id": "gree_2026_h1_fund_occupation",
+      "table_id": "gree_fund_p1_t1",
+      "page": 1,
+      "caption": "2026年半年度非经营性资金占用情况（上表）",
+      "layout_type": "regular_grid",
+      "has_merged_cells": false,
+      "status": "UNDETECTED",
+      "detected": false,
+      "gold_shape": [
+        8,
+        11
+      ],
+      "pred_shape": [
+        0,
+        0
+      ],
+      "shape_exact_match": false,
+      "header_exact_match": false,
+      "header_cell_f1": 0.0,
+      "cell_position_accuracy": 0.0,
+      "non_empty_cell_position_recall": 0.0,
+      "total_grid_cells": 88,
+      "exact_grid_cells": 0,
+      "non_empty_gold_cells": 34,
+      "non_empty_matched_at_pos": 0,
+      "grid_exact_match": false,
+      "html_present": false,
+      "html_valid": false,
+      "html_shape": [
+        0,
+        0
+      ],
+      "html_shape_exact_match": false,
+      "gold_merged_spans": [],
+      "pred_merged_spans": [],
+      "gold_span_count": 0,
+      "pred_span_count": 0,
+      "matched_span_count": 0,
+      "span_precision": 0.0,
+      "span_recall": 0.0,
+      "span_f1": 0.0,
+      "span_exact_match": false,
+      "strict_exact_match": false,
+      "missing_spans": [],
+      "extra_spans": [],
+      "misaligned_spans": [],
+      "span_errors": [
+        {
+          "kind": "table_undetected",
+          "message": "No matching TABLE block detected on target page"
+        }
+      ],
+      "pred_block_id": null,
+      "pred_needs_review": null,
+      "mismatches_sample": [],
+      "plain_text_cell_recovery_rate": 0.6471
+    },
+    {
+      "doc_id": "gree_2026_h1_fund_occupation",
+      "table_id": "gree_fund_p1_t2",
+      "page": 1,
+      "caption": "其他关联资金往来（下表）",
+      "layout_type": "rowspan_grid",
+      "has_merged_cells": true,
+      "status": "UNDETECTED",
+      "detected": false,
+      "gold_shape": [
+        7,
+        11
+      ],
+      "pred_shape": [
+        0,
+        0
+      ],
+      "shape_exact_match": false,
+      "header_exact_match": false,
+      "header_cell_f1": 0.0,
+      "cell_position_accuracy": 0.0,
+      "non_empty_cell_position_recall": 0.0,
+      "total_grid_cells": 77,
+      "exact_grid_cells": 0,
+      "non_empty_gold_cells": 58,
+      "non_empty_matched_at_pos": 0,
+      "grid_exact_match": false,
+      "html_present": false,
+      "html_valid": false,
+      "html_shape": [
+        0,
+        0
+      ],
+      "html_shape_exact_match": false,
+      "gold_merged_spans": [
+        [
+          2,
+          0,
+          6,
+          0
+        ]
+      ],
+      "pred_merged_spans": [],
+      "gold_span_count": 1,
+      "pred_span_count": 0,
+      "matched_span_count": 0,
+      "span_precision": 0.0,
+      "span_recall": 0.0,
+      "span_f1": 0.0,
+      "span_exact_match": false,
+      "strict_exact_match": false,
+      "missing_spans": [
+        [
+          2,
+          0,
+          6,
+          0
+        ]
+      ],
+      "extra_spans": [],
+      "misaligned_spans": [],
+      "span_errors": [
+        {
+          "kind": "table_undetected",
+          "message": "No matching TABLE block detected on target page"
+        }
+      ],
+      "pred_block_id": null,
+      "pred_needs_review": null,
+      "mismatches_sample": [],
+      "plain_text_cell_recovery_rate": 0.8276
+    }
+  ],
+  "false_positives": []
+}

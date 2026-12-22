@@ -72,6 +72,45 @@ class TableMergerTest {
         assertThat(merged).extracting(ParsedBlock::rows).containsExactly(first.rows(), second.rows());
     }
 
+    @Test void measureOrderedTableReconstruction() throws Exception {
+        // Score complete ordered matrices, including table boundaries. Also count false joins.
+        var h = List.of("商品", "价格", "单位");
+        var a = List.of("甲", "100", "元");
+        var b = List.of("乙", "20", "元");
+        var c = List.of("丙", "", "元");
+        var first = table(1, 800, 20, List.of(h, a));
+        var next = table(2, 800, 20, List.of(h, b));
+        var last = table(3, 800, 20, List.of(h, c));
+        var swapped = table(2, 800, 20, List.of(List.of("价格", "商品", "单位"), List.of("20", "乙", "元")));
+        var broken = table(2, 800, 20, List.of(h, List.of("乙", "20")));
+        var separate = table(2, 800, 350, List.of(h, b));
+        record Case(String name, List<ParsedBlock> input, List<List<List<String>>> gold) {}
+        var cases = List.of(
+                new Case("two", List.of(first,next), List.of(List.of(h,a,b))),
+                new Case("three-with-blank", List.of(first,next,last), List.of(List.of(h,a,b,c))),
+                new Case("non-adjacent", List.of(first,last), List.of(first.rows(),last.rows())),
+                new Case("swapped", List.of(first,swapped), List.of(first.rows(),swapped.rows())),
+                new Case("incomplete", List.of(first,broken), List.of(first.rows(),broken.rows())),
+                new Case("page-offset", List.of(first,separate), List.of(first.rows(),separate.rows())));
+        int baseline = 0, correct = 0, falseJoins = 0;
+        var failures = new java.util.ArrayList<String>();
+        for (var sample : cases) {
+            if (sample.input().stream().map(ParsedBlock::rows).toList().equals(sample.gold())) baseline++;
+            var actual = TableMerger.mergeTables(sample.input()).stream().map(ParsedBlock::rows).toList();
+            if (actual.equals(sample.gold())) correct++;
+            else failures.add(sample.name());
+            if (actual.size() < sample.gold().size()) falseJoins++;
+        }
+        var output = java.nio.file.Path.of("target", "rag-evidence", "table-quality.json");
+        java.nio.file.Files.createDirectories(output.getParent());
+        java.nio.file.Files.writeString(output, """
+                {"metric":"ordered_matrix_exact_match","scope":"synthetic_post_parse","cases":%d,
+                 "unmerged":%d,"merged":%d,"falseJoins":%d}
+                """.formatted(cases.size(), baseline, correct, falseJoins));
+        assertThat(failures).isEmpty();
+        assertThat(falseJoins).isZero();
+    }
+
     private static ParsedBlock table(int page, double height, double top, String header) {
         return table(page, height, top, List.of(List.of(header), List.of(String.valueOf(page))));
     }

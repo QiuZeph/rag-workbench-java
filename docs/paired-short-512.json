@@ -1,0 +1,211 @@
+{
+  "prior_tokens": 692,
+  "prior_calls": 6,
+  "stage": "complete",
+  "rows": [
+    {
+      "case": 0,
+      "arm": "off",
+      "rank": 2,
+      "top": [
+        7,
+        0
+      ],
+      "recall10": 1,
+      "mrr": 0.5,
+      "reused_identical_input": false,
+      "faithfulness": 1.0,
+      "answer_relevancy": 0.9385897282989605,
+      "context_precision": 0.49999999995
+    },
+    {
+      "case": 0,
+      "arm": "on",
+      "rank": 1,
+      "top": [
+        0,
+        7
+      ],
+      "recall10": 1,
+      "mrr": 1.0,
+      "reused_identical_input": false,
+      "faithfulness": 1.0,
+      "answer_relevancy": 0.9366227918459177,
+      "context_precision": 0.9999999999
+    },
+    {
+      "case": 1,
+      "arm": "off",
+      "rank": 2,
+      "top": [
+        6,
+        1
+      ],
+      "recall10": 1,
+      "mrr": 0.5,
+      "reused_identical_input": false,
+      "faithfulness": 0.6,
+      "answer_relevancy": 0.0,
+      "context_precision": 0.49999999995
+    },
+    {
+      "case": 1,
+      "arm": "on",
+      "rank": 3,
+      "top": [
+        6,
+        4
+      ],
+      "recall10": 1,
+      "mrr": 0.3333333333333333,
+      "reused_identical_input": false,
+      "faithfulness": 1.0,
+      "answer_relevancy": 0.0,
+      "context_precision": 0.0
+    },
+    {
+      "case": 2,
+      "arm": "off",
+      "rank": 1,
+      "top": [
+        2,
+        9
+      ],
+      "recall10": 1,
+      "mrr": 1.0,
+      "reused_identical_input": false,
+      "faithfulness": 1.0,
+      "answer_relevancy": 0.9954333764080193,
+      "context_precision": 0.9999999999
+    },
+    {
+      "case": 2,
+      "arm": "on",
+      "rank": 1,
+      "top": [
+        2,
+        4
+      ],
+      "recall10": 1,
+      "mrr": 1.0,
+      "reused_identical_input": false,
+      "faithfulness": 1.0,
+      "answer_relevancy": 0.9948409763674005,
+      "context_precision": 0.9999999999
+    },
+    {
+      "case": 3,
+      "arm": "off",
+      "rank": 2,
+      "top": [
+        14,
+        3
+      ],
+      "recall10": 1,
+      "mrr": 0.5,
+      "reused_identical_input": false,
+      "faithfulness": 1.0,
+      "answer_relevancy": 0.8760523654732961,
+      "context_precision": 0.49999999995
+    },
+    {
+      "case": 3,
+      "arm": "on",
+      "rank": 1,
+      "top": [
+        3,
+        14
+      ],
+      "recall10": 1,
+      "mrr": 1.0,
+      "reused_identical_input": false,
+      "faithfulness": 0.5,
+      "answer_relevancy": 0.6960903245658332,
+      "context_precision": 0.9999999999
+    },
+    {
+      "case": 4,
+      "arm": "off",
+      "rank": 1,
+      "top": [
+        4,
+        13
+      ],
+      "recall10": 1,
+      "mrr": 1.0,
+      "reused_identical_input": false,
+      "faithfulness": 0.5,
+      "answer_relevancy": 0.9930420279683755,
+      "context_precision": 0.9999999999
+    },
+    {
+      "case": 4,
+      "arm": "on",
+      "rank": 1,
+      "top": [
+        4,
+        1
+      ],
+      "recall10": 1,
+      "mrr": 1.0,
+      "reused_identical_input": false,
+      "faithfulness": 0.5,
+      "answer_relevancy": 0.9973181161195598,
+      "context_precision": 0.9999999999
+    },
+    {
+      "case": 5,
+      "arm": "off",
+      "rank": 1,
+      "top": [
+        5,
+        0
+      ],
+      "recall10": 1,
+      "mrr": 1.0,
+      "reused_identical_input": false,
+      "faithfulness": 0.5,
+      "answer_relevancy": 0.7323587536332669,
+      "context_precision": 0.9999999999
+    },
+    {
+      "case": 5,
+      "arm": "on",
+      "rank": 1,
+      "top": [
+        5,
+        0
+      ],
+      "recall10": 1,
+      "mrr": 1.0,
+      "reused_identical_input": true,
+      "faithfulness": 0.5,
+      "answer_relevancy": 0.7323587536332669,
+      "context_precision": 0.9999999999
+    }
+  ],
+  "design": "synthetic dense vs dense+HyDE RRF, top 2, shared identical inputs",
+  "models": {
+    "judge": "qwen4-35b-a3b",
+    "answer": "deepseek-v4.1-flash-1214",
+    "embedding": "qwen3.7-text-embedding-flash"
+  },
+  "means": {
+    "off": {
+      "recall10": 1.0,
+      "mrr": 0.75,
+      "faithfulness": 0.7666666666666666,
+      "answer_relevancy": 0.7559127086303197,
+      "context_precision": 0.749999999925
+    },
+    "on": {
+      "recall10": 1.0,
+      "mrr": 0.8888888888888888,
+      "faithfulness": 0.75,
+      "answer_relevancy": 0.7262051604219963,
+      "context_precision": 0.83333333325
+    }
+  },
+  "reported_tokens": 58756,
+  "reported_calls": 138
+}

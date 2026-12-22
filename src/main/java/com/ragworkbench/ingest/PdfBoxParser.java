@@ -3,6 +3,7 @@ package com.ragworkbench.ingest;
 import com.ragworkbench.contract.ChunkKind;
 import com.ragworkbench.contract.ChunkPosition;
 import com.ragworkbench.error.RagException;
+import com.ragworkbench.ingest.pdf.PdfNativeTableExtractor;
 import org.apache.pdfbox.Loader;
 import org.apache.pdfbox.pdmodel.PDDocument;
 import org.apache.pdfbox.pdmodel.PDPage;
@@ -231,12 +232,43 @@ public class PdfBoxParser {
                 return along < 0 || along > size.get(vertical ? 1 : 0)
                         || glyph.baseline < 0 || glyph.baseline > size.get(vertical ? 0 : 1);
             });
+            var positioned = new ArrayList<PdfNativeTableExtractor.PositionedGlyph>(glyphs.size());
+            for (int i = 0; i < glyphs.size(); i++) {
+                var g = glyphs.get(i);
+                double l, r, t, b;
+                if (g.box != null) {
+                    l = g.box.left;
+                    r = g.box.right;
+                    t = g.box.top;
+                    b = g.box.bottom;
+                } else {
+                    double along = (g.orientation & 1) == 0 ? g.start : -g.start;
+                    boolean vertical = g.orientation >= 2;
+                    l = r = vertical ? g.baseline : along;
+                    t = b = vertical ? along : g.baseline;
+                }
+                positioned.add(new PdfNativeTableExtractor.PositionedGlyph(
+                        i, g.text, l, r, t, b, g.orientation, g.baseline, g.start, g.end, g.height));
+            }
+            var tableResult = PdfNativeTableExtractor.extract(page, number, size, positioned);
+            var consumed = tableResult.consumedGlyphIndices();
+
+            List<Glyph> textGlyphs;
+            if (consumed.isEmpty()) {
+                textGlyphs = glyphs;
+            } else {
+                textGlyphs = new ArrayList<>(Math.max(0, glyphs.size() - consumed.size()));
+                for (int i = 0; i < glyphs.size(); i++) {
+                    if (!consumed.contains(i)) textGlyphs.add(glyphs.get(i));
+                }
+            }
+
             List<List<Glyph>> lines = new ArrayList<>();
-            glyphs.sort(Comparator.comparingInt(Glyph::orientation).thenComparingDouble(Glyph::baseline)
+            textGlyphs.sort(Comparator.comparingInt(Glyph::orientation).thenComparingDouble(Glyph::baseline)
                     .thenComparingDouble(Glyph::start));
             List<Glyph> line = null;
             Glyph anchor = null;
-            for (var glyph : glyphs) {
+            for (var glyph : textGlyphs) {
                 if (anchor == null || glyph.orientation != anchor.orientation
                         || Math.abs(glyph.baseline - anchor.baseline) > .65 * Math.max(anchor.height, glyph.height)) {
                     line = new ArrayList<>();
@@ -245,13 +277,19 @@ public class PdfBoxParser {
                 }
                 line.add(glyph);
             }
-            var ordered = lines.stream().map(run -> line(run, number, size)).filter(Objects::nonNull)
+            var orderedLines = lines.stream().map(run -> line(run, number, size)).filter(Objects::nonNull)
                     .sorted(Comparator.comparingDouble(GlyphStripper::top).thenComparingDouble(GlyphStripper::left)).toList();
-            for (int i = 0; i < ordered.size(); i++) {
-                var block = ordered.get(i);
-                blocks.add(new ParsedBlock("p" + number + "-line" + i, ChunkKind.TEXT, block.text(),
+            var pageBlocks = new ArrayList<ParsedBlock>(orderedLines.size() + tableResult.tableBlocks().size());
+            for (int i = 0; i < orderedLines.size(); i++) {
+                var block = orderedLines.get(i);
+                pageBlocks.add(new ParsedBlock("p" + number + "-line" + i, ChunkKind.TEXT, block.text(),
                         block.positions(), List.of(), number, block.charHeight(), null, null, false, null));
             }
+            if (!tableResult.tableBlocks().isEmpty()) {
+                pageBlocks.addAll(tableResult.tableBlocks());
+                pageBlocks.sort(Comparator.comparingDouble(GlyphStripper::top).thenComparingDouble(GlyphStripper::left));
+            }
+            blocks.addAll(pageBlocks);
         }
 
         @Override

@@ -1,0 +1,27 @@
+name: RAG offline quality
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  synthetic-regression:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      RAG_JAVA_SYNTH_BUNDLE: target/rag-evidence/ci-dual-source.json
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Check retrieval, verification and citation behavior
+        run: |
+          mvn -B test -Dtest=TableMergerTest,InterviewEvidenceTest,EvalMetricsAndRunnerTest,TableEvidenceGuardTest,HybridRetrievalServiceTest,HybridRetrievalEmbeddingFallbackTest,AgenticSemanticGateTest -Drag.evidence.exportPath="$RAG_JAVA_SYNTH_BUNDLE"
+          test -s "$RAG_JAVA_SYNTH_BUNDLE"
+          test -s target/rag-evidence/table-quality.json
+      - name: Verify Java results with Python source and trace audits
+        run: python -B -m unittest evaluation/tests/test_paired_short.py evaluation/tests/test_source_audit.py evaluation/tests/test_trace_audit.py evaluation/tests/test_java_to_python_source_audit.py
