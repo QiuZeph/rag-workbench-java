@@ -19,3 +19,5 @@ evaluation/.venv/
 evaluation/runs/
 evaluation/cache/
 **/__pycache__/
+frontend/node_modules/
+frontend/dist-vue/

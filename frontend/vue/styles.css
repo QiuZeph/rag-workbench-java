@@ -1,0 +1,151 @@
+@import "tailwindcss" source("./");
+@source "../index.html";
+
+:root {
+  /* Bright Enterprise KB Surfaces (cool light neutral) */
+  --surface-canvas: #f6f7fb;
+  --surface-panel: #ffffff;
+  --surface-subtle: #f9fafd;
+  --surface-recessed: #eef0f6;
+  --surface-hover: #f2f4fa;
+
+  /* Typography Ink Hierarchy */
+  --ink-primary: #141824;
+  --ink-secondary: #4b5568;
+  --ink-tertiary: #7b8498;
+
+  /* Fine Structural Hairlines */
+  --rule-hairline: #e4e7f0;
+  --rule-strong: #cdd3e3;
+
+  /* Restrained Blue-Violet Brand Accent */
+  --accent-primary: #4f46e5;
+  --accent-primary-hover: #4338ca;
+  --accent-primary-soft: #eef0ff;
+  --accent-primary-fill: rgba(79, 70, 229, 0.16);
+  --accent-primary-border: #c7d2fe;
+  --accent-violet: #6d28d9;
+
+  /* Legacy alias tokens mapped cleanly to brand accent */
+  --accent-amber: #4f46e5;
+  --accent-amber-soft: #eef0ff;
+  --accent-amber-fill: rgba(79, 70, 229, 0.16);
+  --accent-amber-border: #4f46e5;
+
+  /* Crisp Semantic Status Palette */
+  --status-verified: #047857;
+  --status-verified-bg: #ecfdf5;
+  --status-verified-border: #a7f3d0;
+  --status-reference: #1d4ed8;
+  --status-reference-bg: #eff6ff;
+  --status-reference-border: #bfdbfe;
+  --status-warn: #b45309;
+  --status-warn-bg: #fffbeb;
+  --status-warn-border: #fde68a;
+  --status-danger: #be123c;
+  --status-danger-bg: #fff1f2;
+  --status-danger-border: #fecdd3;
+
+  /* Elevation */
+  --shadow-card: 0 1px 2px rgba(15, 23, 42, 0.04), 0 1px 3px rgba(15, 23, 42, 0.02);
+  --shadow-popover: 0 10px 28px -6px rgba(15, 23, 42, 0.12), 0 4px 10px -4px rgba(15, 23, 42, 0.06);
+  --shadow-modal: 0 20px 50px -12px rgba(15, 23, 42, 0.2), 0 8px 20px -8px rgba(15, 23, 42, 0.08);
+
+  /* Modern Enterprise Font Stacks */
+  --font-sans-ui: "Inter", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei UI", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-display: "Inter", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei UI", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-mono-data: "JetBrains Mono", "Cascadia Mono", "SFMono-Regular", Consolas, "Liberation Mono", monospace;
+}
+
+@layer base {
+  html {
+    background-color: var(--surface-canvas);
+    color: var(--ink-primary);
+    font-family: var(--font-sans-ui);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    text-rendering: optimizeLegibility;
+  }
+
+  body {
+    margin: 0;
+    min-height: 100vh;
+    background-color: var(--surface-canvas);
+    color: var(--ink-primary);
+  }
+
+  *:focus-visible {
+    outline: 2px solid var(--accent-primary);
+    outline-offset: 2px;
+  }
+
+  button:not(:disabled),
+  select:not(:disabled),
+  a[href] {
+    cursor: pointer;
+  }
+}
+
+.font-editorial {
+  font-family: var(--font-display);
+  letter-spacing: -0.015em;
+}
+
+.font-mono-data {
+  font-family: var(--font-mono-data);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Refined Enterprise Thin Scrollbar */
+.archival-scroll {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(123, 132, 152, 0.35) transparent;
+}
+
+.archival-scroll::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+.archival-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.archival-scroll::-webkit-scrollbar-thumb {
+  background-color: rgba(123, 132, 152, 0.32);
+  border-radius: 9999px;
+}
+
+.archival-scroll:hover::-webkit-scrollbar-thumb {
+  background-color: rgba(75, 85, 104, 0.48);
+}
+
+/* Subtle top-of-page brand surface wash for hero / empty states */
+.kb-hero-wash {
+  background-image:
+    radial-gradient(48rem 22rem at 18% -12%, rgba(79, 70, 229, 0.08), transparent 62%),
+    radial-gradient(36rem 18rem at 86% -8%, rgba(109, 40, 217, 0.06), transparent 60%);
+}
+
+/* PDF Citation BBox Highlight */
+@keyframes bbox-reveal {
+  0% {
+    box-shadow: 0 0 0 5px rgba(79, 70, 229, 0.32);
+  }
+  100% {
+    box-shadow: 0 0 0 0 rgba(79, 70, 229, 0);
+  }
+}
+
+.bbox-highlight {
+  background-color: var(--accent-primary-fill);
+  border: 2px solid var(--accent-primary);
+  border-radius: 3px;
+  animation: bbox-reveal 0.85s ease-out 1;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .bbox-highlight {
+    animation: none;
+  }
+}

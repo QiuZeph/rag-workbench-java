@@ -1,0 +1,46 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "lib": [
+      "DOM",
+      "DOM.Iterable",
+      "ESNext"
+    ],
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "strict": true,
+    "skipLibCheck": true,
+    "noEmit": true,
+    "resolveJsonModule": true,
+    "isolatedModules": true,
+    "esModuleInterop": true,
+    "jsx": "preserve",
+    "types": [
+      "vite/client",
+      "node"
+    ],
+    "paths": {
+      "@/*": [
+        "./*"
+      ],
+      "@vue-app/*": [
+        "./vue/*"
+      ]
+    }
+  },
+  "include": [
+    "vue/**/*.ts",
+    "vue/**/*.d.ts",
+    "vue/**/*.d.mts",
+    "vue/**/*.vue",
+    "lib/**/*.ts",
+    "shared/**/*.ts",
+    "tests/vue-*.test.ts",
+    "vite.config.mts"
+  ],
+  "exclude": [
+    "node_modules",
+    ".next",
+    "dist-vue"
+  ]
+}
