@@ -14,7 +14,7 @@
 
 ```bash
 # 证据核验与表格边界专项
-mvn -o test "-Dtest=NumericEvidenceVerifierTest,TableEvidenceGuardTest,InterviewEvidenceTest,ClaimCitationBinderTest,AgenticSemanticGateTest,GenerationAndVerifyTest"
+mvn -o test "-Dtest=NumericEvidenceVerifierTest,TableEvidenceGuardTest,AgenticEvidenceBoundaryTest,ClaimCitationBinderTest,AgenticSemanticGateTest,GenerationAndVerifyTest"
 
 # 全量离线单测与集成测试（放在最后）
 mvn -o test
@@ -33,7 +33,7 @@ python -m unittest evaluation/tests/test_source_audit.py evaluation/tests/test_j
 
 ```powershell
 # 步骤 1：运行真实 Java ChatService/AgenticRagService（离线模型/检索桩），导出合成轨迹到 target/
-mvn -o test "-Dtest=InterviewEvidenceTest#exportsRealJavaOutputsForDualSourceAudit" "-Drag.evidence.exportPath=target/rag-evidence/java-dual-source-bundle.json"
+mvn -o test "-Dtest=AgenticEvidenceBoundaryTest#exportsRealJavaOutputsForDualSourceAudit" "-Drag.evidence.exportPath=target/rag-evidence/java-dual-source-bundle.json"
 
 # 步骤 2：只读消费 Java 导出轨迹，经 runner.py(mode=offline) 生成标准记录并由 source_audit.py 输出诊断报告
 $env:RAG_JAVA_SYNTH_BUNDLE = "target/rag-evidence/java-dual-source-bundle.json"

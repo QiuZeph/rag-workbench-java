@@ -40,7 +40,7 @@ import java.util.function.Function;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
- * Offline synthetic interview-evidence regressions verifying reproducible code-enforced boundaries:
+ * Offline synthetic evidence-boundary regressions verifying reproducible code-enforced boundaries:
  * 1. ClaimCitationBinder: dual-source comparison binding, same-document distinct chunks, conflict dual-side preservation,
  *    and numeric tampering refusal.
  * 2. ACL isolation & recovery: restricted document excluded before prompt/draft/citations and restored under authorized role.
@@ -49,7 +49,7 @@ import static org.assertj.core.api.Assertions.assertThat;
  * 4. Real Java ChatService/AgenticRagService -> Python runner/source_audit.py offline end-to-end bundle export
  *    (explicitly opt-in via -Drag.evidence.exportPath=target/... without relying on historical files or test order).
  */
-class InterviewEvidenceTest {
+class AgenticEvidenceBoundaryTest {
 
     private static Slot slot(String id, String question, boolean required, SlotStatus status) {
         var s = new Slot(id, "q1", question, required, List.of(question));

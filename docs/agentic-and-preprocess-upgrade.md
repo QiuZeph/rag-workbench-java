@@ -1,6 +1,6 @@
 # Agentic RAG 深度思考与文档预处理质量检测/审核机制改造总结
 
-> 说明：本文档基于 `rag-workbench-java` 实际落地代码编写。其中三种审核模式（`AUTO` / `ON_RISK` / `MANUAL`）与自动质量检测机制是参考官方 RAGFlow（`ragflow-v0.27.3-ref`）自动入库流水线与源哥教程“自动化做大部分工作，人工处理解析失败的边角 case”理念后，在本项目中自行设计的工程优化；所有测试验证结论均明确区分离线测试替身与未实盘联调项，不编造性能提升比例或审核效率数据。
+> 说明：本文档基于 `rag-workbench-java` 实际落地代码编写。其中三种审核模式（`AUTO` / `ON_RISK` / `MANUAL`）与自动质量检测机制是参考官方 RAGFlow（`ragflow-v0.27.3-ref`）自动入库流水线与“自动化覆盖常规入库，人工聚焦解析异常与高风险样本”的人机协同理念后，在本项目中自行设计的工程优化；所有测试验证结论均明确区分离线测试替身与未实盘联调项，不编造性能提升比例或审核效率数据。
 
 ---
 
@@ -44,7 +44,7 @@ flowchart TD
 
 ## 三、三种可配置审核模式
 
-配置前缀：`rag.review.*`（类：[PreprocessReviewProperties.java](file:///F:/code/练习/ragflow/rag-workbench-java/src/main/java/com/ragworkbench/config/PreprocessReviewProperties.java)，配置：[application.yml](file:///F:/code/练习/ragflow/rag-workbench-java/src/main/resources/application.yml)）。
+配置前缀：`rag.review.*`（类：[PreprocessReviewProperties.java](../src/main/java/com/ragworkbench/config/PreprocessReviewProperties.java)，配置：[application.yml](../src/main/resources/application.yml)）。
 
 | 模式 | 枚举值 | 行为 | 适用场景 |
 | :--- | :---: | :--- | :--- |
@@ -65,8 +65,8 @@ flowchart TD
 
 ## 四、自动质量检测规则与阈值清单
 
-实现类：[DocumentQualityChecker.java](file:///F:/code/练习/ragflow/rag-workbench-java/src/main/java/com/ragworkbench/ingest/quality/DocumentQualityChecker.java)  
-报告模型：[DocumentQualityReport.java](file:///F:/code/练习/ragflow/rag-workbench-java/src/main/java/com/ragworkbench/contract/DocumentQualityReport.java)、[QualityIssue.java](file:///F:/code/练习/ragflow/rag-workbench-java/src/main/java/com/ragworkbench/contract/QualityIssue.java)
+实现类：[DocumentQualityChecker.java](../src/main/java/com/ragworkbench/ingest/quality/DocumentQualityChecker.java)  
+报告模型：[DocumentQualityReport.java](../src/main/java/com/ragworkbench/contract/DocumentQualityReport.java)、[QualityIssue.java](../src/main/java/com/ragworkbench/contract/QualityIssue.java)
 
 ### 分级定义
 - `ERROR`：严重错误，全模式（含 `AUTO`）阻止自动入库与人工放行，文档置为 `PARSE_FAILED`。
@@ -102,7 +102,7 @@ flowchart TD
 
 ## 五、状态机、消息队列一致性与版本防穿透机制
 
-核心代码：[IngestPipelineService.java](file:///F:/code/练习/ragflow/rag-workbench-java/src/main/java/com/ragworkbench/ingest/IngestPipelineService.java)、[IngestExecutionCoordinator.java](file:///F:/code/练习/ragflow/rag-workbench-java/src/main/java/com/ragworkbench/storage/queue/IngestExecutionCoordinator.java)、[DocumentStateMachine.java](file:///F:/code/练习/ragflow/rag-workbench-java/src/main/java/com/ragworkbench/shared/DocumentStateMachine.java)
+核心代码：[IngestPipelineService.java](../src/main/java/com/ragworkbench/ingest/IngestPipelineService.java)、[IngestExecutionCoordinator.java](../src/main/java/com/ragworkbench/storage/queue/IngestExecutionCoordinator.java)、[DocumentStateMachine.java](../src/main/java/com/ragworkbench/shared/DocumentStateMachine.java)
 
 1. **避免解析中调用 `approve()` 的 busy 冲突**：
    - 解析任务仍在 `PARSE (RUNNING)` 时，绝不反向调用 `approve()`。
@@ -123,23 +123,23 @@ flowchart TD
 ## 六、Layout JSON 标准化与切片/OCR 优化
 
 1. **标准化 Layout JSON 快照**：
-   - [LayoutSnapshot.java](file:///F:/code/练习/ragflow/rag-workbench-java/src/main/java/com/ragworkbench/ingest/layout/LayoutSnapshot.java) & [LayoutSnapshotStore.java](file:///F:/code/练习/ragflow/rag-workbench-java/src/main/java/com/ragworkbench/ingest/layout/LayoutSnapshotStore.java)
+   - [LayoutSnapshot.java](../src/main/java/com/ragworkbench/ingest/layout/LayoutSnapshot.java) & [LayoutSnapshotStore.java](../src/main/java/com/ragworkbench/ingest/layout/LayoutSnapshotStore.java)
    - `schemaVersion="1.0"`、`stage="post_ocr_pre_chunk"`，包含 `docId`、`sha256`、`parser`、`parseConfigDigest`、`coordinateSystem`、有序 `LayoutBlock`（`blockId`、`kind`、`text`、`rows`、`headingPath`、`page`、`positions`、`ocrConfidence`、`sourceBlockIds`、`assetRef`、`needsReview`）及 `assets`。
    - 仅持久化纯 JSON 至对象存储 `{docId}/layout/...`，严禁包含原始文件字节、签名 URL 或 Reocr 回调。读取时强制校验 `schemaVersion`、`docId` 与 `sha256`。
    - 支持 **无重解析重新切片**：`POST /api/docs/{id}/rechunk` 直接读取快照重新切分并执行质检；对已发布文档重切片时强制生成待审候选，不直接覆盖现网检索。
    - 局部页重解析（`reparse`）尝试安全拼接更新页块到基线快照；若无法保证安全合并，则置空 `layoutSnapshotKey` 而绝不用局部页覆盖整本快照。
 2. **结构化切片与阅读顺序增强**：
-   - [ReadingOrderNormalizer.java](file:///F:/code/练习/ragflow/rag-workbench-java/src/main/java/com/ragworkbench/ingest/layout/ReadingOrderNormalizer.java)：对具有可靠页内坐标的 PDF 识别双栏布局与跨栏页眉（先跨栏顶部 -> 左栏 -> 右栏 -> 跨栏底部）；对 Markdown/DOCX/XLSX/MinerU/VLM 保持解析器原生顺序。
-   - [Chunker.java](file:///F:/code/练习/ragflow/rag-workbench-java/src/main/java/com/ragworkbench/ingest/Chunker.java) & [TableMerger.java](file:///F:/code/练习/ragflow/rag-workbench-java/src/main/java/com/ragworkbench/ingest/TableMerger.java)：传播 `sourceBlockIds`、`rowStart`、`rowEnd`；超大表格（超过 `tableMaxRowsPerChunk=20` 行）按行组切分并在每个分片重复表头与分割线；明确注释 `Chunker.units()` 为启发式单位估算而非模型精确 tokenizer。
+   - [ReadingOrderNormalizer.java](../src/main/java/com/ragworkbench/ingest/layout/ReadingOrderNormalizer.java)：对具有可靠页内坐标的 PDF 识别双栏布局与跨栏页眉（先跨栏顶部 -> 左栏 -> 右栏 -> 跨栏底部）；对 Markdown/DOCX/XLSX/MinerU/VLM 保持解析器原生顺序。
+   - [Chunker.java](../src/main/java/com/ragworkbench/ingest/Chunker.java) & [TableMerger.java](../src/main/java/com/ragworkbench/ingest/TableMerger.java)：传播 `sourceBlockIds`、`rowStart`、`rowEnd`；超大表格（超过 `tableMaxRowsPerChunk=20` 行）按行组切分并在每个分片重复表头与分割线；明确注释 `Chunker.units()` 为启发式单位估算而非模型精确 tokenizer。
    - **大 PDF 分页并行解析评估结论**：`PdfBoxParser` 为本地内存单遍解析，`MineruClient` 为云端整文件上传接口，按批次拆页会触发重复整本 PDF 上传；因此在无本地分页托管能力前，保留整本单次解析路径并明确记录该限制。
 3. **LLM 辅助 OCR 纠错关键业务字段保护**：
-   - [OcrFixer.java](file:///F:/code/练习/ragflow/rag-workbench-java/src/main/java/com/ragworkbench/ingest/OcrFixer.java) 强化 `PROTECTED` 保护规则，覆盖金额（`¥/$/￥/元/万元`）、百分比、数量+单位、中文与 ISO 日期、条款编号、商品/设备编号等；LLM 建议若篡改任一受保护关键字段则自动拒绝覆盖、保留原始文本并计入失败熔断回滚（标记 `OCR_FIX_FAILED` 交由人工复核），绝不为了提高通过率而静默丢弃或改写原始证据。
+   - [OcrFixer.java](../src/main/java/com/ragworkbench/ingest/OcrFixer.java) 强化 `PROTECTED` 保护规则，覆盖金额（`¥/$/￥/元/万元`）、百分比、数量+单位、中文与 ISO 日期、条款编号、商品/设备编号等；LLM 建议若篡改任一受保护关键字段则自动拒绝覆盖、保留原始文本并计入失败熔断回滚（标记 `OCR_FIX_FAILED` 交由人工复核），绝不为了提高通过率而静默丢弃或改写原始证据。
 
 ---
 
 ## 七、在线 Agentic RAG 深度思考（八环节与稳定性防线）
 
-核心实现：[AgenticRagService.java](file:///F:/code/练习/ragflow/rag-workbench-java/src/main/java/com/ragworkbench/generate/agentic/AgenticRagService.java)、[AgenticBudget.java](file:///F:/code/练习/ragflow/rag-workbench-java/src/main/java/com/ragworkbench/generate/agentic/AgenticBudget.java)、[AgenticProperties.java](file:///F:/code/练习/ragflow/rag-workbench-java/src/main/java/com/ragworkbench/config/AgenticProperties.java)
+核心实现：[AgenticRagService.java](../src/main/java/com/ragworkbench/generate/agentic/AgenticRagService.java)、[AgenticBudget.java](../src/main/java/com/ragworkbench/generate/agentic/AgenticBudget.java)、[AgenticProperties.java](../src/main/java/com/ragworkbench/config/AgenticProperties.java)
 
 - **接口兼容**：`POST /api/chat` 与 MCP `ask_knowledge_base` 新增可选 `mode: "basic" | "deep"`（默认 `basic`）。`mode=deep` 与 `fastMode=true` 冲突时返回 `400 INVALID_REQUEST`。新增 SSE 事件 `event: stage`，保持 `meta / retrieval / token / citations / verification / done / error` 向后兼容。
 - **八环节程序化状态机**：
@@ -167,10 +167,10 @@ flowchart TD
 
 ## 八、前端工作台改造摘要
 
-前端仅修改 UI 页面、类型契约、格式化工具与 API 客户端（**严格未触碰 `rag-workbench/app/api/**` 与 `rag-workbench/server/**`**）：
-- [chat/page.tsx](file:///F:/code/练习/ragflow/rag-workbench/app/(kb)/chat/page.tsx)：新增 `基础检索 / 深度思考` 模式切换（深度思考自动禁用 `fastMode`）、解析并渲染 `stage` 阶段进度时间线。
-- [docs/page.tsx](file:///F:/code/练习/ragflow/rag-workbench/app/(kb)/docs/page.tsx)：上传支持选择审核模式；文档列表展示审核模式、质检状态、审批来源（自动/人工）、待审切片数，支持“仅待审核”与审核模式筛选，并支持有 Layout 快照的文档一键触发“重新切片”。
-- [docs/[id]/review/page.tsx](file:///F:/code/练习/ragflow/rag-workbench/app/(kb)/docs/[id]/review/page.tsx)：新增文档级质检摘要横幅、`重新质检` 按钮、`仅定位异常切片` / `异常置顶`、按页码与异常类型筛选、单切片内联展示问题编码/实测值/阈值与 `确认无误` 按钮，并在审批时绑定 `expectedVersion`。
+前端工作台组件（位于 `frontend/vue/pages/`）：
+- [ChatPage.vue](../frontend/vue/pages/ChatPage.vue)：新增 `基础检索 / 深度思考` 模式切换（深度思考自动禁用 `fastMode`）、解析并渲染 `stage` 阶段进度时间线。
+- [DocsPage.vue](../frontend/vue/pages/DocsPage.vue)：上传支持选择审核模式；文档列表展示审核模式、质检状态、审批来源（自动/人工）、待审切片数，支持“仅待审核”与审核模式筛选，并支持有 Layout 快照的文档一键触发“重新切片”。
+- [ReviewPage.vue](../frontend/vue/pages/ReviewPage.vue)：新增文档级质检摘要横幅、`重新质检` 按钮、`仅定位异常切片` / `异常置顶`、按页码与异常类型筛选、单切片内联展示问题编码/实测值/阈值与 `确认无误` 按钮，并在审批时绑定 `expectedVersion`。
 
 ---
 

@@ -20,7 +20,7 @@ jobs:
           python-version: '3.12'
       - name: Check retrieval, verification and citation behavior
         run: |
-          mvn -B test -Dtest=TableMergerTest,InterviewEvidenceTest,EvalMetricsAndRunnerTest,TableEvidenceGuardTest,HybridRetrievalServiceTest,HybridRetrievalEmbeddingFallbackTest,AgenticSemanticGateTest -Drag.evidence.exportPath="$RAG_JAVA_SYNTH_BUNDLE"
+          mvn -B test -Dtest=TableMergerTest,AgenticEvidenceBoundaryTest,EvalMetricsAndRunnerTest,TableEvidenceGuardTest,HybridRetrievalServiceTest,HybridRetrievalEmbeddingFallbackTest,AgenticSemanticGateTest -Drag.evidence.exportPath="$RAG_JAVA_SYNTH_BUNDLE"
           test -s "$RAG_JAVA_SYNTH_BUNDLE"
           test -s target/rag-evidence/table-quality.json
       - name: Verify Java results with Python source and trace audits

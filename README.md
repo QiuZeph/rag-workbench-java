@@ -67,7 +67,7 @@ pnpm dev --host 127.0.0.1 --port 3101
 
 ```powershell
 # 1. Java 检索、事实核验、引用、权限与原生 PDF 表格提取专项回归
-mvn -B test "-Dtest=PdfNativeTableExtractorTest,TableMergerTest,InterviewEvidenceTest,EvalMetricsAndRunnerTest,TableEvidenceGuardTest,HybridRetrievalServiceTest,HybridRetrievalEmbeddingFallbackTest,AgenticSemanticGateTest"
+mvn -B test "-Dtest=PdfNativeTableExtractorTest,TableMergerTest,AgenticEvidenceBoundaryTest,EvalMetricsAndRunnerTest,TableEvidenceGuardTest,HybridRetrievalServiceTest,HybridRetrievalEmbeddingFallbackTest,AgenticSemanticGateTest"
 
 # 2. Vue 3 前端类型检查、组件测试与生产构建
 cd frontend

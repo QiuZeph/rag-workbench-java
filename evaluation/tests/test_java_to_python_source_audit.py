@@ -4,7 +4,7 @@ Zero repo dataset reads, zero network calls, zero LLM calls, and zero dependency
 historical run files or test execution order.
 
 To execute the real Java -> Python runner -> source_audit.py offline end-to-end verification:
-  1. mvn -o test "-Dtest=InterviewEvidenceTest#exportsRealJavaOutputsForDualSourceAudit" \
+  1. mvn -o test "-Dtest=AgenticEvidenceBoundaryTest#exportsRealJavaOutputsForDualSourceAudit" \
        "-Drag.evidence.exportPath=target/rag-evidence/java-dual-source-bundle.json"
   2. RAG_JAVA_SYNTH_BUNDLE=target/rag-evidence/java-dual-source-bundle.json \
      RAG_JAVA_AUDIT_OUT_DIR=target/rag-evidence \

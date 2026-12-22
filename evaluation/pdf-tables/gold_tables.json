@@ -7,8 +7,8 @@
     {
       "doc_id": "url_table_sample",
       "display_name": "table+图片 + url.pdf",
-      "source_category": "local_tutorial_attachment",
-      "default_path": "../../实习准备/ragflow-study-docs/00_附件与资源/files/table+图片 + url.pdf",
+      "source_category": "local_sample_attachment",
+      "default_path": "../external-pdfs/table+图片 + url.pdf",
       "sha256": "4c2d118b7b362c25dbf23419ef24099d72b122de0f7c97bc6ffcd49f4d2c1459",
       "file_size_bytes": 35714,
       "page_count": 3,
@@ -38,7 +38,7 @@
     {
       "doc_id": "gree_2025_dividend",
       "display_name": "格力电器：2025年年度权益分派实施公告.pdf",
-      "source_category": "local_tutorial_public_filing",
+      "source_category": "public_company_filing",
       "default_path": "../rag-workbench/data/corpus/gree/格力/格力电器：2025年年度权益分派实施公告.pdf",
       "sha256": "aa733b7c2964bbca894dfa49fd39240fa2fec419cf9d24210e25c86cf8a0f50e",
       "file_size_bytes": 114365,
@@ -69,7 +69,7 @@
     {
       "doc_id": "gree_2026_h1_summary",
       "display_name": "格力电器：2026年半年度报告摘要.pdf",
-      "source_category": "local_tutorial_public_filing",
+      "source_category": "public_company_filing",
       "default_path": "../rag-workbench/data/corpus/gree/格力/格力电器：2026年半年度报告摘要.pdf",
       "sha256": "fe7baa0daf4d54f174fc5ec5e7bc03893952ff61b3cf20fba4d3fcd2bfe43c03",
       "file_size_bytes": 87003,
@@ -199,7 +199,7 @@
     {
       "doc_id": "gree_2026_h1_fund_occupation",
       "display_name": "格力电器：2026年半年度非经营性资金占用及其他关联资金往来情况.pdf",
-      "source_category": "local_tutorial_public_filing",
+      "source_category": "public_company_filing",
       "default_path": "../rag-workbench/data/corpus/gree/格力/格力电器：2026年半年度非经营性资金占用及其他关联资金往来情况.pdf",
       "sha256": "45240e9b621e3125a238bc193324b58d53c8ec2ea928fdebdf4805dc714edd25",
       "file_size_bytes": 164744,
@@ -258,7 +258,7 @@
     {
       "doc_id": "gree_2026_director_resignation",
       "display_name": "格力电器：关于董事辞任的公告.pdf",
-      "source_category": "local_tutorial_public_filing",
+      "source_category": "public_company_filing",
       "default_path": "../rag-workbench/data/corpus/gree/格力/格力电器：关于董事辞任的公告.pdf",
       "sha256": "3bb9de590ac844a913458900e4043d244232e2ed5dddb687cce74c366b87dd10",
       "file_size_bytes": 82903,

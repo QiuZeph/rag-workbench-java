@@ -410,7 +410,7 @@ class EvalMetricsAndRunnerTest {
 
     @Test
     void d1RunsAllFortyEightQuestionsAndPersistsAReport(@TempDir Path temp) throws Exception {
-        Path dataset = Path.of("..", "rag-workbench", "eval", "dataset-u1.jsonl").toAbsolutePath().normalize();
+        Path dataset = Path.of("eval", "dataset-u1.jsonl").toAbsolutePath().normalize();
         assertThat(dataset).isRegularFile();
         Path output = temp.resolve("d1-report.json");
         var runner = runner(temp, dataset, repository, retrieval, chat, gateway, properties);
