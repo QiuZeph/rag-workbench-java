@@ -59,7 +59,8 @@ flowchart TD
 | `frontend/` | **Vue 3 前端工作台**（流式溯源问答、文档管理、PDF 原页坐标联动审核台、评测看板），详见 [前端说明](./frontend/README.md) |
 | `eval/` & `evaluation/` | 48 题 B0–B5 检索消融数据集、Python RAGAS/DeepEval 评测脚本、短问题 HyDE 对照及真实 PDF 表格结构严格核验工程，详见 [评测说明](./evaluation/README.md) |
 | `deploy/` | 本地中间件 Docker Compose 与反向代理配置 |
-| `docs/` | [预处理质检与 Agentic 架构说明](./docs/agentic-and-preprocess-upgrade.md)、[真实 PDF 表格结构评测报告](./docs/pdf-table-structure-eval.md)、[证据核验与表格范围边界](./docs/evidence-boundaries.md) |
+| `docs/` | [预处理质检与 Agentic 架构说明](./docs/agentic-and-preprocess-upgrade.md)、[真实 PDF 表格结构评测报告](./docs/pdf-table-structure-eval.md)、[证据核验与表格范围边界](./docs/evidence-boundaries.md)、[多并发检索与缓存压测报告](./docs/rag-concurrency-benchmark.md) |
+| `scripts/` | [多并发检索与缓存压测脚本](./scripts/benchmark-rag-concurrency.mjs) |
 | `.github/workflows/rag-quality.yml` | GitHub Actions 离线自动化质量回归工作流 |
 
 ## 快速开始
