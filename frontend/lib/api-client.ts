@@ -546,6 +546,45 @@ export function saveGlossaryTerm(term: GlossaryTerm): Promise<{ item: GlossaryTe
 
 // --- Sessions & SSE Chat ---
 
+const CLIENT_ID_STORAGE_KEY = 'rag-workbench:client-id';
+const CLIENT_ID_PATTERN = /^[A-Za-z0-9_-]{8,64}$/;
+let fallbackClientId: string | null = null;
+
+function generateClientId(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  const rand = () => Math.random().toString(36).slice(2, 10);
+  return `c-${Date.now().toString(36)}-${rand()}${rand()}`;
+}
+
+export function getClientId(): string | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const storage = window.localStorage;
+    if (storage) {
+      const existing = storage.getItem(CLIENT_ID_STORAGE_KEY)?.trim() ?? '';
+      if (CLIENT_ID_PATTERN.test(existing)) {
+        return existing;
+      }
+      const created = generateClientId();
+      storage.setItem(CLIENT_ID_STORAGE_KEY, created);
+      return created;
+    }
+  } catch {
+    // Restricted storage fallback: isolate per tab in memory
+  }
+  if (!fallbackClientId) {
+    fallbackClientId = generateClientId();
+  }
+  return fallbackClientId;
+}
+
+function clientHeaders(): Record<string, string> {
+  const id = getClientId();
+  return id ? { 'X-Client-Id': id } : {};
+}
+
 function extractSessionOptions(
   signalOrOptions?: AbortSignal | (SessionScopeOptions & { signal?: AbortSignal }),
 ): { signal?: AbortSignal; accessRole?: string; department?: string } {
@@ -578,6 +617,7 @@ export function createSession(payload?: {
   }
   return requestJson<{ sessionId: string; createdAt: number }>('/api/sessions', {
     method: 'POST',
+    headers: clientHeaders(),
     body: JSON.stringify(body),
   });
 }
@@ -587,7 +627,10 @@ export function listSessions(
 ): Promise<{ items: SessionSummary[] }> {
   const { signal, accessRole, department } = extractSessionOptions(signalOrOptions);
   const query = buildQuery({ accessRole, department });
-  return requestJson<{ items: SessionSummary[] }>(`/api/sessions${query}`, { signal });
+  return requestJson<{ items: SessionSummary[] }>(`/api/sessions${query}`, {
+    signal,
+    headers: clientHeaders(),
+  });
 }
 
 export function getSession(
@@ -596,13 +639,19 @@ export function getSession(
 ): Promise<SessionDetail> {
   const { signal, accessRole, department } = extractSessionOptions(signalOrOptions);
   const query = buildQuery({ accessRole, department });
-  return requestJson<SessionDetail>(`/api/sessions/${encodeURIComponent(id)}${query}`, { signal });
+  return requestJson<SessionDetail>(`/api/sessions/${encodeURIComponent(id)}${query}`, {
+    signal,
+    headers: clientHeaders(),
+  });
 }
 
 export function deleteSession(id: string, options?: SessionScopeOptions): Promise<void> {
   const { accessRole, department } = extractSessionOptions(options);
   const query = buildQuery({ accessRole, department });
-  return requestJson<void>(`/api/sessions/${encodeURIComponent(id)}${query}`, { method: 'DELETE' });
+  return requestJson<void>(`/api/sessions/${encodeURIComponent(id)}${query}`, {
+    method: 'DELETE',
+    headers: clientHeaders(),
+  });
 }
 
 const KNOWN_CHAT_EVENTS = new Set<ChatEvent['type']>([
@@ -710,6 +759,7 @@ export async function streamChat(
     headers: {
       'Content-Type': 'application/json',
       Accept: 'text/event-stream',
+      ...clientHeaders(),
     },
     body: JSON.stringify(body),
     signal: options.signal,

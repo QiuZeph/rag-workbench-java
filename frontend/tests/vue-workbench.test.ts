@@ -13,6 +13,7 @@ import type {
 import {
   ApiClientError,
   createSession,
+  getClientId,
   listDocuments,
   listSessions,
   parseSseFrame,
@@ -345,6 +346,9 @@ describe('API client & Java contract alignment', () => {
     fetchMock.mockResolvedValueOnce(jsonResponse({ items: [] }));
     await listSessions({ accessRole: 'ops', department: 'ops' });
     expect(fetchMock.mock.calls[2][0]).toBe('/api/sessions?accessRole=ops&department=ops');
+    const clientId = getClientId();
+    expect(clientId).toBeTruthy();
+    expect((fetchMock.mock.calls[2][1]?.headers as Record<string, string>)['X-Client-Id']).toBe(clientId);
 
     fetchMock.mockResolvedValueOnce(jsonResponse({ sessionId: 's-1', createdAt: 1000 }, 201));
     await createSession({ title: '测试会话', accessRole: 'finance', department: 'all' });
@@ -352,6 +356,7 @@ describe('API client & Java contract alignment', () => {
       title: '测试会话',
       accessRole: 'finance',
     });
+    expect((fetchMock.mock.calls[3][1]?.headers as Record<string, string>)['X-Client-Id']).toBe(clientId);
 
     fetchMock.mockResolvedValueOnce(
       jsonResponse({

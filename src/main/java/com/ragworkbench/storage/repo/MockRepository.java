@@ -20,6 +20,7 @@ import java.util.Optional;
 @Component
 @ConditionalOnProperty(name = "rag.mode", havingValue = "mock", matchIfMissing = true)
 public class MockRepository implements Repository {
+    static final int MAX_SESSIONS = 200;
     private final ObjectMapper json;
     private final Map<String, DocumentItem> docs = new LinkedHashMap<>();
     private final Map<String, List<ChunkItem>> chunks = new LinkedHashMap<>();
@@ -127,7 +128,12 @@ public class MockRepository implements Repository {
 
     @Override
     public synchronized void saveSession(SessionRecord record) {
-        sessions.put(record.state().sessionId(), copy(record, SessionRecord.class));
+        String id = record.state().sessionId();
+        sessions.remove(id);
+        sessions.put(id, copy(record, SessionRecord.class));
+        while (sessions.size() > MAX_SESSIONS) {
+            sessions.remove(sessions.keySet().iterator().next());
+        }
     }
 
     @Override

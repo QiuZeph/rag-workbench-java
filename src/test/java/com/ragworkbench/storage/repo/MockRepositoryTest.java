@@ -51,4 +51,20 @@ class MockRepositoryTest {
         repo.deleteSession(session.state().sessionId());
         assertThat(repo.sessions()).isEmpty();
     }
+
+    @Test
+    void evictsOldestSessionsBeyondMockCapacityCap() {
+        var repo = new MockRepository(JSON);
+        var template = fixture(SessionState.class);
+        for (int i = 0; i < MockRepository.MAX_SESSIONS + 5; i++) {
+            var state = new SessionState("sess-" + i, template.turns(), template.resolvedQuery(),
+                    template.entities(), template.filters(), template.lastCitations(), template.hydeCache());
+            repo.saveSession(new SessionRecord("s-" + i, i, i, state, null, 0, List.of(), "client-0001"));
+        }
+        assertThat(repo.sessions()).hasSize(MockRepository.MAX_SESSIONS);
+        assertThat(repo.session("sess-0")).isEmpty();
+        assertThat(repo.session("sess-4")).isEmpty();
+        assertThat(repo.session("sess-5")).isPresent();
+        assertThat(repo.session("sess-" + (MockRepository.MAX_SESSIONS + 4))).isPresent();
+    }
 }

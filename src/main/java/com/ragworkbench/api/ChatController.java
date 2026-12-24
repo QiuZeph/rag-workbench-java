@@ -37,13 +37,15 @@ public class ChatController {
     }
 
     @PostMapping("/api/chat")
-    ResponseEntity<SseEmitter> chat(@RequestBody(required = false) JsonNode body) {
+    ResponseEntity<SseEmitter> chat(@RequestBody(required = false) JsonNode body,
+                                    @RequestHeader(value = ApiInput.CLIENT_ID_HEADER, required = false) String rawClientId) {
+        String clientId = ApiInput.clientId(rawClientId);
         var input = new ApiInput(body);
         var request = new ChatRequest(input.requiredId("sessionId"), input.requiredText("question"), input.ids("docIds", 0),
                 input.bool("fastMode"), input.bool("enableSemanticVerify"), input.role(), input.department(),
                 input.headings(), input.bool("bypassCache"), input.enumeration("mode", ChatMode::fromValue));
         chat.validateMode(request.mode(), request.fastMode());
-        chat.requireSession(request.sessionId());
+        chat.requireSession(request.sessionId(), null, clientId);
         var cancel = new CancellationToken();
         var emitter = new SseEmitter(120_000L);
         emitter.onCompletion(cancel::cancel);
@@ -63,7 +65,7 @@ public class ChatController {
                         cancel.cancel();
                         throw new CancellationException("SSE client disconnected");
                     }
-                }, cancel);
+                }, cancel, clientId);
                 emitter.complete();
             } catch (CancellationException ignored) {
                 emitter.complete();

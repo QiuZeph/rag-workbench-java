@@ -48,29 +48,34 @@ public class KnowledgeController {
 
     @GetMapping("/sessions")
     Map<String, List<ChatService.SessionSummary>> sessions(@RequestParam(required = false) String accessRole,
-                                                           @RequestParam(required = false) String department) {
-        return Map.of("items", chat.listSessions(scope(accessRole, department)));
+                                                           @RequestParam(required = false) String department,
+                                                           @RequestHeader(value = ApiInput.CLIENT_ID_HEADER, required = false) String rawClientId) {
+        return Map.of("items", chat.listSessions(scope(accessRole, department), ApiInput.clientId(rawClientId)));
     }
 
     @PostMapping("/sessions")
     @ResponseStatus(HttpStatus.CREATED)
-    ChatService.CreatedSession createSession(@RequestBody(required = false) JsonNode body) {
+    ChatService.CreatedSession createSession(@RequestBody(required = false) JsonNode body,
+                                             @RequestHeader(value = ApiInput.CLIENT_ID_HEADER, required = false) String rawClientId) {
         var input = new ApiInput(body);
-        return chat.createSession(input.text("title"), input.ids("docIds", 0), scope(input.role(), input.department()));
+        return chat.createSession(input.text("title"), input.ids("docIds", 0),
+                scope(input.role(), input.department()), ApiInput.clientId(rawClientId));
     }
 
     @GetMapping("/sessions/{id}")
     SessionDetail session(@PathVariable String id, @RequestParam(required = false) String accessRole,
-                          @RequestParam(required = false) String department) {
-        var state = chat.requireSession(id, scope(accessRole, department)).state();
+                          @RequestParam(required = false) String department,
+                          @RequestHeader(value = ApiInput.CLIENT_ID_HEADER, required = false) String rawClientId) {
+        var state = chat.requireSession(id, scope(accessRole, department), ApiInput.clientId(rawClientId)).state();
         return new SessionDetail(id, state, state.turns());
     }
 
     @DeleteMapping("/sessions/{id}")
     @ResponseStatus(HttpStatus.NO_CONTENT)
     void deleteSession(@PathVariable String id, @RequestParam(required = false) String accessRole,
-                       @RequestParam(required = false) String department) {
-        chat.deleteSession(id, scope(accessRole, department));
+                       @RequestParam(required = false) String department,
+                       @RequestHeader(value = ApiInput.CLIENT_ID_HEADER, required = false) String rawClientId) {
+        chat.deleteSession(id, scope(accessRole, department), ApiInput.clientId(rawClientId));
     }
 
     private static String scope(String role, String department) {

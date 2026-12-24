@@ -10,8 +10,11 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
 import java.util.function.Function;
+import java.util.regex.Pattern;
 
 public final class ApiInput {
+    public static final String CLIENT_ID_HEADER = "X-Client-Id";
+    private static final Pattern CLIENT_ID = Pattern.compile("^[A-Za-z0-9_-]{8,64}$");
     private final JsonNode data;
 
     public ApiInput(JsonNode data) {
@@ -114,6 +117,14 @@ public final class ApiInput {
         if (value == null) return null;
         String stripped = value.strip();
         if (stripped.isEmpty() || stripped.getBytes(StandardCharsets.UTF_8).length > 64) throw invalid();
+        return stripped;
+    }
+
+    static String clientId(String value) {
+        if (value == null) return null;
+        String stripped = value.strip();
+        if (stripped.isEmpty()) return null;
+        if (!CLIENT_ID.matcher(stripped).matches()) throw invalid();
         return stripped;
     }
 

@@ -13,6 +13,7 @@ import type {
   Verification,
 } from '@/shared/contracts';
 import {
+  ApiClientError,
   createSession,
   deleteSession,
   getSession,
@@ -737,10 +738,10 @@ async function handleSend(explicitQuestion?: string) {
     headingInput.value = '';
   }
 
-  try {
-    await streamChat(
+  const sendWithSession = (sid: string) =>
+    streamChat(
       {
-        sessionId: targetSessionId,
+        sessionId: sid,
         question,
         docIds: selectedDocIds.value.length > 0 ? selectedDocIds.value : undefined,
         mode: chatMode.value === 'deep' ? 'deep' : undefined,
@@ -753,6 +754,26 @@ async function handleSend(explicitQuestion?: string) {
       },
       { onEvent: applyEvent, signal: controller.signal },
     );
+
+  try {
+    try {
+      await sendWithSession(targetSessionId);
+    } catch (err) {
+      if (!controller.signal.aborted && err instanceof ApiClientError && err.status === 404) {
+        const recreated = await createSession({
+          title: question.slice(0, 24),
+          docIds: selectedDocIds.value.length > 0 ? selectedDocIds.value : undefined,
+        });
+        targetSessionId = recreated.sessionId;
+        activeSessionId.value = recreated.sessionId;
+        messages.value = messages.value.map((m) =>
+          m.id === assistantMsgId ? { ...m, text: '', error: undefined, streaming: true } : m,
+        );
+        await sendWithSession(targetSessionId);
+      } else {
+        throw err;
+      }
+    }
   } catch (err) {
     if (!controller.signal.aborted) {
       const message = err instanceof Error ? err.message : '问答中断，请重试';

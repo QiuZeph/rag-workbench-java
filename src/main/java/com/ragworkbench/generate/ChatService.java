@@ -124,23 +124,34 @@ public class ChatService {
     }
 
     public CreatedSession createSession(String title, List<String> docIds) {
-        return createSession(title, docIds, null);
+        return createSession(title, docIds, null, null);
     }
 
     public CreatedSession createSession(String title, List<String> docIds, String accessScope) {
+        return createSession(title, docIds, accessScope, null);
+    }
+
+    public CreatedSession createSession(String title, List<String> docIds, String accessScope, String clientId) {
         String id = UUID.randomUUID().toString();
         long now = System.currentTimeMillis();
         repository.saveSession(new SessionRecord(title == null ? "新对话" : title, now, now,
-                SessionStateResolver.newState(id, docIds), accessScope, null, List.of()));
+                SessionStateResolver.newState(id, docIds), accessScope, null, List.of(), clientId));
         return new CreatedSession(id, now);
     }
 
     public SessionRecord requireSession(String id) {
-        return requireSession(id, null);
+        return requireSession(id, null, null);
     }
 
     public SessionRecord requireSession(String id, String accessScope) {
+        return requireSession(id, accessScope, null);
+    }
+
+    public SessionRecord requireSession(String id, String accessScope, String clientId) {
         var session = repository.session(id).orElseThrow(() -> RagException.notFound("会话"));
+        if (!Objects.equals(session.clientId(), clientId)) {
+            throw RagException.notFound("会话");
+        }
         if (accessScope == null) return session;
         if (!matchesScope(session, accessScope)) {
             throw new RagException("FORBIDDEN", "无权访问该会话。", HttpStatus.FORBIDDEN, false, Map.of());
@@ -156,19 +167,25 @@ public class ChatService {
                 currentDocuments(new CancellationToken()), scopeFilters(accessScope), scoped.filters().docIds()))) {
             var cleared = SessionStateResolver.newState(scoped.sessionId(), scoped.filters().docIds());
             return new SessionRecord(session.title(), session.createdAt(), session.updatedAt(), cleared,
-                    session.accessScope(), 0, List.of());
+                    session.accessScope(), 0, List.of(), session.clientId());
         }
         return scoped == state ? session
                 : new SessionRecord(session.title(), session.createdAt(), session.updatedAt(), scoped,
-                        session.accessScope(), count, session.sourceDependencies());
+                        session.accessScope(), count, session.sourceDependencies(), session.clientId());
     }
 
     public List<SessionSummary> listSessions() {
-        return listSessions(null);
+        return listSessions(null, null);
     }
 
     public List<SessionSummary> listSessions(String accessScope) {
-        return repository.sessions().stream().filter(session -> accessScope == null || matchesScope(session, accessScope))
+        return listSessions(accessScope, null);
+    }
+
+    public List<SessionSummary> listSessions(String accessScope, String clientId) {
+        return repository.sessions().stream()
+                .filter(session -> Objects.equals(session.clientId(), clientId))
+                .filter(session -> accessScope == null || matchesScope(session, accessScope))
                 .sorted(Comparator.comparingLong(SessionRecord::updatedAt).reversed())
                 .map(session -> new SessionSummary(session.state().sessionId(), session.title(), session.updatedAt(),
                         SessionStateResolver.tail(session.state().turns(), accessScope == null ? session.state().turns().size()
@@ -176,12 +193,16 @@ public class ChatService {
     }
 
     public void deleteSession(String id) {
-        deleteSession(id, null);
+        deleteSession(id, null, null);
     }
 
     public void deleteSession(String id, String accessScope) {
+        deleteSession(id, accessScope, null);
+    }
+
+    public void deleteSession(String id, String accessScope, String clientId) {
         lock.runWithLock("session:" + id, () -> {
-            requireSession(id, accessScope);
+            requireSession(id, accessScope, clientId);
             repository.deleteSession(id);
         });
     }
@@ -298,6 +319,10 @@ public class ChatService {
     }
 
     public void stream(ChatRequest request, Consumer<ChatEvent> sink, CancellationToken cancel) {
+        stream(request, sink, cancel, null);
+    }
+
+    public void stream(ChatRequest request, Consumer<ChatEvent> sink, CancellationToken cancel, String clientId) {
         long start = System.nanoTime();
         String turnId = UUID.randomUUID().toString();
         var timings = new Timings();
@@ -307,7 +332,7 @@ public class ChatService {
                      "mode", request.mode() == null ? "basic" : request.mode().value(),
                      "questionChars", request.question() == null ? 0 : request.question().length()))) {
             try {
-                lock.runWithLock("session:" + request.sessionId(), () -> runTurn(request, delivery::emit, cancel, timings));
+                lock.runWithLock("session:" + request.sessionId(), () -> runTurn(request, delivery::emit, cancel, timings, clientId));
             } catch (RuntimeException error) {
                 span.recordError(error);
                 throw error;
@@ -326,9 +351,9 @@ public class ChatService {
         }
     }
 
-    private void runTurn(ChatRequest request, Consumer<ChatEvent> emit, CancellationToken cancel, Timings timings) {
+    private void runTurn(ChatRequest request, Consumer<ChatEvent> emit, CancellationToken cancel, Timings timings, String clientId) {
         cancel.throwIfCancelled();
-        var session = requireSession(request.sessionId());
+        var session = requireSession(request.sessionId(), null, clientId);
         var prior = session.state();
         var sessionFilters = SessionStateResolver.effectiveFilters(prior.filters(), request);
         var explicitDocIds = sessionFilters.docIds();
@@ -346,7 +371,7 @@ public class ChatService {
         if (!historyValid) {
             previous = SessionStateResolver.newState(prior.sessionId(), explicitDocIds);
             repository.saveSession(new SessionRecord(session.title(), session.createdAt(), session.updatedAt(),
-                    previous, accessScope, 0, List.of()));
+                    previous, accessScope, 0, List.of(), session.clientId()));
         }
         var retainedDependencies = historyValid ? historical : List.<SourceDependency>of();
         var route = QueryRouter.ruleRoute(request.question());
@@ -396,7 +421,7 @@ public class ChatService {
                 var dependencies = new LinkedHashSet<>(retainedDependencies);
                 outcome.sources().forEach(hit -> dependencies.add(new SourceDependency(hit.docId(), hit.docVersion())));
                 repository.saveSession(new SessionRecord(session.title(), session.createdAt(), now, next, accessScope,
-                        next.turns().size(), List.copyOf(dependencies)));
+                        next.turns().size(), List.copyOf(dependencies), session.clientId()));
                 return;
             }
             degradeNotice = "深度规划失败，已安全降级为基础检索回答。";
@@ -499,7 +524,7 @@ public class ChatService {
         var dependencies = new LinkedHashSet<>(retainedDependencies);
         sources.forEach(hit -> dependencies.add(new SourceDependency(hit.docId(), hit.docVersion())));
         repository.saveSession(new SessionRecord(session.title(), session.createdAt(), now, next, accessScope,
-                next.turns().size(), List.copyOf(dependencies)));
+                next.turns().size(), List.copyOf(dependencies), session.clientId()));
     }
 
     private static boolean knownHistory(SessionRecord session, SessionState state) {

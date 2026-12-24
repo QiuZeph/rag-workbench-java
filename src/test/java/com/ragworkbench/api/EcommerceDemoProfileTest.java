@@ -127,11 +127,58 @@ class EcommerceDemoProfileTest {
         }
     }
 
-    private List<ChatEvent> ask(String sid, String mode, String question, String accessRole) throws Exception {
-        var req = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + "/api/chat"))
+    @Test
+    void isolatesChatSessionsByClientIdHeader() throws Exception {
+        String clientA = "visitor-alpha-0001";
+        String clientB = "visitor-beta-0002";
+
+        String sidA = postTree("/api/sessions", Map.of("title", "访客A会话"), clientA).path("sessionId").asText();
+        var eventsA = ask(sidA, "basic", "数码家电（EC-3C）的佣金费率和发货时效是多少？", "admin", clientA);
+        assertThat(tokens(eventsA)).contains("2.5%", "24 小时");
+
+        // Visitor A sees their own session with 1 recorded turn
+        var listA = getTree("/api/sessions", clientA).path("items");
+        assertThat(listA.size()).isEqualTo(1);
+        assertThat(listA.get(0).path("sessionId").asText()).isEqualTo(sidA);
+        assertThat(listA.get(0).path("turnCount").asInt()).isEqualTo(1);
+        assertThat(get("/api/sessions/" + sidA, clientA).statusCode()).isEqualTo(200);
+
+        // Visitor B cannot list, read, chat into, or delete Visitor A's session
+        assertThat(getTree("/api/sessions", clientB).path("items").size()).isZero();
+        assertThat(get("/api/sessions/" + sidA, clientB).statusCode()).isEqualTo(404);
+        assertThat(delete("/api/sessions/" + sidA, clientB).statusCode()).isEqualTo(404);
+        var crossChat = http.send(HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + "/api/chat"))
                 .timeout(TIMEOUT)
                 .header("Content-Type", "application/json")
+                .header("X-Client-Id", clientB)
                 .POST(HttpRequest.BodyPublishers.ofString(json.writeValueAsString(
+                        Map.of("sessionId", sidA, "question", "你好"))))
+                .build(), HttpResponse.BodyHandlers.ofByteArray());
+        assertThat(crossChat.statusCode()).isEqualTo(404);
+
+        // Requests without X-Client-Id cannot see or access browser-scoped sessions
+        var anonList = getTree("/api/sessions").path("items");
+        assertThat(anonList.toString()).doesNotContain(sidA);
+        assertThat(get("/api/sessions/" + sidA).statusCode()).isEqualTo(404);
+
+        // Malformed X-Client-Id fails closed with 400
+        assertThat(get("/api/sessions", "bad/client!").statusCode()).isEqualTo(400);
+
+        // Visitor A can delete their own session cleanly
+        assertThat(delete("/api/sessions/" + sidA, clientA).statusCode()).isEqualTo(204);
+        assertThat(getTree("/api/sessions", clientA).path("items").size()).isZero();
+    }
+
+    private List<ChatEvent> ask(String sid, String mode, String question, String accessRole) throws Exception {
+        return ask(sid, mode, question, accessRole, null);
+    }
+
+    private List<ChatEvent> ask(String sid, String mode, String question, String accessRole, String clientId) throws Exception {
+        var builder = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + "/api/chat"))
+                .timeout(TIMEOUT)
+                .header("Content-Type", "application/json");
+        if (clientId != null) builder.header("X-Client-Id", clientId);
+        var req = builder.POST(HttpRequest.BodyPublishers.ofString(json.writeValueAsString(
                         Map.of("sessionId", sid, "mode", mode, "question", question, "accessRole", accessRole))))
                 .build();
         var res = http.send(req, HttpResponse.BodyHandlers.ofByteArray());
@@ -152,21 +199,43 @@ class EcommerceDemoProfileTest {
     }
 
     private HttpResponse<byte[]> get(String path) throws Exception {
-        return http.send(HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + path))
-                .timeout(TIMEOUT).GET().build(), HttpResponse.BodyHandlers.ofByteArray());
+        return get(path, null);
+    }
+
+    private HttpResponse<byte[]> get(String path, String clientId) throws Exception {
+        var builder = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + path))
+                .timeout(TIMEOUT).GET();
+        if (clientId != null) builder.header("X-Client-Id", clientId);
+        return http.send(builder.build(), HttpResponse.BodyHandlers.ofByteArray());
+    }
+
+    private HttpResponse<byte[]> delete(String path, String clientId) throws Exception {
+        var builder = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + path))
+                .timeout(TIMEOUT).DELETE();
+        if (clientId != null) builder.header("X-Client-Id", clientId);
+        return http.send(builder.build(), HttpResponse.BodyHandlers.ofByteArray());
     }
 
     private JsonNode getTree(String path) throws Exception {
-        var r = get(path);
+        return getTree(path, null);
+    }
+
+    private JsonNode getTree(String path, String clientId) throws Exception {
+        var r = get(path, clientId);
         assertThat(r.statusCode()).isEqualTo(200);
         return json.readTree(r.body());
     }
 
     private JsonNode postTree(String path, Object body) throws Exception {
-        var req = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + path))
+        return postTree(path, body, null);
+    }
+
+    private JsonNode postTree(String path, Object body, String clientId) throws Exception {
+        var builder = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + path))
                 .timeout(TIMEOUT)
-                .header("Content-Type", "application/json")
-                .POST(HttpRequest.BodyPublishers.ofString(json.writeValueAsString(body)))
+                .header("Content-Type", "application/json");
+        if (clientId != null) builder.header("X-Client-Id", clientId);
+        var req = builder.POST(HttpRequest.BodyPublishers.ofString(json.writeValueAsString(body)))
                 .build();
         var r = http.send(req, HttpResponse.BodyHandlers.ofByteArray());
         assertThat(r.statusCode()).isIn(200, 201);
