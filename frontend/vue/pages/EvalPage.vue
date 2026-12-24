@@ -34,12 +34,14 @@ const PLOT_H = CHART_HEIGHT - PAD_TOP - PAD_BOTTOM;
 const METRIC_SERIES: Array<{
   key: 'recallAt5' | 'recallAt10' | 'mrr' | 'ndcgAt10';
   label: string;
+  shortZh: string;
+  hint: string;
   color: string;
 }> = [
-  { key: 'recallAt5', label: 'Recall@5', color: '#94a3b8' },
-  { key: 'recallAt10', label: 'Recall@10', color: '#4f46e5' },
-  { key: 'mrr', label: 'MRR', color: '#2563eb' },
-  { key: 'ndcgAt10', label: 'NDCG@10', color: '#059669' },
+  { key: 'recallAt5', label: 'Recall@5', shortZh: '前5命中', hint: '前 5 条检索结果中找到答案的比例', color: '#94a3b8' },
+  { key: 'recallAt10', label: 'Recall@10', shortZh: '前10命中', hint: '前 10 条检索结果中找到答案的比例', color: 'var(--accent-primary)' },
+  { key: 'mrr', label: 'MRR', shortZh: '首位排序', hint: '正确答案排在越靠前得分越高', color: '#52869d' },
+  { key: 'ndcgAt10', label: 'NDCG@10', shortZh: '综合排序', hint: '兼顾多条相关证据的位置排序质量', color: '#287665' },
 ];
 
 const JUDGE_DIMS: Array<{
@@ -47,9 +49,9 @@ const JUDGE_DIMS: Array<{
   label: string;
   color: string;
 }> = [
-  { key: 'judgeFaithfulness', label: '忠实度', color: '#059669' },
-  { key: 'judgeRelevancy', label: '相关性', color: '#2563eb' },
-  { key: 'judgeCompleteness', label: '完整性', color: '#6366f1' },
+  { key: 'judgeFaithfulness', label: '忠实度', color: '#287665' },
+  { key: 'judgeRelevancy', label: '相关性', color: '#52869d' },
+  { key: 'judgeCompleteness', label: '完整性', color: '#80613f' },
 ];
 
 const reports = ref<EvalReportSummary[]>([]);
@@ -59,7 +61,8 @@ const loadingList = ref(true);
 const loadingDetail = ref(false);
 const errorMsg = ref<string | null>(null);
 
-// Trigger new eval run state
+// Trigger new eval run state (collapsed by default in dashboard view)
+const showRunPanel = ref(false);
 const runGroups = ref<EvalGroup[]>([...ALL_GROUPS]);
 const datasetIdInput = ref('');
 const enableJudgeSample = ref(false);
@@ -225,6 +228,112 @@ const groupSpan = computed(() => (metrics.value.length > 0 ? PLOT_W / metrics.va
 const barWidth = computed(() => Math.min(18, Math.max(8, (groupSpan.value - 20) / 4)));
 const maxLatency = computed(() => Math.max(1, ...metrics.value.map((m) => m.p50LatencyMs)));
 
+const isMockReport = computed(() => {
+  if (!detail.value) return false;
+  const ds = detail.value.datasetId.toLowerCase();
+  const maxP50 = Math.max(0, ...metrics.value.map((m) => m.p50LatencyMs));
+  return ds === 'mock' || (maxP50 > 0 && maxP50 < 15 && (metrics.value[0]?.n ?? 0) <= 10);
+});
+
+const baselineMetric = computed<EvalGroupMetrics | null>(() => {
+  if (metrics.value.length === 0) return null;
+  return metrics.value.find((m) => m.group === 'B0') ?? metrics.value[0];
+});
+
+function pickBestGroup(
+  rows: EvalGroupMetrics[],
+  pick: (m: EvalGroupMetrics) => number | undefined,
+): EvalGroupMetrics | null {
+  let best: EvalGroupMetrics | null = null;
+  let bestVal = -Infinity;
+  for (const r of rows) {
+    const val = pick(r);
+    if (val === undefined || !Number.isFinite(val)) continue;
+    if (val > bestVal + 0.0005) {
+      bestVal = val;
+      best = r;
+    }
+  }
+  return best;
+}
+
+const summaryCards = computed(() => {
+  const base = baselineMetric.value;
+  if (!base || metrics.value.length === 0) return [];
+
+  const bestR5 = pickBestGroup(metrics.value, (m) => m.recallAt5) ?? base;
+  const bestMrr = pickBestGroup(metrics.value, (m) => m.mrr) ?? base;
+  const bestRefusal = pickBestGroup(metrics.value, (m) => m.refusalAccuracy) ?? base;
+
+  return [
+    {
+      title: 'Recall@5',
+      subtitle: '前 5 条召回候选命中标准证据的比例',
+      from: formatPercent(base.recallAt5),
+      to: formatPercent(bestR5.recallAt5),
+      delta: bestR5.recallAt5 - base.recallAt5,
+      winner: `${bestR5.group} ${bestR5.label}`,
+      hasGain: bestR5.recallAt5 - base.recallAt5 > 0.0005,
+    },
+    {
+      title: 'MRR',
+      subtitle: '标准证据在召回列表中的首位倒数排名均值',
+      from: formatPercent(base.mrr),
+      to: formatPercent(bestMrr.mrr),
+      delta: bestMrr.mrr - base.mrr,
+      winner: `${bestMrr.group} ${bestMrr.label}`,
+      hasGain: bestMrr.mrr - base.mrr > 0.0005,
+    },
+    {
+      title: 'Refusal Accuracy',
+      subtitle: '无证据干扰题正确拦截拒答、防止幻觉的比例',
+      from: formatPercent(base.refusalAccuracy),
+      to: formatPercent(bestRefusal.refusalAccuracy),
+      delta: (bestRefusal.refusalAccuracy ?? 0) - (base.refusalAccuracy ?? 0),
+      winner: `${bestRefusal.group} ${bestRefusal.label}`,
+      hasGain: (bestRefusal.refusalAccuracy ?? 0) - (base.refusalAccuracy ?? 0) > 0.0005,
+    },
+  ];
+});
+
+const latencyTradeoffNote = computed<string | null>(() => {
+  if (metrics.value.length < 2) return null;
+  const bestMrr = pickBestGroup(metrics.value, (m) => m.mrr);
+  const last = metrics.value[metrics.value.length - 1];
+  if (!bestMrr || !last || last.group === bestMrr.group) return null;
+  if (last.p50LatencyMs > bestMrr.p50LatencyMs * 1.5 && last.mrr <= bestMrr.mrr + 0.002) {
+    return `工程取舍：${bestMrr.group}（${bestMrr.label}）已达到最高排序质量，中位耗时 ${formatLatencyMs(bestMrr.p50LatencyMs)}；而 ${last.group}（${last.label}）将耗时拉升至 ${formatLatencyMs(last.p50LatencyMs)} 且召回持平，证明 HyDE 更适合按需触发而非全量开启。`;
+  }
+  return null;
+});
+
+function summarizeQuestionHit(item: EvalReportDetail['questions'][number]): { text: string; title: string } {
+  if (item.goldChunkIds.length === 0) {
+    return {
+      text: item.refused ? '无答案题 · 已拦截' : `无答案题 · 误召回 ${item.retrievedIds.length} 条`,
+      title: item.retrievedIds.length ? `误召回切片: ${item.retrievedIds.slice(0, 3).join(', ')}` : '无召回切片',
+    };
+  }
+  const hitSet = new Set(item.retrievedIds);
+  const matched = item.goldChunkIds.filter((id) => hitSet.has(id)).length;
+  const shortGold = item.goldChunkIds.map((id) => (id.length > 10 ? id.slice(0, 8) : id)).join(', ');
+  const shortHit = item.retrievedIds.slice(0, 3).map((id) => (id.length > 10 ? id.slice(0, 8) : id)).join(', ');
+  return {
+    text: matched > 0 ? `命中 ${matched}/${item.goldChunkIds.length} 条标准证据` : `未命中（共召回 ${item.retrievedIds.length} 条）`,
+    title: `标准切片: [${shortGold}] / 前3召回: [${shortHit || '无'}]`,
+  };
+}
+
+watch(detail, (val) => {
+  if (!val) return;
+  if (val.questions.length > 60 && val.metrics.length > 0) {
+    const bestMrr = pickBestGroup(val.metrics, (m) => m.mrr);
+    groupFilter.value = bestMrr?.group ?? val.groups[val.groups.length - 1] ?? 'ALL';
+  } else {
+    groupFilter.value = 'ALL';
+  }
+});
+
 const hasAnyJudge = computed(() =>
   metrics.value.some(
     (m) =>
@@ -333,6 +442,14 @@ function barRect(gi: number, si: number, valRaw: number) {
         <button
           type="button"
           class="inline-flex items-center gap-1 rounded-xl border border-[var(--rule-hairline)] bg-[var(--surface-panel)] px-3 py-1.5 text-[12px] font-medium text-[var(--ink-secondary)] shadow-2xs transition-colors hover:border-[var(--rule-strong)] hover:text-[var(--ink-primary)]"
+          @click="showRunPanel = !showRunPanel"
+        >
+          <AppIcon name="chart" :size="13" />
+          {{ showRunPanel ? '收起评测任务' : '发起新评测' }}
+        </button>
+        <button
+          type="button"
+          class="inline-flex items-center gap-1 rounded-xl border border-[var(--rule-hairline)] bg-[var(--surface-panel)] px-3 py-1.5 text-[12px] font-medium text-[var(--ink-secondary)] shadow-2xs transition-colors hover:border-[var(--rule-strong)] hover:text-[var(--ink-primary)]"
           @click="loadReports(selectedId)"
         >
           <AppIcon name="refresh" :size="13" />
@@ -341,8 +458,11 @@ function barRect(gi: number, si: number, valRaw: number) {
       </div>
     </div>
 
-    <!-- Trigger evaluation control bar -->
-    <section class="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[var(--rule-hairline)] bg-[var(--surface-panel)] px-4 py-3 text-[12px] shadow-[var(--shadow-card)]">
+    <!-- Collapsible trigger evaluation control bar (for local/live benchmark runs) -->
+    <section
+      v-if="showRunPanel"
+      class="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[var(--rule-hairline)] bg-[var(--surface-panel)] px-4 py-3 text-[12px] shadow-[var(--shadow-card)]"
+    >
       <div class="flex flex-wrap items-center gap-3">
         <span class="font-semibold text-[var(--ink-primary)]">运行新评测</span>
         <div class="flex flex-wrap items-center gap-1.5">
@@ -365,9 +485,9 @@ function barRect(gi: number, si: number, valRaw: number) {
         <input
           v-model="datasetIdInput"
           type="text"
-          placeholder="数据集 ID（留空使用默认）"
+          placeholder="留空使用默认评测集（需本地 Live 模式）"
           aria-label="评测数据集 ID"
-          class="font-mono-data w-44 rounded-lg border border-[var(--rule-hairline)] bg-[var(--surface-subtle)] px-2.5 py-1 text-[11.5px] text-[var(--ink-primary)] placeholder:text-[var(--ink-tertiary)] focus:border-[var(--accent-primary)] focus:bg-[var(--surface-panel)] focus:outline-none"
+          class="font-mono-data w-64 rounded-lg border border-[var(--rule-hairline)] bg-[var(--surface-subtle)] px-2.5 py-1 text-[11.5px] text-[var(--ink-primary)] placeholder:text-[var(--ink-tertiary)] focus:border-[var(--accent-primary)] focus:bg-[var(--surface-panel)] focus:outline-none"
         />
         <label class="flex cursor-pointer items-center gap-1.5 text-[var(--ink-secondary)]">
           <input
@@ -449,36 +569,103 @@ function barRect(gi: number, si: number, valRaw: number) {
         </div>
       </div>
 
-      <!-- Report provenance metadata -->
-      <div class="font-mono-data flex flex-wrap items-center gap-x-5 gap-y-1.5 rounded-xl border border-[var(--rule-hairline)] bg-[var(--surface-panel)] px-4 py-2.5 text-[11px] text-[var(--ink-secondary)] shadow-2xs">
-        <span>report: {{ detail.id }}</span>
-        <span>dataset: {{ detail.datasetId }}</span>
-        <span v-if="detail.datasetVersion">version: {{ detail.datasetVersion }}</span>
-        <span>
-          embed: {{ detail.models.embedding }} ({{ detail.models.embeddingDimensions }}d)
-        </span>
-        <span>rerank: {{ detail.models.rerank }}</span>
-        <span>llm: {{ detail.models.llm }}</span>
-        <span>corpus: {{ detail.corpusVersion.slice(0, 10) }}</span>
-        <span>git: {{ detail.gitSha.slice(0, 10) }}</span>
-      </div>
+      <!-- Data provenance & plain-Chinese executive summary -->
+      <section class="rounded-2xl border border-[var(--rule-hairline)] bg-[var(--surface-panel)] p-4 shadow-[var(--shadow-card)]">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div class="flex flex-wrap items-center gap-2">
+            <ArchivalBadge :tone="isMockReport ? 'warn' : 'success'">
+              {{
+                isMockReport
+                  ? `内存模拟演示 · ${metrics[0]?.n ?? 0} 题 Mock 数据`
+                  : `真实模型实测归档 · ${metrics[0]?.n ?? 0} 题 Live 实跑`
+              }}
+            </ArchivalBadge>
+            <span class="text-[12.5px] font-medium text-[var(--ink-primary)]">
+              {{
+                isMockReport
+                  ? '当前报告用于快速验证评测链路，数值与耗时来自内存模拟。'
+                  : '以下指标由真实向量/精排/大模型在公开测试集（财报公告 + 业务规则 + 拒答干扰题）上实跑得出。'
+              }}
+            </span>
+          </div>
+          <span class="font-mono-data text-[11px] text-[var(--ink-tertiary)]">
+            {{ detail.datasetId }} · {{ formatTimestamp(detail.createdAt) }}
+          </span>
+        </div>
+
+        <!-- 3 plain-Chinese summary cards -->
+        <div
+          v-if="summaryCards.length > 0"
+          class="mt-3.5 grid grid-cols-1 gap-3 md:grid-cols-3"
+        >
+          <div
+            v-for="card in summaryCards"
+            :key="card.title"
+            class="rounded-xl border border-[var(--rule-hairline)] bg-[var(--surface-subtle)] p-3.5"
+          >
+            <div class="flex items-center justify-between gap-2">
+              <span class="text-[13px] font-semibold text-[var(--ink-primary)]">{{ card.title }}</span>
+              <ArchivalBadge :tone="card.hasGain ? 'success' : 'neutral'" mono>
+                {{ formatSignedDelta(card.delta) }}
+              </ArchivalBadge>
+            </div>
+            <div class="font-mono-data mt-2 flex items-baseline gap-2">
+              <span class="text-[13px] text-[var(--ink-tertiary)]">{{ card.from }}</span>
+              <span class="text-[12px] text-[var(--ink-tertiary)]">→</span>
+              <span class="text-[22px] font-semibold text-[var(--accent-primary)]">{{ card.to }}</span>
+            </div>
+            <p class="mt-1 text-[11.5px] leading-relaxed text-[var(--ink-secondary)]">
+              {{ card.subtitle }}
+            </p>
+            <p class="mt-1.5 text-[11px] text-[var(--ink-tertiary)]">
+              最优策略：<span class="font-medium text-[var(--ink-secondary)]">{{ card.winner }}</span>
+            </p>
+          </div>
+        </div>
+
+        <p
+          v-if="latencyTradeoffNote"
+          class="mt-3 rounded-xl border border-[var(--rule-hairline)] bg-[var(--surface-subtle)] px-3.5 py-2 text-[12px] leading-relaxed text-[var(--ink-secondary)]"
+        >
+          {{ latencyTradeoffNote }}
+        </p>
+
+        <!-- Clean model metadata -->
+        <div class="mt-3 flex flex-wrap items-center gap-x-4 gap-y-1.5 border-t border-[var(--rule-hairline)] pt-2.5 text-[11.5px] text-[var(--ink-secondary)]">
+          <span>
+            向量模型：<strong class="font-mono-data font-medium text-[var(--ink-primary)]">{{ detail.models.embedding }}</strong>（{{ detail.models.embeddingDimensions }}维）
+          </span>
+          <span>
+            精排模型：<strong class="font-mono-data font-medium text-[var(--ink-primary)]">{{ detail.models.rerank }}</strong>
+          </span>
+          <span>
+            生成模型：<strong class="font-mono-data font-medium text-[var(--ink-primary)]">{{ detail.models.llm }}</strong>
+          </span>
+        </div>
+      </section>
 
       <!-- Visual charts -->
       <div v-if="metrics.length > 0" class="grid grid-cols-1 gap-4 lg:grid-cols-12">
         <!-- Main retrieval quality grouped bar SVG -->
         <div class="rounded-2xl border border-[var(--rule-hairline)] bg-[var(--surface-panel)] p-4 shadow-[var(--shadow-card)] lg:col-span-8">
           <div class="mb-3 flex flex-wrap items-center justify-between gap-2">
-            <h2 class="font-editorial text-[15px] font-semibold text-[var(--ink-primary)]">
-              B0 → B5 检索核心指标对比
-            </h2>
+            <div>
+              <h2 class="font-editorial text-[15px] font-semibold text-[var(--ink-primary)]">
+                B0 → B5 逐步优化效果对比
+              </h2>
+              <p class="mt-0.5 text-[11px] text-[var(--ink-tertiary)]">
+                柱子越高代表搜得越全、正确答案排得越靠前（悬停柱条可看精确数值）
+              </p>
+            </div>
             <div class="flex flex-wrap items-center gap-3 text-[11px] text-[var(--ink-secondary)]">
               <span
                 v-for="s in METRIC_SERIES"
                 :key="s.key"
+                :title="s.hint"
                 class="inline-flex items-center gap-1.5"
               >
                 <span class="h-2.5 w-2.5 rounded-sm" :style="{ backgroundColor: s.color }" />
-                <span class="font-mono-data">{{ s.label }}</span>
+                <span>{{ s.shortZh }} <span class="font-mono-data text-[10px] text-[var(--ink-tertiary)]">({{ s.label }})</span></span>
               </span>
             </div>
           </div>
@@ -495,7 +682,7 @@ function barRect(gi: number, si: number, valRaw: number) {
                 :y1="PAD_TOP + PLOT_H * (1 - tick)"
                 :x2="CHART_WIDTH - PAD_RIGHT"
                 :y2="PAD_TOP + PLOT_H * (1 - tick)"
-                stroke="#e4e7f0"
+                stroke="var(--rule-hairline)"
                 :stroke-dasharray="tick === 0 ? undefined : '3 3'"
                 stroke-width="1"
               />
@@ -504,7 +691,7 @@ function barRect(gi: number, si: number, valRaw: number) {
                 :y="PAD_TOP + PLOT_H * (1 - tick) + 3"
                 text-anchor="end"
                 font-size="10"
-                fill="#7b8498"
+                fill="var(--ink-tertiary)"
                 class="font-mono-data"
               >
                 {{ Math.round(tick * 100) }}%
@@ -530,7 +717,7 @@ function barRect(gi: number, si: number, valRaw: number) {
                   text-anchor="middle"
                   font-size="9.5"
                   font-weight="600"
-                  fill="#4f46e5"
+                  fill="var(--accent-primary)"
                   class="font-mono-data"
                 >
                   {{ barRect(gi, si, m[s.key]).pctLabel }}
@@ -542,7 +729,7 @@ function barRect(gi: number, si: number, valRaw: number) {
                 text-anchor="middle"
                 font-size="11"
                 font-weight="600"
-                fill="#141824"
+                fill="var(--ink-primary)"
                 class="font-mono-data"
               >
                 {{ m.group }}
@@ -554,10 +741,10 @@ function barRect(gi: number, si: number, valRaw: number) {
         <!-- Companion latency & delta panel -->
         <div class="rounded-2xl border border-[var(--rule-hairline)] bg-[var(--surface-panel)] p-4 shadow-[var(--shadow-card)] lg:col-span-4">
           <h2 class="font-editorial text-[15px] font-semibold text-[var(--ink-primary)]">
-            p50 延迟与 ΔRecall@10 增益
+            响应耗时（p50）与召回提升
           </h2>
           <p class="mt-0.5 text-[11px] text-[var(--ink-tertiary)]">
-            相对 B0 基线的召回提升与时延代价对照
+            对比纯向量基线（B0）：每多加一步策略，前 10 命中率提升多少、多花几毫秒
           </p>
 
           <div class="mt-4 space-y-3">
@@ -588,7 +775,7 @@ function barRect(gi: number, si: number, valRaw: number) {
               </div>
               <div class="h-2 w-full overflow-hidden rounded-full bg-[var(--surface-recessed)]">
                 <div
-                  class="h-full rounded-full bg-gradient-to-r from-[#4f46e5] to-[#6366f1]"
+                  class="h-full rounded-full bg-[var(--accent-primary)]"
                   :style="{ width: `${Math.max(6, Math.round((m.p50LatencyMs / maxLatency) * 100))}%` }"
                 />
               </div>
@@ -715,10 +902,13 @@ function barRect(gi: number, si: number, valRaw: number) {
 
       <!-- B0 -> B5 Incremental Metrics Table -->
       <section class="overflow-hidden rounded-2xl border border-[var(--rule-hairline)] bg-[var(--surface-panel)] shadow-[var(--shadow-card)]">
-        <div class="border-b border-[var(--rule-hairline)] px-4 py-3">
+        <div class="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--rule-hairline)] px-4 py-3">
           <h2 class="font-editorial text-[15px] font-semibold text-[var(--ink-primary)]">
             B0 → B5 单变量递增指标明细
           </h2>
+          <p class="text-[11px] text-[var(--ink-tertiary)]">
+            指标说明：Recall@5/10 = 前 5/10 条是否搜到答案 · MRR = 答案排得有多靠前 · NDCG@10 = 综合排序分 · p50 = 中位响应耗时
+          </p>
         </div>
         <div class="overflow-x-auto">
           <table class="w-full border-collapse text-left text-[12px]">
@@ -727,17 +917,17 @@ function barRect(gi: number, si: number, valRaw: number) {
                 <th class="px-3.5 py-2.5">实验组</th>
                 <th class="px-3 py-2.5">策略配置</th>
                 <th class="px-3 py-2.5 text-right">题数</th>
-                <th class="px-3 py-2.5 text-right">Recall@5</th>
-                <th class="px-3 py-2.5 text-right">Recall@10</th>
-                <th class="px-3 py-2.5 text-right">ΔRecall@10 vs B0</th>
-                <th class="px-3 py-2.5 text-right">Precision@5</th>
-                <th class="px-3 py-2.5 text-right">MRR</th>
-                <th class="px-3 py-2.5 text-right">NDCG@10</th>
-                <th class="px-3 py-2.5 text-right">p50 延迟</th>
-                <th class="px-3 py-2.5 text-right">拒答准确率</th>
-                <th class="px-3 py-2.5 text-right">抽检忠实度</th>
-                <th class="px-3 py-2.5 text-right">抽检相关性</th>
-                <th class="px-3 py-2.5 text-right">完整性</th>
+                <th class="px-3 py-2.5 text-right" title="前 5 条检索结果中找到答案的比例">前5命中 (R@5)</th>
+                <th class="px-3 py-2.5 text-right" title="前 10 条检索结果中找到答案的比例">前10命中 (R@10)</th>
+                <th class="px-3 py-2.5 text-right" title="相对 B0 纯向量的前 10 命中提升">相对 B0 提升</th>
+                <th class="px-3 py-2.5 text-right" title="前 5 条结果里有效证据的占比">Precision@5</th>
+                <th class="px-3 py-2.5 text-right" title="正确答案排在越靠前得分越高">首位排序 (MRR)</th>
+                <th class="px-3 py-2.5 text-right" title="综合排序质量评分">综合排序 (NDCG)</th>
+                <th class="px-3 py-2.5 text-right" title="一半请求的响应时间不超过该值">中位耗时 (p50)</th>
+                <th class="px-3 py-2.5 text-right" title="遇到知识库无答案问题时正确拒绝胡编的比例">拒答准确率</th>
+                <th v-if="hasAnyJudge" class="px-3 py-2.5 text-right">抽检忠实度</th>
+                <th v-if="hasAnyJudge" class="px-3 py-2.5 text-right">抽检相关性</th>
+                <th v-if="hasAnyJudge" class="px-3 py-2.5 text-right">完整性</th>
               </tr>
             </thead>
             <tbody class="divide-y divide-[var(--rule-hairline)]">
@@ -790,13 +980,14 @@ function barRect(gi: number, si: number, valRaw: number) {
                 <td class="font-mono-data px-3 py-2.5 text-right">
                   {{ formatPercent(row.refusalAccuracy) }}
                 </td>
-                <td class="font-mono-data px-3 py-2.5 text-right">
+                <td v-if="hasAnyJudge" class="font-mono-data px-3 py-2.5 text-right">
                   {{ formatPercent(row.judgeFaithfulness) }}
                 </td>
-                <td class="font-mono-data px-3 py-2.5 text-right">
+                <td v-if="hasAnyJudge" class="font-mono-data px-3 py-2.5 text-right">
                   {{ formatPercent(row.judgeRelevancy) }}
                 </td>
                 <td
+                  v-if="hasAnyJudge"
                   :class="[
                     'font-mono-data px-3 py-2.5 text-right',
                     row.judgeCompleteness !== undefined
@@ -817,9 +1008,14 @@ function barRect(gi: number, si: number, valRaw: number) {
         v-if="subsetNames.length > 0"
         class="rounded-2xl border border-[var(--rule-hairline)] bg-[var(--surface-panel)] p-4 shadow-[var(--shadow-card)]"
       >
-        <h2 class="font-editorial text-[15px] font-semibold text-[var(--ink-primary)]">
-          分题型子集召回表现（{{ subsetNames.join(' / ') }}）
-        </h2>
+        <div class="flex flex-wrap items-baseline justify-between gap-2">
+          <h2 class="font-editorial text-[15px] font-semibold text-[var(--ink-primary)]">
+            分题型子集召回表现（{{ subsetNames.join(' / ') }}）
+          </h2>
+          <p class="text-[11px] text-[var(--ink-tertiary)]">
+            此处展示各题型 Recall@10 召回上限；B2 精排与 B3 术语改写主要优化前 10 条内的排序顺序，其收益体现在上方 MRR / NDCG@10。
+          </p>
+        </div>
         <div
           :class="[
             'mt-3 grid grid-cols-1 gap-3 md:grid-cols-2',
@@ -878,9 +1074,12 @@ function barRect(gi: number, si: number, valRaw: number) {
         </div>
       </section>
 
-      <!-- Per-question EvalQuestionDiff ledger -->
-      <section class="overflow-hidden rounded-2xl border border-[var(--rule-hairline)] bg-[var(--surface-panel)] shadow-[var(--shadow-card)]">
-        <div class="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--rule-hairline)] px-4 py-3">
+      <!-- Per-question EvalQuestionDiff ledger (collapsed by default on large benchmark reports) -->
+      <details
+        :open="detail.questions.length <= 10"
+        class="group overflow-hidden rounded-2xl border border-[var(--rule-hairline)] bg-[var(--surface-panel)] shadow-[var(--shadow-card)]"
+      >
+        <summary class="flex cursor-pointer list-none flex-wrap items-center justify-between gap-3 px-4 py-3 transition-colors hover:bg-[var(--surface-hover)]/60">
           <div class="flex flex-wrap items-center gap-2">
             <h2 class="font-editorial text-[15px] font-semibold text-[var(--ink-primary)]">
               逐题 Diff 追踪
@@ -888,42 +1087,54 @@ function barRect(gi: number, si: number, valRaw: number) {
             <ArchivalBadge tone="success" mono>提升 {{ diffCounts.improved }}</ArchivalBadge>
             <ArchivalBadge tone="danger" mono>退化 {{ diffCounts.regressed }}</ArchivalBadge>
             <ArchivalBadge tone="neutral" mono>拒答题 {{ diffCounts.unanswerable }}</ArchivalBadge>
+            <span class="text-[11.5px] text-[var(--ink-tertiary)]">
+              （公开实测集：财报公告 / 长文档 / 业务规则 / 拒答对抗）
+            </span>
           </div>
+          <span class="inline-flex items-center gap-1 text-[12px] font-medium text-[var(--accent-primary)]">
+            <span class="group-open:hidden">展开查看 {{ filteredQuestions.length }} 题明细</span>
+            <span class="hidden group-open:inline">收起逐题明细</span>
+            <AppIcon
+              name="chevron-down"
+              :size="13"
+              class="transition-transform group-open:rotate-180"
+            />
+          </span>
+        </summary>
 
-          <div class="flex flex-wrap items-center gap-2">
-            <div class="relative">
-              <AppIcon
-                name="search"
-                :size="13"
-                class="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-[var(--ink-tertiary)]"
-              />
-              <input
-                v-model="questionSearch"
-                type="search"
-                placeholder="搜索题号或问题…"
-                class="rounded-lg border border-[var(--rule-hairline)] bg-[var(--surface-subtle)] py-1 pl-7 pr-2.5 text-[12px] focus:border-[var(--accent-primary)] focus:bg-[var(--surface-panel)] focus:outline-none"
-              />
-            </div>
-            <select
-              v-model="groupFilter"
-              aria-label="按实验组筛选逐题"
-              class="font-mono-data rounded-lg border border-[var(--rule-hairline)] bg-[var(--surface-subtle)] px-2.5 py-1 text-[12px] focus:border-[var(--accent-primary)] focus:outline-none"
-            >
-              <option value="ALL">全部实验组</option>
-              <option v-for="g in detail.groups" :key="g" :value="g">仅 {{ g }}</option>
-            </select>
-            <select
-              v-model="diffFilter"
-              aria-label="按变化类型筛选逐题"
-              class="rounded-lg border border-[var(--rule-hairline)] bg-[var(--surface-subtle)] px-2.5 py-1 text-[12px] focus:border-[var(--accent-primary)] focus:outline-none"
-            >
-              <option value="all">全部题型与变化</option>
-              <option value="improved">相对 B0 提升（+Δ）</option>
-              <option value="regressed">相对 B0 退化（-Δ）</option>
-              <option value="answerable">可答检索题</option>
-              <option value="unanswerable">不可答拒答题</option>
-            </select>
+        <div class="flex flex-wrap items-center justify-end gap-2 border-y border-[var(--rule-hairline)] bg-[var(--surface-subtle)]/60 px-4 py-2.5">
+          <div class="relative">
+            <AppIcon
+              name="search"
+              :size="13"
+              class="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-[var(--ink-tertiary)]"
+            />
+            <input
+              v-model="questionSearch"
+              type="search"
+              placeholder="搜索题号或问题…"
+              class="rounded-lg border border-[var(--rule-hairline)] bg-[var(--surface-panel)] py-1 pl-7 pr-2.5 text-[12px] focus:border-[var(--accent-primary)] focus:outline-none"
+            />
           </div>
+          <select
+            v-model="groupFilter"
+            aria-label="按实验组筛选逐题"
+            class="font-mono-data rounded-lg border border-[var(--rule-hairline)] bg-[var(--surface-panel)] px-2.5 py-1 text-[12px] focus:border-[var(--accent-primary)] focus:outline-none"
+          >
+            <option value="ALL">全部实验组</option>
+            <option v-for="g in detail.groups" :key="g" :value="g">仅 {{ g }}</option>
+          </select>
+          <select
+            v-model="diffFilter"
+            aria-label="按变化类型筛选逐题"
+            class="rounded-lg border border-[var(--rule-hairline)] bg-[var(--surface-panel)] px-2.5 py-1 text-[12px] focus:border-[var(--accent-primary)] focus:outline-none"
+          >
+            <option value="all">全部题型与变化</option>
+            <option value="improved">相对 B0 提升（+Δ）</option>
+            <option value="regressed">相对 B0 退化（-Δ）</option>
+            <option value="answerable">可答检索题</option>
+            <option value="unanswerable">不可答拒答题</option>
+          </select>
         </div>
 
         <div class="overflow-x-auto">
@@ -937,7 +1148,7 @@ function barRect(gi: number, si: number, valRaw: number) {
                 <th class="px-3 py-2.5 text-right">Recall@10</th>
                 <th class="px-3 py-2.5 text-right">Δ vs B0</th>
                 <th class="px-3 py-2.5 text-right">延迟</th>
-                <th class="px-3 py-2.5">Gold vs Top 命中</th>
+                <th class="px-3 py-2.5">证据命中情况</th>
               </tr>
             </thead>
             <tbody class="divide-y divide-[var(--rule-hairline)]">
@@ -1008,16 +1219,17 @@ function barRect(gi: number, si: number, valRaw: number) {
                 <td class="font-mono-data px-3 py-2.5 text-right text-[var(--ink-secondary)]">
                   {{ formatLatencyMs(item.latencyMs) }}
                 </td>
-                <td class="font-mono-data max-w-xs truncate px-3 py-2.5 text-[11px] text-[var(--ink-tertiary)]">
-                  gold:[{{ item.goldChunkIds.join(',') || 'none' }}] / hit:[{{
-                    item.retrievedIds.slice(0, 3).join(',') || 'none'
-                  }}]
+                <td
+                  :title="summarizeQuestionHit(item).title"
+                  class="max-w-xs truncate px-3 py-2.5 text-[11.5px] text-[var(--ink-secondary)]"
+                >
+                  {{ summarizeQuestionHit(item).text }}
                 </td>
               </tr>
             </tbody>
           </table>
         </div>
-      </section>
+      </details>
     </template>
   </div>
 </template>

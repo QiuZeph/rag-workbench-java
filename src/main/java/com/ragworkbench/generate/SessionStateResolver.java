@@ -69,7 +69,7 @@ public final class SessionStateResolver {
                     new Message("user", ProviderHttp.json(Map.of("question", question, "history", turns, "entities", entities))));
             try {
                 String raw = gateway.complete(new GatewayRequest(Tier.FAST, messages, true, 140,
-                        ProviderHttp.json(Map.of("resolvedQuery", fallback, "carriedEntities", Map.of())), budget, rateLimited, null), cancel);
+                        ProviderHttp.json(Map.of("resolvedQuery", DemoEvidence.followUp(previous.resolvedQuery(), question, fallback), "carriedEntities", Map.of())), budget, rateLimited, null), cancel);
                 var result = ProviderHttp.read(raw);
                 var query = result.path("resolvedQuery");
                 if (query.isTextual() && !query.textValue().isBlank()) resolved = query.textValue();

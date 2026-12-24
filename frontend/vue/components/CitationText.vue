@@ -124,7 +124,7 @@ function citationButtonClass(cit: CitationItem): string {
           >
             {{ part.text }}
             <span class="pointer-events-none absolute bottom-full left-0 z-30 mb-2 hidden w-64 rounded-lg border border-[var(--ink-primary)]/15 bg-[var(--ink-primary)] p-2.5 text-[11.5px] font-normal leading-relaxed text-white shadow-[var(--shadow-popover)] group-hover:block">
-              <strong class="mb-0.5 block text-[11px] font-semibold text-[#c7d2fe]">
+              <strong class="mb-0.5 block text-[11px] font-semibold text-[var(--accent-primary-border)]">
                 术语：{{ part.hit.term }}
               </strong>
               <span class="text-slate-200">{{ part.hit.definition }}</span>
@@ -174,11 +174,11 @@ function citationButtonClass(cit: CitationItem): string {
                 v-if="node.citation.docVersion != null"
                 class="font-mono-data shrink-0 rounded bg-[var(--surface-recessed)] px-1 py-0 text-[10px] leading-tight text-[var(--ink-secondary)]"
               >
-                v{{ node.citation.docVersion }}
+                第 {{ node.citation.docVersion }} 版
               </span>
             </span>
             <span class="font-mono-data shrink-0 rounded-full bg-[var(--surface-recessed)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--ink-secondary)]">
-              G3 {{ (node.citation.supportScore * 100).toFixed(0) }}%
+              匹配度 {{ (node.citation.supportScore * 100).toFixed(0) }}%
             </span>
           </span>
           <span class="font-mono-data mt-1 block text-[10.5px] text-[var(--ink-tertiary)]">
@@ -190,7 +190,7 @@ function citationButtonClass(cit: CitationItem): string {
                   : '未通过强核验'
             }}
             ·
-            {{ node.pages.length > 0 ? `第 ${node.pages.join('/')} 页` : '无 PDF 坐标' }}
+            {{ node.pages.length > 0 ? `第 ${node.pages.join('、')} 页` : '无 PDF 坐标' }}
           </span>
           <span class="mt-1.5 line-clamp-3 block rounded-md bg-[var(--surface-subtle)] p-2 text-[11px] leading-snug text-[var(--ink-secondary)]">
             {{ node.citation.snippet }}

@@ -13,7 +13,6 @@ import type {
   Verification,
 } from '@/shared/contracts';
 import {
-  ApiClientError,
   createSession,
   deleteSession,
   getSession,
@@ -25,15 +24,13 @@ import {
 import {
   AGENTIC_STAGE_LABEL,
   DEPARTMENT_OPTIONS,
-  DEPARTMENT_SHORT_LABEL,
+  departmentLabel,
   DOCUMENT_STATUS_META,
   formatLatencyMs,
   formatShortTime,
-  normalizeDocDepartment,
-  normalizeDocRoles,
   parseHeadingKeywords,
   QUERY_ROLE_OPTIONS,
-  ROLE_SHORT_LABEL,
+  roleLabel,
   uniqueSortedPages,
 } from '@/lib/format';
 import AppIcon from '@vue-app/components/AppIcon.vue';
@@ -106,17 +103,73 @@ interface PdfTargetState {
   focusTick: number;
 }
 
-const DEMO_PROMPTS = [
+const ECOMMERCE_DEMO_PROMPTS = [
+  {
+    question: '数码家电（EC-3C）的佣金费率和发货时效是多少？',
+    hint: '表格精准查数 · 原文高亮',
+  },
+  {
+    question: '数码家电和服饰鞋包的佣金费率有什么区别？',
+    hint: '跨行双类目对比',
+  },
+  {
+    question: '退货退款审核时效是多久？大促期间有冲突吗？',
+    hint: '冲突条款双引用',
+  },
+  {
+    question: '七天无理由退货和运费险怎么理赔？',
+    hint: '售后规则核验',
+  },
+] as const;
+
+const INDUSTRIAL_DEMO_PROMPTS = [
+  {
+    question: 'VX-204B 的额定功率和检查周期是多少？',
+    hint: '规格表精准查数',
+  },
+  {
+    question: 'VX-204B 和 VX-204C 的额定功率有什么区别？',
+    hint: '双型号参数对比',
+  },
+  {
+    question: '变频器过热或积灰时应如何排查处理？',
+    hint: '维护手册操作指引',
+  },
+  {
+    question: 'LOTO 检修前的安全步骤是什么？',
+    hint: '安全规范核验',
+  },
+] as const;
+
+const ECOMMERCE_FOLLOWUP_POOL = [
+  '数码家电（EC-3C）的佣金费率和发货时效是多少？',
+  '数码家电和服饰鞋包的佣金费率有什么区别？',
+  '退货退款审核时效是多久？大促期间有冲突吗？',
+  '七天无理由退货和运费险怎么理赔？',
+  '生鲜食品的发货时效和延迟发货赔付标准是什么？',
+  '商家结算周期和对账时间是什么？',
+  '跨境海外仓关税补贴标准是什么？',
+] as const;
+
+const INDUSTRIAL_FOLLOWUP_POOL = [
   'VX-204B 的额定功率和检查周期是多少？',
+  'VX-204B 和 VX-204C 的额定功率有什么区别？',
   '变频器过热时应如何排查？',
   'LOTO 检修前的安全步骤是什么？',
+  'VX-204B 的保修期是多久？',
   '北美仓库的退货政策是什么？',
 ] as const;
 
-// Collapsible layout toggles
+// Calm Onyx-style defaults: left rail open on desktop, right PDF split view closed until citation click
 const leftOpen = ref(true);
-const rightOpen = ref(true);
+const rightOpen = ref(false);
 const rightTab = ref<'pdf' | 'debug'>('pdf');
+const docScopeOpen = ref(false);
+const settingsOpen = ref(false);
+const settingsPopoverRef = ref<HTMLDivElement | null>(null);
+
+// Per-message collapsible engineering trace state (collapsed by default for zero clutter)
+const expandedTraceIds = ref<Record<string, boolean>>({});
 
 // Sessions & Docs
 const sessions = ref<SessionSummary[]>([]);
@@ -170,6 +223,116 @@ const effectiveHeadingPath = computed(() => {
   return Array.from(new Set([...headingKeywords.value, ...pending]));
 });
 
+const activeSettingsCount = computed(() => {
+  let n = 0;
+  if (accessRole.value !== 'admin') n += 1;
+  if (departmentFilter.value !== 'all') n += 1;
+  if (effectiveHeadingPath.value.length > 0) n += 1;
+  if (chatMode.value !== 'deep' && fastMode.value) n += 1;
+  if (enableSemanticVerify.value) n += 1;
+  if (bypassCache.value) n += 1;
+  return n;
+});
+
+const lastAssistantId = computed(() => {
+  for (let i = messages.value.length - 1; i >= 0; i -= 1) {
+    if (messages.value[i].role === 'assistant') return messages.value[i].id;
+  }
+  return null;
+});
+
+const isIndustrialCorpus = computed(
+  () =>
+    docs.value.length > 0 &&
+    docs.value.some((d) => d.id === 'demo-specification' || d.name.includes('VX-204')) &&
+    !docs.value.some((d) => d.id.startsWith('demo-ecom-') || d.name.includes('电商')),
+);
+
+const demoPrompts = computed(() =>
+  isIndustrialCorpus.value ? INDUSTRIAL_DEMO_PROMPTS : ECOMMERCE_DEMO_PROMPTS,
+);
+
+const followupSuggestions = computed(() => {
+  const asked = new Set(
+    messages.value.filter((m) => m.role === 'user').map((m) => m.text.trim()),
+  );
+  const pool = isIndustrialCorpus.value ? INDUSTRIAL_FOLLOWUP_POOL : ECOMMERCE_FOLLOWUP_POOL;
+  return pool.filter((q) => !asked.has(q)).slice(0, 3);
+});
+
+function toggleTrace(msgId: string) {
+  expandedTraceIds.value = {
+    ...expandedTraceIds.value,
+    [msgId]: !expandedTraceIds.value[msgId],
+  };
+}
+
+function isTraceExpanded(msgId: string): boolean {
+  return Boolean(expandedTraceIds.value[msgId]);
+}
+
+function hasEngineeringTrace(msg: ChatMessageItem): boolean {
+  return Boolean(
+    (msg.stages && msg.stages.length > 0) ||
+      msg.meta ||
+      msg.retrieval ||
+      msg.verification ||
+      msg.timingsMs,
+  );
+}
+
+function traceStatusTone(msg: ChatMessageItem): 'success' | 'warn' | 'danger' | 'accent' {
+  if (msg.verification?.degradeLevel === 'refused') return 'danger';
+  if (
+    msg.verification?.degradeLevel &&
+    msg.verification.degradeLevel !== 'normal'
+  ) {
+    return 'warn';
+  }
+  if (msg.stages && msg.stages.length > 0) return 'accent';
+  return 'success';
+}
+
+function traceSummaryLabel(msg: ChatMessageItem): string {
+  const parts: string[] = [];
+  if (msg.stages && msg.stages.length > 0) {
+    parts.push(`深度查证 ${msg.stages.length} 步`);
+  } else if (msg.verification?.degradeLevel === 'refused') {
+    parts.push('证据不足已拒答');
+  } else if (msg.verification?.degradeLevel && msg.verification.degradeLevel !== 'normal') {
+    parts.push('证据受限提示');
+  } else {
+    parts.push('已完成溯源核验');
+  }
+  if (msg.citations && msg.citations.length > 0) {
+    parts.push(`${msg.citations.length} 条引用`);
+  }
+  if (msg.meta?.cacheHit || msg.retrieval?.cacheHit) {
+    parts.push('缓存命中');
+  }
+  if (msg.timingsMs) {
+    parts.push(formatLatencyMs(msg.timingsMs.total));
+  }
+  return parts.join(' · ');
+}
+
+const STAGE_PROGRESS: Record<string, string> = {
+  plan: '分析问题',
+  prefetch: '查找相关文档',
+  research: '核对文档内容',
+  draft: '整理要点',
+  sca: '检查依据是否充分',
+  rewrite: '补充查找资料',
+  answer: '核实引用并生成回答',
+  degraded: '切换到基础检索',
+};
+
+function streamingStageLabel(msg: ChatMessageItem): string {
+  const last = msg.stages?.[msg.stages.length - 1];
+  if (!last) return '正在检索文档并生成回答…';
+  return `深度查证中 · ${STAGE_PROGRESS[last.stage] ?? '正在核对资料'}…`;
+}
+
 function commitHeadingInput(raw?: string) {
   const parsed = parseHeadingKeywords(raw ?? headingInput.value);
   if (parsed.length === 0) return;
@@ -210,6 +373,15 @@ function clearHeadingFilters() {
   headingInput.value = '';
 }
 
+function resetAdvancedSettings() {
+  accessRole.value = 'admin';
+  departmentFilter.value = 'all';
+  clearHeadingFilters();
+  fastMode.value = false;
+  enableSemanticVerify.value = false;
+  bypassCache.value = false;
+}
+
 function focusCitation(citation: CitationItem, openRight: boolean) {
   const docMeta = docMap.value.get(citation.docId);
   const isPdf = docMeta
@@ -237,6 +409,12 @@ function focusCitation(citation: CitationItem, openRight: boolean) {
 
 function handleSelectCitation(citation: CitationItem) {
   focusCitation(citation, true);
+}
+
+function openDebugDrawer() {
+  rightOpen.value = true;
+  rightTab.value = 'debug';
+  settingsOpen.value = false;
 }
 
 function handleInspectDebugHit(hit: RetrieveHit) {
@@ -279,10 +457,35 @@ async function loadSessionTurns(sessionId: string) {
   }
 }
 
+function handleSettingsPointerDown(event: MouseEvent) {
+  if (
+    settingsOpen.value &&
+    settingsPopoverRef.value &&
+    !settingsPopoverRef.value.contains(event.target as Node)
+  ) {
+    settingsOpen.value = false;
+  }
+}
+
+function handleGlobalKeyDown(event: KeyboardEvent) {
+  if (event.key === 'Escape') {
+    settingsOpen.value = false;
+  }
+}
+
+watch(settingsOpen, (open) => {
+  if (open) {
+    document.addEventListener('mousedown', handleSettingsPointerDown);
+    document.addEventListener('keydown', handleGlobalKeyDown);
+  } else {
+    document.removeEventListener('mousedown', handleSettingsPointerDown);
+    document.removeEventListener('keydown', handleGlobalKeyDown);
+  }
+});
+
 onMounted(() => {
   if (typeof window !== 'undefined' && window.innerWidth < 1024) {
     leftOpen.value = false;
-    rightOpen.value = false;
   }
 
   bootController = new AbortController();
@@ -303,7 +506,7 @@ onMounted(() => {
           docName: firstPdf.name,
           isPdf: true,
           positions: [],
-          excerpt: '点击左侧对话中的引用角标（如 [1]）即可自动定位并高亮原页坐标区域。',
+          excerpt: '点击对话中的引用编号（如 [1]）即可在右侧定位并高亮原页区域。',
           headingPath: [],
           focusTick: 1,
         };
@@ -312,13 +515,13 @@ onMounted(() => {
       if (sessionRes.items.length > 0) {
         await loadSessionTurns(sessionRes.items[0].sessionId);
       } else {
-        const created = await createSession({ title: '新档案问答' });
+        const created = await createSession({ title: '新对话' });
         if (signal.aborted) return;
         activeSessionId.value = created.sessionId;
         sessions.value = [
           {
             sessionId: created.sessionId,
-            title: '新档案问答',
+            title: '新对话',
             updatedAt: created.createdAt,
             turnCount: 0,
           },
@@ -334,6 +537,8 @@ onMounted(() => {
 onBeforeUnmount(() => {
   bootController?.abort();
   streamController?.abort();
+  document.removeEventListener('mousedown', handleSettingsPointerDown);
+  document.removeEventListener('keydown', handleGlobalKeyDown);
 });
 
 watch(
@@ -348,11 +553,12 @@ async function handleNewSession() {
   if (streaming.value) return;
   try {
     const created = await createSession({
-      title: `档案问答 ${formatShortTime(Date.now())}`,
+      title: `新对话 ${formatShortTime(Date.now())}`,
       docIds: selectedDocIds.value.length > 0 ? selectedDocIds.value : undefined,
     });
     activeSessionId.value = created.sessionId;
     messages.value = [];
+    rightOpen.value = false;
     const { items } = await listSessions();
     sessions.value = items;
   } catch (err) {
@@ -370,13 +576,13 @@ async function handleDeleteSession(sessionId: string) {
       if (items.length > 0) {
         await loadSessionTurns(items[0].sessionId);
       } else {
-        const created = await createSession({ title: '新档案问答' });
+        const created = await createSession({ title: '新对话' });
         activeSessionId.value = created.sessionId;
         messages.value = [];
         sessions.value = [
           {
             sessionId: created.sessionId,
-            title: '新档案问答',
+            title: '新对话',
             updatedAt: created.createdAt,
             turnCount: 0,
           },
@@ -403,9 +609,13 @@ function toggleDocScope(docId: string) {
   }
 }
 
-function selectDeepMode() {
-  chatMode.value = 'deep';
-  fastMode.value = false;
+function toggleDeepMode() {
+  if (chatMode.value === 'deep') {
+    chatMode.value = 'basic';
+  } else {
+    chatMode.value = 'deep';
+    fastMode.value = false;
+  }
 }
 
 async function handleSend(explicitQuestion?: string) {
@@ -413,6 +623,7 @@ async function handleSend(explicitQuestion?: string) {
   if (!question || streaming.value) return;
 
   pageError.value = null;
+  settingsOpen.value = false;
   input.value = '';
   lastUserQuery.value = question;
 
@@ -506,7 +717,7 @@ async function handleSend(explicitQuestion?: string) {
             },
           };
         case 'error':
-          return { ...msg, error: `${event.code}: ${event.message}`, streaming: false };
+          return { ...msg, error: event.message, streaming: false };
         case 'done':
           return { ...msg, timingsMs: event.timingsMs, streaming: false };
         default:
@@ -544,12 +755,7 @@ async function handleSend(explicitQuestion?: string) {
     );
   } catch (err) {
     if (!controller.signal.aborted) {
-      const message =
-        err instanceof ApiClientError
-          ? `${err.code}: ${err.message}`
-          : err instanceof Error
-            ? err.message
-            : '流式问答中断';
+      const message = err instanceof Error ? err.message : '问答中断，请重试';
       messages.value = messages.value.map((m) =>
         m.id === assistantMsgId ? { ...m, error: message, streaming: false } : m,
       );
@@ -592,7 +798,7 @@ function hasMetaFilters(filters?: RetrievalFilters): boolean {
     <!-- Narrow-screen drawer backdrop -->
     <div
       v-if="leftOpen || rightOpen"
-      class="fixed inset-0 top-[52px] z-20 bg-slate-950/25 backdrop-blur-[1px] lg:hidden"
+      class="fixed inset-0 top-[52px] z-20 bg-slate-950/20 backdrop-blur-[1px] lg:hidden"
       aria-hidden="true"
       @click="
         leftOpen = false;
@@ -600,42 +806,34 @@ function hasMetaFilters(filters?: RetrievalFilters): boolean {
       "
     />
 
-    <!-- Left collapsible rail: Sessions + Scope + Options -->
+    <!-- Left Rail (Onyx-inspired: clean New Chat + Session History + collapsible Doc Scope + Tools) -->
     <aside
       v-if="leftOpen"
-      class="fixed inset-y-0 left-0 top-[52px] z-30 flex w-[272px] shrink-0 flex-col border-r border-[var(--rule-hairline)] bg-[var(--surface-panel)] shadow-xl lg:static lg:z-auto lg:w-64 lg:shadow-none xl:w-[272px]"
+      class="fixed inset-y-0 left-0 top-[52px] z-30 flex w-[260px] shrink-0 flex-col border-r border-[var(--rule-hairline)] bg-[var(--surface-panel)] shadow-xl lg:static lg:z-auto lg:w-[252px] lg:shadow-none"
     >
-      <!-- Sessions Header -->
-      <div class="flex items-center justify-between gap-2 border-b border-[var(--rule-hairline)] px-3.5 py-2.5">
-        <div class="flex items-center gap-2">
-          <span class="text-[12.5px] font-semibold text-[var(--ink-primary)]">历史会话</span>
-          <span class="font-mono-data rounded-full bg-[var(--surface-recessed)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--ink-secondary)]">
-            {{ sessions.length }}
-          </span>
-        </div>
-        <div class="flex items-center gap-1">
-          <button
-            type="button"
-            :disabled="streaming"
-            class="inline-flex items-center gap-1 rounded-lg bg-[var(--accent-primary)] px-2.5 py-1 text-[11.5px] font-medium text-white shadow-xs transition-colors hover:bg-[var(--accent-primary-hover)] disabled:opacity-45"
-            @click="handleNewSession"
-          >
-            <AppIcon name="plus" :size="12" />
-            新建
-          </button>
-          <button
-            type="button"
-            aria-label="收起左侧栏"
-            class="rounded-lg p-1 text-[var(--ink-tertiary)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)] lg:hidden"
-            @click="leftOpen = false"
-          >
-            <AppIcon name="close" :size="14" />
-          </button>
-        </div>
+      <!-- Top New Chat CTA -->
+      <div class="flex items-center gap-2 p-3">
+        <button
+          type="button"
+          :disabled="streaming"
+          class="flex flex-1 items-center justify-center gap-1.5 rounded-xl bg-[var(--accent-primary)] px-3 py-2 text-[12.5px] font-medium text-white shadow-[var(--shadow-card)] transition-colors hover:bg-[var(--accent-primary-hover)] disabled:opacity-45"
+          @click="handleNewSession"
+        >
+          <AppIcon name="plus" :size="14" />
+          新建对话
+        </button>
+        <button
+          type="button"
+          aria-label="收起左侧栏"
+          class="rounded-lg p-1.5 text-[var(--ink-tertiary)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)] lg:hidden"
+          @click="leftOpen = false"
+        >
+          <AppIcon name="close" :size="15" />
+        </button>
       </div>
 
-      <!-- Session search -->
-      <div v-if="sessions.length > 3" class="border-b border-[var(--rule-hairline)] px-2.5 py-2">
+      <!-- Optional search when many sessions -->
+      <div v-if="sessions.length > 4" class="px-3 pb-2">
         <div class="relative">
           <AppIcon
             name="search"
@@ -645,42 +843,46 @@ function hasMetaFilters(filters?: RetrievalFilters): boolean {
           <input
             v-model="sessionSearch"
             type="search"
-            placeholder="搜索会话标题…"
+            placeholder="搜索历史对话…"
             aria-label="搜索历史会话"
-            class="w-full rounded-lg border border-[var(--rule-hairline)] bg-[var(--surface-subtle)] py-1 pl-7 pr-2.5 text-[11.5px] text-[var(--ink-primary)] placeholder:text-[var(--ink-tertiary)] focus:border-[var(--accent-primary)] focus:bg-[var(--surface-panel)] focus:outline-none"
+            class="w-full rounded-lg border border-[var(--rule-hairline)] bg-[var(--surface-subtle)] py-1.5 pl-7 pr-2.5 text-[11.5px] text-[var(--ink-primary)] placeholder:text-[var(--ink-tertiary)] focus:border-[var(--accent-primary)] focus:bg-[var(--surface-panel)] focus:outline-none"
           />
         </div>
       </div>
 
-      <!-- Sessions list -->
-      <div class="archival-scroll max-h-56 overflow-y-auto border-b border-[var(--rule-hairline)] p-2">
+      <!-- Sessions List -->
+      <div class="archival-scroll min-h-0 flex-1 overflow-y-auto px-2.5 pb-3">
+        <div class="mb-1.5 flex items-center justify-between px-2 pt-1 text-[11px] font-medium text-[var(--ink-tertiary)]">
+          <span>历史会话</span>
+          <span class="font-mono-data">{{ sessions.length }}</span>
+        </div>
         <p
           v-if="filteredSessions.length === 0"
-          class="px-2 py-5 text-center text-[11.5px] text-[var(--ink-tertiary)]"
+          class="px-2 py-8 text-center text-[11.5px] text-[var(--ink-tertiary)]"
         >
           {{ sessionSearch.trim() ? '无匹配会话' : '暂无历史会话' }}
         </p>
-        <ul v-else class="space-y-1">
+        <ul v-else class="space-y-0.5">
           <li
             v-for="s in filteredSessions"
             :key="s.sessionId"
             :class="[
-              'group flex items-center justify-between rounded-lg px-2.5 py-2 text-[12px] transition-colors',
+              'group flex items-center justify-between rounded-xl px-2.5 py-2 text-[12.5px] transition-colors',
               s.sessionId === activeSessionId
-                ? 'bg-[var(--accent-primary-soft)] font-medium text-[var(--accent-primary)] ring-1 ring-[var(--accent-primary-border)]'
+                ? 'bg-[var(--accent-primary-soft)] font-medium text-[var(--accent-primary)]'
                 : 'text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)]',
             ]"
           >
             <button
               type="button"
-              class="flex min-w-0 flex-1 items-start gap-2 text-left"
+              class="flex min-w-0 flex-1 items-center gap-2 text-left"
               @click="loadSessionTurns(s.sessionId)"
             >
               <AppIcon
                 name="chat"
                 :size="13"
                 :class="[
-                  'mt-0.5 shrink-0',
+                  'shrink-0',
                   s.sessionId === activeSessionId
                     ? 'text-[var(--accent-primary)]'
                     : 'text-[var(--ink-tertiary)]',
@@ -690,9 +892,9 @@ function hasMetaFilters(filters?: RetrievalFilters): boolean {
                 <span class="block truncate">{{ s.title }}</span>
                 <span
                   :class="[
-                    'font-mono-data mt-0.5 block text-[10px]',
+                    'font-mono-data block text-[10px]',
                     s.sessionId === activeSessionId
-                      ? 'text-[var(--accent-primary)]/75'
+                      ? 'text-[var(--accent-primary)]/70'
                       : 'text-[var(--ink-tertiary)]',
                   ]"
                 >
@@ -712,25 +914,52 @@ function hasMetaFilters(filters?: RetrievalFilters): boolean {
         </ul>
       </div>
 
-      <!-- Document scope filter -->
-      <div class="archival-scroll min-h-0 flex-1 overflow-y-auto border-b border-[var(--rule-hairline)] p-3">
-        <div class="mb-2 flex items-center justify-between">
-          <span class="inline-flex items-center gap-1.5 text-[11.5px] font-semibold text-[var(--ink-primary)]">
-            <AppIcon name="database" :size="12" class="text-[var(--ink-tertiary)]" />
-            限定检索文档
+      <!-- Collapsible Document Scope Drawer (stays tidy by default) -->
+      <div class="border-t border-[var(--rule-hairline)] bg-[var(--surface-subtle)]/70">
+        <button
+          type="button"
+          :aria-expanded="docScopeOpen"
+          class="flex w-full items-center justify-between px-3.5 py-2.5 text-[12px] text-[var(--ink-secondary)] transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)]"
+          @click="docScopeOpen = !docScopeOpen"
+        >
+          <span class="inline-flex items-center gap-2 font-medium">
+            <AppIcon name="database" :size="13" class="text-[var(--ink-tertiary)]" />
+            <span>检索文档范围</span>
           </span>
-          <button
-            v-if="selectedDocIds.length > 0"
-            type="button"
-            class="text-[10.5px] font-medium text-[var(--accent-primary)] hover:underline"
-            @click="selectedDocIds = []"
-          >
-            重置全部
-          </button>
-          <span v-else class="text-[10px] text-[var(--ink-tertiary)]">默认已入库</span>
-        </div>
+          <span class="inline-flex items-center gap-1.5 text-[11px]">
+            <span
+              :class="[
+                'font-mono-data rounded-full px-1.5 py-0.5 text-[10px]',
+                selectedDocIds.length > 0
+                  ? 'bg-[var(--accent-primary-soft)] font-medium text-[var(--accent-primary)]'
+                  : 'bg-[var(--surface-recessed)] text-[var(--ink-tertiary)]',
+              ]"
+            >
+              {{ selectedDocIds.length > 0 ? `已选 ${selectedDocIds.length}` : `全部 ${indexedDocs.length}` }}
+            </span>
+            <AppIcon
+              name="chevron-down"
+              :size="12"
+              :class="['transition-transform', docScopeOpen ? 'rotate-180' : '']"
+            />
+          </span>
+        </button>
 
-        <div class="space-y-1.5">
+        <div
+          v-if="docScopeOpen"
+          class="archival-scroll max-h-52 space-y-1.5 overflow-y-auto border-t border-[var(--rule-hairline)] bg-[var(--surface-panel)] p-2.5"
+        >
+          <div class="flex items-center justify-between px-1 text-[10.5px] text-[var(--ink-tertiary)]">
+            <span>勾选后仅在所选文档内检索</span>
+            <button
+              v-if="selectedDocIds.length > 0"
+              type="button"
+              class="font-medium text-[var(--accent-primary)] hover:underline"
+              @click="selectedDocIds = []"
+            >
+              重置
+            </button>
+          </div>
           <p
             v-if="indexedDocs.length === 0 && archivedDocs.length === 0"
             class="py-3 text-center text-[11px] text-[var(--ink-tertiary)]"
@@ -742,10 +971,10 @@ function hasMetaFilters(filters?: RetrievalFilters): boolean {
             v-for="d in indexedDocs"
             :key="d.id"
             :class="[
-              'flex cursor-pointer items-start gap-2 rounded-lg border px-2.5 py-2 text-[11px] transition-colors',
+              'flex cursor-pointer items-start gap-2 rounded-lg border px-2 py-1.5 text-[11px] transition-colors',
               selectedDocIds.includes(d.id)
                 ? 'border-[var(--accent-primary-border)] bg-[var(--accent-primary-soft)]/70'
-                : 'border-[var(--rule-hairline)] bg-[var(--surface-subtle)] hover:border-[var(--rule-strong)] hover:bg-[var(--surface-panel)]',
+                : 'border-[var(--rule-hairline)] bg-[var(--surface-subtle)] hover:border-[var(--rule-strong)]',
             ]"
           >
             <input
@@ -755,42 +984,28 @@ function hasMetaFilters(filters?: RetrievalFilters): boolean {
               @change="toggleDocScope(d.id)"
             />
             <span class="min-w-0 flex-1">
-              <span class="flex items-center gap-1">
-                <span class="min-w-0 flex-1 truncate font-medium text-[var(--ink-primary)]">
-                  {{ d.name }}
-                </span>
-                <span class="font-mono-data shrink-0 rounded bg-[var(--surface-recessed)] px-1 py-0 text-[9.5px] leading-tight text-[var(--ink-secondary)]">
-                  v{{ d.version }}
-                </span>
-              </span>
-              <span class="font-mono-data mt-0.5 block text-[10px] text-[var(--ink-tertiary)]">
-                {{ d.ext.toUpperCase() }} · {{ d.chunkCount }} 块 ·
-                {{ normalizeDocDepartment(d.department)
-                }}{{
-                  normalizeDocRoles(d.accessRoles).includes('all')
-                    ? ''
-                    : ` · ${normalizeDocRoles(d.accessRoles).join(',')}`
-                }}
+              <span :title="d.name" class="block truncate font-medium text-[var(--ink-primary)]">{{ d.name }}</span>
+              <span class="mt-0.5 block text-[11px] text-[var(--ink-tertiary)]">
+                {{ d.ext.toUpperCase() }} · {{ departmentLabel(d.department) }}
               </span>
             </span>
           </label>
 
           <div
             v-if="archivedDocs.length > 0"
-            class="mt-2.5 space-y-1.5 border-t border-[var(--rule-hairline)] pt-2"
+            class="mt-2 space-y-1 border-t border-[var(--rule-hairline)] pt-2"
           >
-            <div class="flex items-center justify-between text-[10px] text-[var(--ink-tertiary)]">
-              <span>已归档版本（勾选可显式检索）</span>
-              <span class="font-mono-data">{{ archivedDocs.length }}</span>
-            </div>
+            <span class="block px-1 text-[10px] text-[var(--ink-tertiary)]">
+              已归档版本（{{ archivedDocs.length }}）
+            </span>
             <label
               v-for="d in archivedDocs"
               :key="d.id"
               :class="[
-                'flex cursor-pointer items-start gap-2 rounded-lg border px-2.5 py-2 text-[11px] transition-colors',
+                'flex cursor-pointer items-start gap-2 rounded-lg border px-2 py-1.5 text-[11px] opacity-80 transition-colors hover:opacity-100',
                 selectedDocIds.includes(d.id)
                   ? 'border-[var(--accent-primary-border)] bg-[var(--accent-primary-soft)]/70'
-                  : 'border-[var(--rule-hairline)] bg-[var(--surface-subtle)]/70 opacity-80 hover:border-[var(--rule-strong)] hover:opacity-100',
+                  : 'border-[var(--rule-hairline)] bg-[var(--surface-subtle)]',
               ]"
             >
               <input
@@ -800,25 +1015,8 @@ function hasMetaFilters(filters?: RetrievalFilters): boolean {
                 @change="toggleDocScope(d.id)"
               />
               <span class="min-w-0 flex-1">
-                <span class="flex items-center gap-1">
-                  <span class="min-w-0 flex-1 truncate font-medium text-[var(--ink-secondary)]">
-                    {{ d.name }}
-                  </span>
-                  <span class="font-mono-data shrink-0 rounded bg-[var(--surface-recessed)] px-1 py-0 text-[9.5px] leading-tight text-[var(--ink-secondary)]">
-                    v{{ d.version }}
-                  </span>
-                  <span class="shrink-0 rounded bg-[var(--surface-recessed)] px-1 py-0 text-[9.5px] leading-tight text-[var(--ink-tertiary)]">
-                    {{ DOCUMENT_STATUS_META.archived.label }}
-                  </span>
-                </span>
-                <span class="font-mono-data mt-0.5 block text-[10px] text-[var(--ink-tertiary)]">
-                  {{ d.ext.toUpperCase() }} · {{ d.chunkCount }} 块 ·
-                  {{ normalizeDocDepartment(d.department)
-                  }}{{
-                    normalizeDocRoles(d.accessRoles).includes('all')
-                      ? ''
-                      : ` · ${normalizeDocRoles(d.accessRoles).join(',')}`
-                  }}
+                <span class="block truncate font-medium text-[var(--ink-secondary)]">
+                  {{ d.name }}（{{ DOCUMENT_STATUS_META.archived.label }}）
                 </span>
               </span>
             </label>
@@ -826,90 +1024,31 @@ function hasMetaFilters(filters?: RetrievalFilters): boolean {
         </div>
       </div>
 
-      <!-- Switches & Glossary button -->
-      <div class="space-y-2.5 bg-[var(--surface-subtle)] p-3 text-[11.5px]">
-        <div>
-          <span class="mb-1.5 block text-[11px] font-semibold text-[var(--ink-secondary)]">
-            问答检索模式
-          </span>
-          <div class="grid grid-cols-2 gap-1 rounded-lg border border-[var(--rule-hairline)] bg-[var(--surface-recessed)] p-0.5">
-            <button
-              type="button"
-              :disabled="streaming"
-              :aria-pressed="chatMode === 'basic'"
-              :class="[
-                'rounded-md px-2 py-1 text-[11px] font-medium transition-all',
-                chatMode === 'basic'
-                  ? 'bg-[var(--surface-panel)] text-[var(--ink-primary)] shadow-xs'
-                  : 'text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]',
-              ]"
-              @click="chatMode = 'basic'"
-            >
-              基础检索
-            </button>
-            <button
-              type="button"
-              :disabled="streaming"
-              :aria-pressed="chatMode === 'deep'"
-              :class="[
-                'inline-flex items-center justify-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium transition-all',
-                chatMode === 'deep'
-                  ? 'bg-[var(--accent-primary)] text-white shadow-xs'
-                  : 'text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]',
-              ]"
-              @click="selectDeepMode"
-            >
-              <AppIcon name="sparkles" :size="11" />
-              深度思考
-            </button>
-          </div>
-          <p v-if="chatMode === 'deep'" class="mt-1.5 text-[10px] leading-snug text-[var(--ink-tertiary)]">
-            Agentic 规划 → 预检索 → 槽位调研 → 草稿 → SCA → 条件改写 → 核验回答
-          </p>
-        </div>
-
-        <div class="space-y-1.5 pt-0.5">
-          <label
-            :class="[
-              'flex items-center justify-between',
-              chatMode === 'deep' ? 'cursor-not-allowed opacity-50' : 'cursor-pointer',
-            ]"
-            :title="chatMode === 'deep' ? '深度思考模式不可与 fastMode 同时启用' : undefined"
-          >
-            <span class="text-[var(--ink-secondary)]">快速模式（fastMode）</span>
-            <input
-              type="checkbox"
-              :checked="chatMode === 'deep' ? false : fastMode"
-              :disabled="chatMode === 'deep'"
-              class="h-3.5 w-3.5 accent-[var(--accent-primary)]"
-              @change="fastMode = ($event.target as HTMLInputElement).checked"
-            />
-          </label>
-          <label class="flex cursor-pointer items-center justify-between">
-            <span class="text-[var(--ink-secondary)]">G4 语义核验（Semantic）</span>
-            <input
-              v-model="enableSemanticVerify"
-              type="checkbox"
-              class="h-3.5 w-3.5 accent-[var(--accent-primary)]"
-            />
-          </label>
-        </div>
-
+      <!-- Quiet bottom utilities: Glossary & Retrieval Debug -->
+      <div class="grid grid-cols-2 gap-1.5 border-t border-[var(--rule-hairline)] bg-[var(--surface-subtle)] p-2.5 text-[11.5px]">
         <button
           type="button"
-          class="flex w-full items-center justify-center gap-1.5 rounded-lg border border-[var(--rule-hairline)] bg-[var(--surface-panel)] py-1.5 text-[12px] font-medium text-[var(--ink-primary)] shadow-2xs transition-colors hover:border-[var(--accent-primary-border)] hover:bg-[var(--accent-primary-soft)]/50 hover:text-[var(--accent-primary)]"
+          class="inline-flex items-center justify-center gap-1.5 rounded-lg border border-[var(--rule-hairline)] bg-[var(--surface-panel)] py-1.5 font-medium text-[var(--ink-secondary)] transition-colors hover:border-[var(--accent-primary-border)] hover:text-[var(--accent-primary)]"
           @click="glossaryOpen = true"
         >
           <AppIcon name="book" :size="13" />
           领域术语库
         </button>
+        <button
+          type="button"
+          class="inline-flex items-center justify-center gap-1.5 rounded-lg border border-[var(--rule-hairline)] bg-[var(--surface-panel)] py-1.5 font-medium text-[var(--ink-secondary)] transition-colors hover:border-[var(--accent-primary-border)] hover:text-[var(--accent-primary)]"
+          @click="openDebugDrawer"
+        >
+          <AppIcon name="search" :size="13" />
+          检索调试
+        </button>
       </div>
     </aside>
 
-    <!-- Center column: Multi-turn SSE conversation -->
-    <section class="flex min-h-0 min-w-0 flex-1 flex-col">
-      <!-- Sub-header -->
-      <div class="flex items-center justify-between gap-2 border-b border-[var(--rule-hairline)] bg-[var(--surface-panel)] px-3.5 py-2">
+    <!-- Center Column: Spacious Onyx-Style Multi-turn Conversation -->
+    <section class="flex min-h-0 min-w-0 flex-1 flex-col bg-[var(--surface-canvas)]">
+      <!-- Slim quiet sub-header -->
+      <div class="flex items-center justify-between gap-2 border-b border-[var(--rule-hairline)] bg-[var(--surface-panel)]/90 px-3.5 py-2 backdrop-blur-xs">
         <div class="flex min-w-0 items-center gap-2">
           <button
             type="button"
@@ -917,152 +1056,73 @@ function hasMetaFilters(filters?: RetrievalFilters): boolean {
             :class="[
               'rounded-lg border p-1.5 transition-colors',
               leftOpen
-                ? 'border-[var(--accent-primary-border)] bg-[var(--accent-primary-soft)] text-[var(--accent-primary)]'
-                : 'border-[var(--rule-hairline)] bg-[var(--surface-subtle)] text-[var(--ink-secondary)] hover:border-[var(--rule-strong)] hover:text-[var(--ink-primary)]',
+                ? 'border-[var(--rule-hairline)] bg-[var(--surface-subtle)] text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]'
+                : 'border-[var(--accent-primary-border)] bg-[var(--accent-primary-soft)] text-[var(--accent-primary)]',
             ]"
             @click="leftOpen = !leftOpen"
           >
             <AppIcon name="panel-left" :size="14" />
           </button>
-          <div class="min-w-0">
-            <h1 class="font-editorial truncate text-[14.5px] font-semibold text-[var(--ink-primary)]">
-              {{ activeSession?.title || '溯源问答工作区' }}
-            </h1>
+
+          <h1 class="font-editorial truncate text-[14px] font-semibold text-[var(--ink-primary)]">
+            {{ activeSession?.title || '企业知识问答' }}
+          </h1>
+
+          <!-- Show active non-default filter chips inline only when customized -->
+          <div class="hidden flex-wrap items-center gap-1.5 md:flex">
+            <button
+              v-if="selectedDocIds.length > 0"
+              type="button"
+              class="inline-flex items-center gap-1 rounded-full bg-[var(--accent-primary-soft)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--accent-primary)]"
+              @click="selectedDocIds = []"
+            >
+              限定 {{ selectedDocIds.length }} 份文档
+              <AppIcon name="close" :size="10" />
+            </button>
+            <button
+              v-if="accessRole !== 'admin'"
+              type="button"
+              class="font-mono-data inline-flex items-center gap-1 rounded-full bg-[var(--accent-primary-soft)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--accent-primary)]"
+              @click="accessRole = 'admin'"
+            >
+              角色 {{ roleLabel(accessRole) }}
+              <AppIcon name="close" :size="10" />
+            </button>
+            <button
+              v-if="departmentFilter !== 'all'"
+              type="button"
+              class="font-mono-data inline-flex items-center gap-1 rounded-full bg-[var(--status-reference-bg)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--status-reference)]"
+              @click="departmentFilter = 'all'"
+            >
+              部门 {{ departmentLabel(departmentFilter) }}
+              <AppIcon name="close" :size="10" />
+            </button>
+            <button
+              v-if="effectiveHeadingPath.length > 0"
+              type="button"
+              class="font-mono-data inline-flex items-center gap-1 rounded-full bg-[var(--surface-recessed)] px-2 py-0.5 text-[10.5px] text-[var(--ink-secondary)]"
+              @click="clearHeadingFilters"
+            >
+              章节 {{ effectiveHeadingPath.join('/') }}
+              <AppIcon name="close" :size="10" />
+            </button>
           </div>
-          <ArchivalBadge v-if="selectedDocIds.length > 0" tone="accent" mono class="shrink-0">
-            限定 {{ selectedDocIds.length }} 份文档
-          </ArchivalBadge>
         </div>
 
         <button
           type="button"
           aria-label="切换右侧溯源与调试栏"
           :class="[
-            'inline-flex shrink-0 items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-[11.5px] font-medium transition-colors',
+            'inline-flex shrink-0 items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-[12px] font-medium transition-colors',
             rightOpen
               ? 'border-[var(--accent-primary-border)] bg-[var(--accent-primary-soft)] text-[var(--accent-primary)]'
-              : 'border-[var(--rule-hairline)] bg-[var(--surface-subtle)] text-[var(--ink-secondary)] hover:border-[var(--rule-strong)] hover:text-[var(--ink-primary)]',
+              : 'border-[var(--rule-hairline)] bg-[var(--surface-panel)] text-[var(--ink-secondary)] hover:border-[var(--rule-strong)] hover:text-[var(--ink-primary)]',
           ]"
           @click="rightOpen = !rightOpen"
         >
           <AppIcon name="panel-right" :size="14" />
-          <span class="hidden sm:inline">{{ rightOpen ? '收起右栏' : '展开溯源/调试' }}</span>
+          <span class="hidden sm:inline">{{ rightOpen ? '收起对照' : '原文与调试' }}</span>
         </button>
-      </div>
-
-      <!-- Pre-retrieval ACL / Department / HeadingPath / Cache filter bar -->
-      <div class="flex flex-wrap items-center gap-x-3 gap-y-2 border-b border-[var(--rule-hairline)] bg-[var(--surface-subtle)] px-3.5 py-2 text-[11.5px]">
-        <!-- Current role selector -->
-        <div class="flex items-center gap-1.5">
-          <span class="inline-flex items-center gap-1 font-medium text-[var(--ink-secondary)]">
-            <AppIcon
-              name="shield"
-              :size="12"
-              :class="accessRole !== 'admin' ? 'text-[var(--accent-primary)]' : 'text-[var(--ink-tertiary)]'"
-            />
-            角色
-          </span>
-          <div class="inline-flex rounded-lg border border-[var(--rule-hairline)] bg-[var(--surface-recessed)]/75 p-0.5">
-            <button
-              v-for="opt in QUERY_ROLE_OPTIONS"
-              :key="opt.value"
-              type="button"
-              :aria-pressed="accessRole === opt.value"
-              :title="opt.label"
-              :class="[
-                'font-mono-data rounded-md px-2 py-0.5 text-[11px] transition-all',
-                accessRole === opt.value
-                  ? opt.value === 'admin'
-                    ? 'bg-[var(--surface-panel)] font-semibold text-[var(--ink-primary)] shadow-2xs'
-                    : 'bg-[var(--accent-primary)] font-semibold text-white shadow-2xs'
-                  : 'text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]',
-              ]"
-              @click="accessRole = opt.value"
-            >
-              {{ opt.shortLabel }}
-            </button>
-          </div>
-        </div>
-
-        <!-- Department filter -->
-        <div class="flex items-center gap-1.5">
-          <label for="chat-department-filter" class="font-medium text-[var(--ink-secondary)]">
-            部门
-          </label>
-          <select
-            id="chat-department-filter"
-            v-model="departmentFilter"
-            class="font-mono-data rounded-lg border border-[var(--rule-hairline)] bg-[var(--surface-panel)] px-2 py-1 text-[11px] text-[var(--ink-primary)] focus:border-[var(--accent-primary)] focus:outline-none"
-          >
-            <option value="all">全部（all）</option>
-            <option v-for="dept in DEPARTMENT_OPTIONS" :key="dept.value" :value="dept.value">
-              {{ dept.label }}
-            </option>
-          </select>
-        </div>
-
-        <!-- HeadingPath keyword filter -->
-        <div class="flex min-w-[200px] flex-1 flex-wrap items-center gap-1.5">
-          <label for="chat-heading-filter" class="shrink-0 font-medium text-[var(--ink-secondary)]">
-            章节
-          </label>
-          <div class="flex min-w-[160px] flex-1 flex-wrap items-center gap-1 rounded-lg border border-[var(--rule-hairline)] bg-[var(--surface-panel)] px-2 py-0.5 focus-within:border-[var(--accent-primary)] focus-within:ring-2 focus-within:ring-[var(--accent-primary)]/12">
-            <span
-              v-for="kw in headingKeywords"
-              :key="kw"
-              class="font-mono-data inline-flex items-center gap-1 rounded-full border border-[var(--accent-primary-border)] bg-[var(--accent-primary-soft)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--accent-primary)]"
-            >
-              <span>§{{ kw }}</span>
-              <button
-                type="button"
-                :aria-label="`移除章节过滤 ${kw}`"
-                class="hover:text-[var(--ink-primary)]"
-                @click="removeHeadingKeyword(kw)"
-              >
-                <AppIcon name="close" :size="10" />
-              </button>
-            </span>
-            <input
-              id="chat-heading-filter"
-              :value="headingInput"
-              type="text"
-              :placeholder="
-                headingKeywords.length > 0
-                  ? '继续添加章节关键词…'
-                  : 'headingPath 关键词（回车或逗号分隔）'
-              "
-              class="min-w-[120px] flex-1 bg-transparent py-0.5 text-[11px] text-[var(--ink-primary)] placeholder:text-[var(--ink-tertiary)] focus:outline-none"
-              @input="handleHeadingInputChange"
-              @keydown="handleHeadingKeyDown"
-              @blur="headingInput.trim() && commitHeadingInput()"
-            />
-            <button
-              v-if="headingKeywords.length > 0 || headingInput"
-              type="button"
-              class="shrink-0 text-[10.5px] text-[var(--ink-tertiary)] hover:text-[var(--status-danger)]"
-              @click="clearHeadingFilters"
-            >
-              清除
-            </button>
-          </div>
-        </div>
-
-        <!-- Bypass cache toggle -->
-        <label
-          :class="[
-            'flex shrink-0 cursor-pointer items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] transition-colors',
-            bypassCache
-              ? 'border-[var(--status-warn-border)] bg-[var(--status-warn-bg)] font-medium text-[var(--status-warn)]'
-              : 'border-[var(--rule-hairline)] bg-[var(--surface-panel)] text-[var(--ink-secondary)] hover:border-[var(--rule-strong)]',
-          ]"
-        >
-          <input
-            v-model="bypassCache"
-            type="checkbox"
-            class="h-3.5 w-3.5 accent-[var(--accent-primary)]"
-          />
-          <span>跳过缓存</span>
-        </label>
       </div>
 
       <div
@@ -1077,262 +1137,317 @@ function hasMetaFilters(filters?: RetrievalFilters): boolean {
       </div>
 
       <!-- Messages scroll area -->
-      <div class="archival-scroll min-h-0 flex-1 overflow-y-auto px-4 py-5 lg:px-6">
+      <div class="archival-scroll min-h-0 flex-1 overflow-y-auto px-4 py-6 lg:px-8">
+        <!-- Empty state (Onyx + Azure RAG clean guided starter prompts) -->
         <div
           v-if="messages.length === 0"
-          class="kb-hero-wash mx-auto flex min-h-full max-w-2xl flex-col justify-center rounded-2xl border border-[var(--rule-hairline)]/70 bg-[var(--surface-panel)]/85 px-6 py-10 shadow-[var(--shadow-card)] sm:px-8"
+          class="mx-auto flex min-h-full max-w-2xl flex-col justify-center py-6"
         >
-          <div class="flex items-center gap-3">
-            <span class="flex h-10 w-10 items-center justify-center rounded-xl bg-gradient-to-br from-[#4f46e5] to-[#6d28d9] text-white shadow-[0_4px_12px_rgba(79,70,229,0.28)]">
-              <AppIcon name="archive" :size="18" />
+          <div class="text-center">
+            <span class="mx-auto inline-flex h-12 w-12 items-center justify-center rounded-2xl bg-[var(--accent-primary-soft)] text-[var(--accent-primary)]">
+              <AppIcon name="archive" :size="22" />
             </span>
-            <div>
-              <h2 class="font-editorial text-xl font-semibold text-[var(--ink-primary)]">
-                开始可验证的文档溯源提问
-              </h2>
-              <p class="font-mono-data text-[11px] text-[var(--ink-tertiary)]">
-                意图路由 · 术语改写 · ES + Milvus 双路召回 · G1–G4 幻觉核验
-              </p>
-            </div>
-          </div>
-          <p class="mt-3.5 text-[13px] leading-relaxed text-[var(--ink-secondary)]">
-            每次回答均附带可核验的证据来源与闸门状态。点击回答中的编号引用（如 [1]）即可在右侧原 PDF 中自动翻页并高亮精确坐标区域。
-          </p>
-
-          <div class="mt-6">
-            <p class="mb-2.5 text-[11.5px] font-semibold text-[var(--ink-tertiary)]">
-              示例提问（点击立即发起检索）
+            <h2 class="font-editorial mt-4 text-2xl font-semibold tracking-tight text-[var(--ink-primary)]">
+              有什么想从文档里查的？
+            </h2>
+            <p class="mx-auto mt-2 max-w-lg text-[13.5px] leading-relaxed text-[var(--ink-secondary)]">
+              点击回答中的 <code class="font-mono-data rounded bg-[var(--surface-recessed)] px-1 py-0.5 text-[12px] text-[var(--accent-primary)]">[1]</code> 即可在右侧查看引用原文。
             </p>
-            <div class="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
-              <button
-                v-for="prompt in DEMO_PROMPTS"
-                :key="prompt"
-                type="button"
-                class="group flex items-start justify-between gap-2 rounded-xl border border-[var(--rule-hairline)] bg-[var(--surface-panel)] px-3.5 py-3 text-left text-[12.5px] font-medium text-[var(--ink-primary)] shadow-2xs transition-all hover:border-[var(--accent-primary-border)] hover:bg-[var(--accent-primary-soft)]/50 hover:text-[var(--accent-primary)]"
-                @click="handleSend(prompt)"
-              >
-                <span class="leading-snug">{{ prompt }}</span>
+          </div>
+
+          <div class="mt-8 grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <button
+              v-for="item in demoPrompts"
+              :key="item.question"
+              type="button"
+              class="group flex flex-col justify-between rounded-2xl border border-[var(--rule-hairline)] bg-[var(--surface-panel)] p-4 text-left shadow-[var(--shadow-card)] transition-all hover:-translate-y-0.5 hover:border-[var(--accent-primary-border)]"
+              @click="handleSend(item.question)"
+            >
+              <span class="text-[13.5px] font-medium leading-snug text-[var(--ink-primary)] group-hover:text-[var(--accent-primary)]">
+                {{ item.question }}
+              </span>
+              <span class="mt-3 flex items-center justify-between text-[11px] text-[var(--ink-tertiary)]">
+                <span>{{ item.hint }}</span>
                 <AppIcon
                   name="arrow-right"
-                  :size="14"
-                  class="mt-0.5 shrink-0 text-[var(--ink-tertiary)] transition-transform group-hover:translate-x-0.5 group-hover:text-[var(--accent-primary)]"
+                  :size="13"
+                  class="transition-transform group-hover:translate-x-0.5 group-hover:text-[var(--accent-primary)]"
                 />
-              </button>
-            </div>
+              </span>
+            </button>
           </div>
         </div>
 
-        <div v-else class="mx-auto max-w-3xl space-y-5">
+        <!-- Conversation Thread -->
+        <div v-else class="mx-auto max-w-3xl space-y-6">
           <template v-for="msg in messages" :key="msg.id">
+            <!-- User Bubble -->
             <div v-if="msg.role === 'user'" class="flex justify-end">
-              <div class="max-w-[82%] rounded-2xl rounded-tr-sm bg-[var(--accent-primary)] px-4 py-2.5 text-[13.5px] leading-relaxed text-white shadow-[0_2px_8px_rgba(79,70,229,0.22)]">
+              <div class="max-w-[82%] wrap-anywhere whitespace-pre-wrap rounded-2xl rounded-tr-sm bg-[var(--bubble-user)] px-4 py-2.5 text-[14px] leading-relaxed text-[var(--bubble-ink)]">
                 {{ msg.text }}
               </div>
             </div>
 
+            <div
+              v-else-if="msg.error && !msg.text && !hasEngineeringTrace(msg) && !msg.citations?.length"
+              role="alert"
+              class="flex items-center gap-2 rounded-xl border border-[var(--status-danger-border)] bg-[var(--status-danger-bg)] px-4 py-3 text-[13px] text-[var(--status-danger)]"
+            >
+              <AppIcon name="alert" :size="15" />
+              {{ msg.error }}
+            </div>
+
+            <!-- Assistant Turn -->
             <article
               v-else
-              class="rounded-2xl border border-[var(--rule-hairline)] bg-[var(--surface-panel)] p-4 shadow-[var(--shadow-card)] sm:p-5"
+              class="rounded-2xl border border-[var(--rule-hairline)] bg-[var(--surface-panel)] p-5 shadow-[var(--shadow-card)]"
             >
-              <!-- Agentic RAG stage progress timeline (deep mode) -->
-              <div
-                v-if="msg.stages && msg.stages.length > 0"
-                class="mb-3.5 rounded-xl border border-[var(--accent-primary-border)]/70 bg-[var(--accent-primary-soft)]/35 px-3.5 py-2.5 text-[11px]"
-              >
-                <div class="mb-2 flex items-center justify-between gap-2">
-                  <span class="inline-flex items-center gap-1.5 font-semibold text-[var(--accent-primary)]">
-                    <AppIcon name="sparkles" :size="12" />
-                    Agentic 深度查证轨迹
-                  </span>
-                  <span class="font-mono-data text-[10px] text-[var(--ink-tertiary)]">
-                    共 {{ msg.stages.length }} 步{{
-                      msg.stages[msg.stages.length - 1]?.terminationReason
-                        ? ` · ${msg.stages[msg.stages.length - 1].terminationReason}`
-                        : ''
-                    }}
-                  </span>
-                </div>
-                <div class="flex flex-wrap items-center gap-1.5">
-                  <ArchivalBadge
-                    v-for="(st, sIdx) in msg.stages"
-                    :key="`${msg.id}-st-${sIdx}`"
-                    :tone="
-                      st.degraded
-                        ? 'warn'
-                        : st.stage === 'answer'
-                          ? 'success'
-                          : st.stage === 'rewrite'
-                            ? 'accent'
-                            : 'info'
-                    "
-                    mono
-                    :title="st.message"
-                  >
-                    {{ AGENTIC_STAGE_LABEL[st.stage] ?? st.stage
-                    }}{{ st.round > 0 ? ` R${st.round}` : ''
-                    }}{{
-                      (st.totalSlots ?? 0) > 0
-                        ? ` (${st.coveredSlots ?? 0}/${st.totalSlots}槽 · ${st.evidenceCount ?? 0}证)`
-                        : ''
-                    }}
-                  </ArchivalBadge>
-                </div>
-                <p
-                  v-if="msg.stages[msg.stages.length - 1]?.message"
-                  class="mt-1.5 text-[10.5px] text-[var(--ink-secondary)]"
-                >
-                  {{ msg.stages[msg.stages.length - 1].message }}
-                </p>
-              </div>
-
-              <!-- Meta strip -->
-              <div
-                v-if="msg.meta"
-                class="mb-3 space-y-1.5 border-b border-[var(--rule-hairline)] pb-3 text-[11px]"
-              >
-                <div class="flex flex-wrap items-center gap-1.5">
-                  <ArchivalBadge tone="info" mono>{{ msg.meta.route.intent }}</ArchivalBadge>
-                  <ArchivalBadge tone="neutral" mono>{{ msg.meta.route.complexity }}</ArchivalBadge>
-                  <ArchivalBadge v-if="msg.meta.cacheHit || msg.retrieval?.cacheHit" tone="success" mono>
-                    <AppIcon name="zap" :size="11" />
-                    缓存命中
-                  </ArchivalBadge>
-                  <ArchivalBadge v-if="msg.meta.hydeDoc" tone="accent" mono>
-                    HyDE{{
-                      msg.retrieval?.hydeCount !== undefined ? ` ${msg.retrieval.hydeCount}` : ''
-                    }}
-                  </ArchivalBadge>
-                  <ArchivalBadge v-if="msg.meta.hydeRollback" tone="warn" mono>
-                    HyDE 回退
-                  </ArchivalBadge>
-                  <ArchivalBadge
-                    v-if="msg.retrieval"
-                    :tone="
-                      msg.retrieval.evidenceLevel === 'normal'
-                        ? 'success'
-                        : msg.retrieval.evidenceLevel === 'weak'
-                          ? 'warn'
-                          : 'danger'
-                    "
-                    mono
-                  >
-                    证据:{{ msg.retrieval.evidenceLevel }} · BM25 {{ msg.retrieval.bm25Count }} /
-                    Vec {{ msg.retrieval.vectorCount
-                    }}{{
-                      msg.retrieval.hydeCount !== undefined &&
-                      (msg.retrieval.hydeCount > 0 || Boolean(msg.meta.hydeDoc))
-                        ? ` / HyDE ${msg.retrieval.hydeCount}`
-                        : ''
-                    }}
-                  </ArchivalBadge>
-                  <ArchivalBadge v-if="msg.retrieval?.relaxPass" tone="warn" mono>
-                    放宽重试
-                  </ArchivalBadge>
-                </div>
-
+              <!-- Single-Line Collapsible Trace Pill (Clean by default, full engineering details on click) -->
+              <div v-if="msg.streaming || hasEngineeringTrace(msg)" class="mb-3.5">
                 <div
-                  v-if="hasMetaFilters(msg.meta.appliedFilters)"
-                  class="flex flex-wrap items-center gap-1.5"
+                  v-if="msg.streaming"
+                  class="inline-flex items-center gap-2 rounded-full border border-[var(--accent-primary-border)] bg-[var(--accent-primary-soft)]/70 px-3 py-1 text-[11.5px] font-medium text-[var(--accent-primary)]"
                 >
-                  <span class="text-[var(--ink-tertiary)]">前置过滤：</span>
-                  <ArchivalBadge v-if="msg.meta.appliedFilters?.accessRole" tone="accent" mono>
-                    角色:{{
-                      ROLE_SHORT_LABEL[msg.meta.appliedFilters.accessRole] ??
-                      msg.meta.appliedFilters.accessRole
-                    }}({{ msg.meta.appliedFilters.accessRole }})
-                  </ArchivalBadge>
-                  <ArchivalBadge v-if="msg.meta.appliedFilters?.department" tone="info" mono>
-                    部门:{{
-                      DEPARTMENT_SHORT_LABEL[msg.meta.appliedFilters.department] ??
-                      msg.meta.appliedFilters.department
-                    }}({{ msg.meta.appliedFilters.department }})
-                  </ArchivalBadge>
-                  <ArchivalBadge v-if="msg.meta.appliedFilters?.headingPath?.length" tone="neutral" mono>
-                    章节:{{ msg.meta.appliedFilters.headingPath.join(' / ') }}
-                  </ArchivalBadge>
+                  <span class="h-2 w-2 animate-pulse rounded-full bg-[var(--accent-primary)]" />
+                  <span>{{ streamingStageLabel(msg) }}</span>
                 </div>
 
-                <p v-if="msg.meta.resolvedQuery" class="text-[var(--ink-secondary)]">
-                  <span class="text-[var(--ink-tertiary)]">指代消解：</span>
-                  {{ msg.meta.resolvedQuery }}
-                </p>
-
-                <div v-if="msg.meta.termHits.length > 0" class="flex flex-wrap items-center gap-2">
-                  <span class="text-[var(--ink-tertiary)]">术语命中：</span>
+                <button
+                  v-else-if="hasEngineeringTrace(msg)"
+                  type="button"
+                  :aria-expanded="isTraceExpanded(msg.id)"
+                  class="inline-flex items-center gap-2 rounded-full border border-[var(--rule-hairline)] bg-[var(--surface-subtle)] px-3 py-1 text-[11.5px] text-[var(--ink-secondary)] transition-colors hover:border-[var(--rule-strong)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)]"
+                  @click="toggleTrace(msg.id)"
+                >
                   <span
-                    v-for="(th, i) in msg.meta.termHits"
-                    :key="`${th.term}-${i}`"
-                    :title="`${th.term}：${th.definition}`"
-                    class="cursor-help border-b border-dashed border-[var(--accent-primary)] text-[var(--ink-primary)]"
-                  >
-                    {{ th.surface }}（{{ th.term }}）
+                    :class="[
+                      'h-2 w-2 rounded-full',
+                      traceStatusTone(msg) === 'success'
+                        ? 'bg-[var(--status-verified)]'
+                        : traceStatusTone(msg) === 'accent'
+                          ? 'bg-[var(--accent-primary)]'
+                          : traceStatusTone(msg) === 'warn'
+                            ? 'bg-[var(--status-warn)]'
+                            : 'bg-[var(--status-danger)]',
+                    ]"
+                  />
+                  <span class="font-medium">{{ traceSummaryLabel(msg) }}</span>
+                  <span class="text-[11px] text-[var(--ink-tertiary)]">
+                    {{ isTraceExpanded(msg.id) ? '收起详情' : '查证详情' }}
                   </span>
-                </div>
-              </div>
+                  <AppIcon
+                    name="chevron-down"
+                    :size="12"
+                    :class="['transition-transform', isTraceExpanded(msg.id) ? 'rotate-180' : '']"
+                  />
+                </button>
 
-              <!-- Verification G1-G4 bar -->
-              <div v-if="msg.verification" class="mb-3 space-y-1.5">
-                <div class="flex flex-wrap items-center gap-1.5">
-                  <span class="text-[11px] font-semibold text-[var(--ink-secondary)]">核验闸门</span>
-                  <GateBadge label="G1检索" :result="msg.verification.gates.g1Retrieval" />
-                  <GateBadge label="G2引用" :result="msg.verification.gates.g2Citation" />
-                  <GateBadge label="G3字面" :result="msg.verification.gates.g3StringMatch" />
-                  <GateBadge label="G4语义" :result="msg.verification.gates.g4Semantic" />
-                  <ArchivalBadge
-                    :tone="
-                      msg.verification.degradeLevel === 'normal'
-                        ? 'success'
-                        : msg.verification.degradeLevel === 'refused'
-                          ? 'danger'
-                          : 'warn'
-                    "
-                    mono
-                  >
-                    {{ msg.verification.degradeLevel }}
-                  </ArchivalBadge>
-                </div>
-
+                <!-- Expanded Engineering Details Drawer (100% of original diagnostics preserved!) -->
                 <div
-                  v-if="msg.verification.notice"
-                  class="flex items-start gap-2 rounded-lg border border-[var(--status-warn-border)] bg-[var(--status-warn-bg)] px-3 py-2 text-[12px] text-[var(--status-warn)]"
+                  v-if="!msg.streaming && isTraceExpanded(msg.id)"
+                  class="mt-2.5 space-y-3 rounded-xl border border-[var(--rule-hairline)] bg-[var(--surface-subtle)] p-3.5 text-[11.5px]"
                 >
-                  <AppIcon name="alert" :size="14" class="mt-0.5 shrink-0" />
-                  <span>{{ msg.verification.notice }}</span>
+                  <!-- Agentic stage timeline -->
+                  <div v-if="msg.stages && msg.stages.length > 0">
+                    <div class="mb-1.5 flex items-center justify-between gap-2">
+                      <span class="inline-flex items-center gap-1.5 font-semibold text-[var(--accent-primary)]">
+                        <AppIcon name="sparkles" :size="12" />
+                        Agentic 深度查证轨迹
+                      </span>
+                      <span class="font-mono-data text-[10.5px] text-[var(--ink-tertiary)]">
+                        共 {{ msg.stages.length }} 步{{
+                          msg.stages[msg.stages.length - 1]?.terminationReason
+                            ? ` · ${msg.stages[msg.stages.length - 1].terminationReason}`
+                            : ''
+                        }}
+                      </span>
+                    </div>
+                    <div class="flex flex-wrap items-center gap-1.5">
+                      <ArchivalBadge
+                        v-for="(st, sIdx) in msg.stages"
+                        :key="`${msg.id}-st-${sIdx}`"
+                        :tone="
+                          st.degraded
+                            ? 'warn'
+                            : st.stage === 'answer'
+                              ? 'success'
+                              : st.stage === 'rewrite'
+                                ? 'accent'
+                                : 'info'
+                        "
+                        mono
+                        :title="st.message"
+                      >
+                        {{ AGENTIC_STAGE_LABEL[st.stage] ?? st.stage
+                        }}{{ st.round > 0 ? ` R${st.round}` : ''
+                        }}{{
+                          (st.totalSlots ?? 0) > 0
+                            ? ` (${st.coveredSlots ?? 0}/${st.totalSlots}槽 · ${st.evidenceCount ?? 0}证)`
+                            : ''
+                        }}
+                      </ArchivalBadge>
+                    </div>
+                    <p
+                      v-if="msg.stages[msg.stages.length - 1]?.message"
+                      class="mt-1.5 text-[11px] text-[var(--ink-secondary)]"
+                    >
+                      {{ msg.stages[msg.stages.length - 1].message }}
+                    </p>
+                  </div>
+
+                  <!-- Route & Retrieval Meta -->
+                  <div v-if="msg.meta" class="space-y-1.5">
+                    <div class="flex flex-wrap items-center gap-1.5">
+                      <span class="font-semibold text-[var(--ink-secondary)]">检索路由</span>
+                      <ArchivalBadge tone="info" mono>{{ msg.meta.route.intent }}</ArchivalBadge>
+                      <ArchivalBadge tone="neutral" mono>{{ msg.meta.route.complexity }}</ArchivalBadge>
+                      <ArchivalBadge v-if="msg.meta.cacheHit || msg.retrieval?.cacheHit" tone="success" mono>
+                        <AppIcon name="zap" :size="11" />
+                        缓存命中
+                      </ArchivalBadge>
+                      <ArchivalBadge v-if="msg.meta.hydeDoc" tone="accent" mono>
+                        HyDE{{ msg.retrieval?.hydeCount !== undefined ? ` ${msg.retrieval.hydeCount}` : '' }}
+                      </ArchivalBadge>
+                      <ArchivalBadge v-if="msg.meta.hydeRollback" tone="warn" mono>
+                        HyDE 回退
+                      </ArchivalBadge>
+                      <ArchivalBadge
+                        v-if="msg.retrieval"
+                        :tone="
+                          msg.retrieval.evidenceLevel === 'normal'
+                            ? 'success'
+                            : msg.retrieval.evidenceLevel === 'weak'
+                              ? 'warn'
+                              : 'danger'
+                        "
+                        mono
+                      >
+                        证据:{{ msg.retrieval.evidenceLevel }} · BM25 {{ msg.retrieval.bm25Count }} /
+                        Vec {{ msg.retrieval.vectorCount
+                        }}{{
+                          msg.retrieval.hydeCount !== undefined &&
+                          (msg.retrieval.hydeCount > 0 || Boolean(msg.meta.hydeDoc))
+                            ? ` / HyDE ${msg.retrieval.hydeCount}`
+                            : ''
+                        }}
+                      </ArchivalBadge>
+                      <ArchivalBadge v-if="msg.retrieval?.relaxPass" tone="warn" mono>
+                        放宽重试
+                      </ArchivalBadge>
+                    </div>
+
+                    <div
+                      v-if="hasMetaFilters(msg.meta.appliedFilters)"
+                      class="flex flex-wrap items-center gap-1.5"
+                    >
+                      <span class="text-[var(--ink-tertiary)]">前置过滤：</span>
+                      <ArchivalBadge v-if="msg.meta.appliedFilters?.accessRole" tone="accent" mono>
+                        角色 {{ roleLabel(msg.meta.appliedFilters.accessRole) }}
+                      </ArchivalBadge>
+                      <ArchivalBadge v-if="msg.meta.appliedFilters?.department" tone="info" mono>
+                        部门 {{ departmentLabel(msg.meta.appliedFilters.department) }}
+                      </ArchivalBadge>
+                      <ArchivalBadge v-if="msg.meta.appliedFilters?.headingPath?.length" tone="neutral" mono>
+                        章节 {{ msg.meta.appliedFilters.headingPath.join(' / ') }}
+                      </ArchivalBadge>
+                    </div>
+
+                    <p v-if="msg.meta.resolvedQuery" class="text-[var(--ink-secondary)]">
+                      <span class="text-[var(--ink-tertiary)]">指代消解：</span>
+                      {{ msg.meta.resolvedQuery }}
+                    </p>
+
+                    <div v-if="msg.meta.termHits.length > 0" class="flex flex-wrap items-center gap-2">
+                      <span class="text-[var(--ink-tertiary)]">术语命中：</span>
+                      <span
+                        v-for="(th, i) in msg.meta.termHits"
+                        :key="`${th.term}-${i}`"
+                        :title="`${th.term}：${th.definition}`"
+                        class="cursor-help border-b border-dashed border-[var(--accent-primary)] text-[var(--ink-primary)]"
+                      >
+                        {{ th.surface }}（{{ th.term }}）
+                      </span>
+                    </div>
+                  </div>
+
+                  <!-- G1-G4 Verification Gates -->
+                  <div v-if="msg.verification" class="flex flex-wrap items-center gap-1.5">
+                    <span class="font-semibold text-[var(--ink-secondary)]">核验闸门</span>
+                    <GateBadge label="G1检索" :result="msg.verification.gates.g1Retrieval" />
+                    <GateBadge label="G2引用" :result="msg.verification.gates.g2Citation" />
+                    <GateBadge label="G3字面" :result="msg.verification.gates.g3StringMatch" />
+                    <GateBadge label="G4语义" :result="msg.verification.gates.g4Semantic" />
+                    <ArchivalBadge
+                      :tone="
+                        msg.verification.degradeLevel === 'normal'
+                          ? 'success'
+                          : msg.verification.degradeLevel === 'refused'
+                            ? 'danger'
+                            : 'warn'
+                      "
+                      mono
+                    >
+                      {{ msg.verification.degradeLevel }}
+                    </ArchivalBadge>
+                  </div>
+
+                  <!-- Timings -->
+                  <div
+                    v-if="msg.timingsMs"
+                    class="font-mono-data flex flex-wrap gap-x-3 gap-y-1 border-t border-[var(--rule-hairline)] pt-2 text-[10.5px] text-[var(--ink-tertiary)]"
+                  >
+                    <span>检索 {{ formatLatencyMs(msg.timingsMs.retrieve) }}</span>
+                    <span>生成 {{ formatLatencyMs(msg.timingsMs.generate) }}</span>
+                    <span>核验 {{ formatLatencyMs(msg.timingsMs.verify) }}</span>
+                    <span class="font-semibold text-[var(--ink-secondary)]">
+                      合计 {{ formatLatencyMs(msg.timingsMs.total) }}
+                    </span>
+                  </div>
                 </div>
               </div>
 
-              <!-- Answer prose with clickable [n] citations -->
-              <CitationText
-                v-if="msg.text"
-                :text="msg.text"
-                :citations="msg.citations"
-                :term-hits="msg.meta?.termHits"
-                :active-citation-index="pdfTarget?.citationIndex ?? null"
-                @select-citation="handleSelectCitation"
-              />
+              <!-- Important Refusal / Degradation Notice (always visible when triggered) -->
               <div
-                v-else-if="msg.streaming"
-                class="flex items-center gap-2 py-1 text-[12.5px] text-[var(--ink-tertiary)]"
+                v-if="msg.verification?.notice"
+                class="mb-3 flex items-start gap-2 rounded-xl border border-[var(--status-warn-border)] bg-[var(--status-warn-bg)] px-3.5 py-2.5 text-[12.5px] text-[var(--status-warn)]"
               >
-                <span class="h-2 w-2 animate-pulse rounded-full bg-[var(--accent-primary)]" />
-                <span class="font-mono-data">正在检索证据并流式生成回答…</span>
+                <AppIcon name="alert" :size="15" class="mt-0.5 shrink-0" />
+                <span>{{ msg.verification.notice }}</span>
+              </div>
+
+              <!-- Primary Answer Prose with clickable [n] citations -->
+              <div class="text-[14.5px] leading-[1.75] text-[var(--ink-primary)]">
+                <CitationText
+                  v-if="msg.text"
+                  :text="msg.text"
+                  :citations="msg.citations"
+                  :term-hits="msg.meta?.termHits"
+                  :active-citation-index="rightOpen ? (pdfTarget?.citationIndex ?? null) : null"
+                  @select-citation="handleSelectCitation"
+                />
+                <div
+                  v-else-if="msg.streaming"
+                  class="py-1 text-[13px] text-[var(--ink-tertiary)]"
+                >
+                  正在组织答案…
+                </div>
               </div>
 
               <div
                 v-if="msg.error"
-                class="mt-3 rounded-lg border border-[var(--status-danger-border)] bg-[var(--status-danger-bg)] px-3 py-2 text-[12px] text-[var(--status-danger)]"
+                class="mt-3 rounded-xl border border-[var(--status-danger-border)] bg-[var(--status-danger-bg)] px-3.5 py-2.5 text-[12.5px] text-[var(--status-danger)]"
               >
                 {{ msg.error }}
               </div>
 
-              <!-- Citation dossier cards -->
+              <!-- Clean Citation Sources (clicking opens right-hand kotaemon PDF split view) -->
               <div
                 v-if="msg.citations && msg.citations.length > 0"
                 class="mt-4 border-t border-[var(--rule-hairline)] pt-3.5"
               >
-                <p class="mb-2.5 flex items-center gap-1.5 text-[11.5px] font-semibold text-[var(--ink-secondary)]">
+                <p class="mb-2 flex items-center gap-1.5 text-[11.5px] font-medium text-[var(--ink-tertiary)]">
                   <AppIcon name="document" :size="12" class="text-[var(--accent-primary)]" />
-                  引用证据清单（点击在右侧定位 PDF 高亮）
+                  参考来源（点击在右侧对照原文高亮）
                 </p>
                 <div class="grid grid-cols-1 gap-2 sm:grid-cols-2">
                   <button
@@ -1341,62 +1456,46 @@ function hasMetaFilters(filters?: RetrievalFilters): boolean {
                     type="button"
                     :class="[
                       'group flex flex-col rounded-xl border p-3 text-left transition-all',
-                      pdfTarget?.docId === cit.docId && pdfTarget?.citationIndex === cit.index
+                      rightOpen && pdfTarget?.docId === cit.docId && pdfTarget?.citationIndex === cit.index
                         ? 'border-[var(--accent-primary)] bg-[var(--accent-primary-soft)]/55 ring-1 ring-[var(--accent-primary)]/20'
                         : 'border-[var(--rule-hairline)] bg-[var(--surface-subtle)] hover:border-[var(--accent-primary-border)] hover:bg-[var(--surface-panel)]',
                     ]"
                     @click="handleSelectCitation(cit)"
                   >
-                    <div class="flex w-full items-center justify-between gap-1.5">
+                    <div class="flex w-full items-center justify-between gap-2">
                       <span class="flex min-w-0 items-center gap-1.5">
                         <span
                           :class="[
                             'font-mono-data shrink-0 rounded-md px-1.5 py-0.5 text-[10px] font-semibold',
-                            pdfTarget?.docId === cit.docId && pdfTarget?.citationIndex === cit.index
+                            rightOpen && pdfTarget?.docId === cit.docId && pdfTarget?.citationIndex === cit.index
                               ? 'bg-[var(--accent-primary)] text-white'
                               : 'bg-[var(--ink-primary)] text-white',
                           ]"
                         >
                           [{{ cit.index }}]
                         </span>
-                        <span class="truncate text-[11.5px] font-semibold text-[var(--ink-primary)]">
+                        <span class="truncate text-[12px] font-semibold text-[var(--ink-primary)]">
                           {{ cit.docName }}
                         </span>
-                        <span
-                          v-if="cit.docVersion != null"
-                          class="font-mono-data shrink-0 rounded bg-[var(--surface-recessed)] px-1 py-0 text-[10px] leading-tight text-[var(--ink-secondary)]"
-                        >
-                          v{{ cit.docVersion }}
-                        </span>
                       </span>
-                      <ArchivalBadge
-                        :tone="
-                          cit.verification === 'verified'
-                            ? 'success'
-                            : cit.verification === 'reference'
-                              ? 'info'
-                              : 'danger'
-                        "
-                        mono
-                        class="shrink-0"
-                      >
-                        G3 {{ (cit.supportScore * 100).toFixed(0) }}%
-                      </ArchivalBadge>
-                    </div>
-                    <p class="mt-1.5 line-clamp-2 text-[11px] leading-snug text-[var(--ink-secondary)]">
-                      {{ cit.snippet }}
-                    </p>
-                    <div class="font-mono-data mt-2 flex w-full items-center justify-between text-[10px] text-[var(--ink-tertiary)]">
-                      <span>
+                      <span class="font-mono-data shrink-0 text-[10.5px] text-[var(--ink-tertiary)]">
                         {{
                           uniqueSortedPages(cit.positions).length > 0
-                            ? `第 ${uniqueSortedPages(cit.positions).join('/')} 页`
-                            : '无 PDF 坐标'
+                            ? `第 ${uniqueSortedPages(cit.positions).join('、')} 页`
+                            : '文本片段'
                         }}
                       </span>
+                    </div>
+                    <p class="mt-1.5 line-clamp-2 text-[11.5px] leading-snug text-[var(--ink-secondary)]">
+                      {{ cit.snippet }}
+                    </p>
+                    <div class="mt-2 flex w-full items-center justify-between text-[10.5px]">
+                      <span class="font-mono-data text-[var(--ink-tertiary)]">
+                        匹配度 {{ (cit.supportScore * 100).toFixed(0) }}%
+                      </span>
                       <span class="inline-flex items-center gap-1 font-medium text-[var(--accent-primary)]">
-                        <AppIcon name="target" :size="10" />
-                        溯源
+                        对照原文
+                        <AppIcon name="arrow-right" :size="10" />
                       </span>
                     </div>
                     <img
@@ -1409,17 +1508,23 @@ function hasMetaFilters(filters?: RetrievalFilters): boolean {
                 </div>
               </div>
 
-              <!-- Timings footnote -->
+              <!-- Contextual Follow-up Prompts on latest finished message -->
               <div
-                v-if="msg.timingsMs"
-                class="font-mono-data mt-3.5 flex flex-wrap gap-x-3 gap-y-1 border-t border-[var(--rule-hairline)] pt-2.5 text-[10px] text-[var(--ink-tertiary)]"
+                v-if="!msg.streaming && !msg.error && msg.id === lastAssistantId && followupSuggestions.length > 0"
+                class="mt-4 border-t border-[var(--rule-hairline)]/70 pt-3"
               >
-                <span>检索 {{ formatLatencyMs(msg.timingsMs.retrieve) }}</span>
-                <span>生成 {{ formatLatencyMs(msg.timingsMs.generate) }}</span>
-                <span>核验 {{ formatLatencyMs(msg.timingsMs.verify) }}</span>
-                <span class="font-semibold text-[var(--ink-secondary)]">
-                  合计 {{ formatLatencyMs(msg.timingsMs.total) }}
-                </span>
+                <p class="mb-2 text-[11px] font-medium text-[var(--ink-tertiary)]">继续追问</p>
+                <div class="flex flex-wrap gap-1.5">
+                  <button
+                    v-for="q in followupSuggestions"
+                    :key="q"
+                    type="button"
+                    class="rounded-full border border-[var(--rule-hairline)] bg-[var(--surface-subtle)] px-3 py-1 text-[12px] text-[var(--ink-secondary)] transition-colors hover:border-[var(--accent-primary-border)] hover:bg-[var(--accent-primary-soft)]/50 hover:text-[var(--accent-primary)]"
+                    @click="handleSend(q)"
+                  >
+                    {{ q }}
+                  </button>
+                </div>
               </div>
             </article>
           </template>
@@ -1427,82 +1532,250 @@ function hasMetaFilters(filters?: RetrievalFilters): boolean {
         </div>
       </div>
 
-      <!-- Prompt Composer -->
-      <div class="border-t border-[var(--rule-hairline)] bg-[var(--surface-panel)]/90 px-4 py-3 backdrop-blur-sm lg:px-6">
-        <form
-          class="mx-auto max-w-3xl rounded-2xl border border-[var(--rule-strong)]/80 bg-[var(--surface-panel)] p-2.5 shadow-[var(--shadow-card)] transition-all focus-within:border-[var(--accent-primary)] focus-within:ring-2 focus-within:ring-[var(--accent-primary)]/15"
-          @submit.prevent="handleSend()"
-        >
-          <textarea
-            v-model="input"
-            rows="2"
-            placeholder="输入研究或审阅问题（Enter 发送，Shift+Enter 换行）…"
-            :disabled="streaming"
-            class="max-h-36 min-h-[44px] w-full resize-none bg-transparent px-1.5 py-1 text-[13px] leading-relaxed text-[var(--ink-primary)] placeholder:text-[var(--ink-tertiary)] focus:outline-none disabled:opacity-60"
-            @keydown="handleComposerKeyDown"
-          />
-          <div class="mt-1.5 flex items-center justify-between gap-2 border-t border-[var(--rule-hairline)]/75 pt-2">
-            <div class="flex flex-wrap items-center gap-1.5 text-[11px] text-[var(--ink-tertiary)]">
-              <span
-                :class="[
-                  'inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10.5px] font-medium',
-                  chatMode === 'deep'
-                    ? 'bg-[var(--accent-primary-soft)] text-[var(--accent-primary)]'
-                    : 'bg-[var(--surface-recessed)] text-[var(--ink-secondary)]',
-                ]"
-              >
-                <template v-if="chatMode === 'deep'">
-                  <AppIcon name="sparkles" :size="10" />
-                  深度思考
-                </template>
-                <template v-else-if="fastMode">快速检索</template>
-                <template v-else>基础检索</template>
-              </span>
-              <span
-                v-if="enableSemanticVerify"
-                class="rounded-full bg-[var(--status-verified-bg)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--status-verified)]"
-              >
-                G4 核验
-              </span>
-              <span
-                v-if="selectedDocIds.length > 0"
-                class="font-mono-data rounded-full bg-[var(--surface-recessed)] px-2 py-0.5 text-[10.5px] text-[var(--ink-secondary)]"
-              >
-                限定 {{ selectedDocIds.length }} 份
-              </span>
+      <!-- Bottom Clean Floating Composer (Onyx-style + upward Advanced Settings popover) -->
+      <div class="px-4 pb-4 pt-2 lg:px-8">
+        <div ref="settingsPopoverRef" class="relative mx-auto max-w-3xl">
+          <!-- Advanced Retrieval / ACL / Verification Settings Popover (keeps 100% controls cleanly tucked away) -->
+          <div
+            v-if="settingsOpen"
+            role="dialog"
+            aria-label="高级检索与权限设置"
+            class="absolute bottom-full left-0 z-40 mb-2.5 w-full max-w-lg rounded-2xl border border-[var(--rule-hairline)] bg-[var(--surface-panel)] p-4 shadow-[var(--shadow-popover)]"
+          >
+            <div class="mb-3 flex items-center justify-between border-b border-[var(--rule-hairline)] pb-2.5">
+              <div>
+                <h3 class="text-[13px] font-semibold text-[var(--ink-primary)]">高级检索与权限设置</h3>
+                <p class="text-[11px] text-[var(--ink-tertiary)]">
+                  按角色、部门、章节过滤知识库，或开启语义核验与跳过缓存
+                </p>
+              </div>
+              <div class="flex items-center gap-2">
+                <button
+                  v-if="activeSettingsCount > 0"
+                  type="button"
+                  class="text-[11px] font-medium text-[var(--accent-primary)] hover:underline"
+                  @click="resetAdvancedSettings"
+                >
+                  恢复默认
+                </button>
+                <button
+                  type="button"
+                  aria-label="关闭高级设置"
+                  class="rounded-md p-1 text-[var(--ink-tertiary)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)]"
+                  @click="settingsOpen = false"
+                >
+                  <AppIcon name="close" :size="13" />
+                </button>
+              </div>
             </div>
 
-            <button
-              v-if="streaming"
-              type="button"
-              class="inline-flex items-center gap-1.5 rounded-xl bg-[var(--status-danger)] px-3.5 py-1.5 text-[12px] font-medium text-white shadow-xs transition-opacity hover:opacity-90"
-              @click="handleStopStreaming"
-            >
-              <AppIcon name="stop" :size="12" />
-              停止生成
-            </button>
-            <button
-              v-else
-              type="submit"
-              :disabled="!input.trim()"
-              class="inline-flex items-center gap-1.5 rounded-xl bg-[var(--accent-primary)] px-4 py-1.5 text-[12px] font-medium text-white shadow-xs transition-colors hover:bg-[var(--accent-primary-hover)] disabled:opacity-40"
-            >
-              <AppIcon name="send" :size="13" />
-              发送
-            </button>
+            <div class="space-y-3 text-[12px]">
+              <!-- Access Role -->
+              <div>
+                <span class="mb-1.5 block text-[11.5px] font-medium text-[var(--ink-secondary)]">
+                  模拟访问角色
+                </span>
+                <div class="flex flex-wrap gap-1 rounded-xl border border-[var(--rule-hairline)] bg-[var(--surface-recessed)]/70 p-1">
+                  <button
+                    v-for="opt in QUERY_ROLE_OPTIONS"
+                    :key="opt.value"
+                    type="button"
+                    :aria-pressed="accessRole === opt.value"
+                    :title="opt.label"
+                    :class="[
+                      'rounded-lg px-2.5 py-1 text-[12px] transition-all',
+                      accessRole === opt.value
+                        ? opt.value === 'admin'
+                          ? 'bg-[var(--surface-panel)] font-semibold text-[var(--ink-primary)] shadow-2xs'
+                          : 'bg-[var(--accent-primary)] font-semibold text-white shadow-2xs'
+                        : 'text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]',
+                    ]"
+                    @click="accessRole = opt.value"
+                  >
+                    {{ opt.shortLabel }}
+                  </button>
+                </div>
+              </div>
+
+              <!-- Department + Heading Path -->
+              <div class="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                <div>
+                  <label for="chat-department-filter" class="mb-1 block text-[11.5px] font-medium text-[var(--ink-secondary)]">
+                    所属部门
+                  </label>
+                  <select
+                    id="chat-department-filter"
+                    v-model="departmentFilter"
+                    class="font-mono-data w-full rounded-lg border border-[var(--rule-hairline)] bg-[var(--surface-panel)] px-2.5 py-1.5 text-[11.5px] text-[var(--ink-primary)] focus:border-[var(--accent-primary)] focus:outline-none"
+                  >
+                    <option value="all">全部</option>
+                    <option v-for="dept in DEPARTMENT_OPTIONS" :key="dept.value" :value="dept.value">
+                      {{ dept.label }}
+                    </option>
+                  </select>
+                </div>
+
+                <div>
+                  <label for="chat-heading-filter" class="mb-1 block text-[11.5px] font-medium text-[var(--ink-secondary)]">
+                    限定章节（回车添加）
+                  </label>
+                  <div class="flex flex-wrap items-center gap-1 rounded-lg border border-[var(--rule-hairline)] bg-[var(--surface-panel)] px-2 py-1 focus-within:border-[var(--accent-primary)]">
+                    <span
+                      v-for="kw in headingKeywords"
+                      :key="kw"
+                      class="font-mono-data inline-flex items-center gap-1 rounded-full bg-[var(--accent-primary-soft)] px-2 py-0.5 text-[10px] font-medium text-[var(--accent-primary)]"
+                    >
+                      §{{ kw }}
+                      <button
+                        type="button"
+                        :aria-label="`移除章节过滤 ${kw}`"
+                        @click="removeHeadingKeyword(kw)"
+                      >
+                        <AppIcon name="close" :size="9" />
+                      </button>
+                    </span>
+                    <input
+                      id="chat-heading-filter"
+                      :value="headingInput"
+                      type="text"
+                      placeholder="输入章节关键词…"
+                      class="min-w-[90px] flex-1 bg-transparent text-[11.5px] text-[var(--ink-primary)] placeholder:text-[var(--ink-tertiary)] focus:outline-none"
+                      @input="handleHeadingInputChange"
+                      @keydown="handleHeadingKeyDown"
+                      @blur="headingInput.trim() && commitHeadingInput()"
+                    />
+                  </div>
+                </div>
+              </div>
+
+              <!-- Boolean toggles -->
+              <div class="grid grid-cols-1 gap-2 border-t border-[var(--rule-hairline)] pt-2.5 sm:grid-cols-3">
+                <label
+                  :class="[
+                    'flex items-center justify-between rounded-lg border border-[var(--rule-hairline)] px-2.5 py-1.5 text-[11.5px]',
+                    chatMode === 'deep' ? 'cursor-not-allowed opacity-50' : 'cursor-pointer hover:bg-[var(--surface-hover)]',
+                  ]"
+                  :title="chatMode === 'deep' ? '深度思考模式下不启用快速模式' : undefined"
+                >
+                  <span>快速模式</span>
+                  <input
+                    type="checkbox"
+                    :checked="chatMode === 'deep' ? false : fastMode"
+                    :disabled="chatMode === 'deep'"
+                    class="h-3.5 w-3.5 accent-[var(--accent-primary)]"
+                    @change="fastMode = ($event.target as HTMLInputElement).checked"
+                  />
+                </label>
+
+                <label class="flex cursor-pointer items-center justify-between rounded-lg border border-[var(--rule-hairline)] px-2.5 py-1.5 text-[11.5px] hover:bg-[var(--surface-hover)]">
+                  <span>语义核验</span>
+                  <input
+                    v-model="enableSemanticVerify"
+                    type="checkbox"
+                    class="h-3.5 w-3.5 accent-[var(--accent-primary)]"
+                  />
+                </label>
+
+                <label class="flex cursor-pointer items-center justify-between rounded-lg border border-[var(--rule-hairline)] px-2.5 py-1.5 text-[11.5px] hover:bg-[var(--surface-hover)]">
+                  <span>跳过缓存</span>
+                  <input
+                    v-model="bypassCache"
+                    type="checkbox"
+                    class="h-3.5 w-3.5 accent-[var(--accent-primary)]"
+                  />
+                </label>
+              </div>
+            </div>
           </div>
-        </form>
+
+          <!-- Composer Form -->
+          <form
+            class="rounded-2xl border border-[var(--rule-strong)]/80 bg-[var(--surface-panel)] p-3 shadow-[0_4px_16px_-4px_rgba(15,23,42,0.08)] transition-all focus-within:border-[var(--accent-primary)] focus-within:ring-2 focus-within:ring-[var(--accent-primary)]/14"
+            @submit.prevent="handleSend()"
+          >
+            <textarea
+              v-model="input"
+              rows="2"
+              placeholder="输入问题，按回车发送…"
+              :disabled="streaming"
+              class="max-h-36 min-h-[44px] w-full resize-none bg-transparent px-1 py-0.5 text-[13.5px] leading-relaxed text-[var(--ink-primary)] placeholder:text-[var(--ink-tertiary)] focus:outline-none disabled:opacity-60"
+              @keydown="handleComposerKeyDown"
+            />
+            <div class="mt-2 flex items-center justify-between gap-2 border-t border-[var(--rule-hairline)]/70 pt-2">
+              <div class="flex flex-wrap items-center gap-1.5">
+                <!-- Deep Thinking Toggle Pill -->
+                <button
+                  type="button"
+                  :disabled="streaming"
+                  :aria-pressed="chatMode === 'deep'"
+                  :class="[
+                    'inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-[11.5px] font-medium transition-all disabled:opacity-45',
+                    chatMode === 'deep'
+                      ? 'border-[var(--accent-primary)] bg-[var(--accent-primary-soft)] text-[var(--accent-primary)]'
+                      : 'border-[var(--rule-hairline)] bg-[var(--surface-subtle)] text-[var(--ink-secondary)] hover:border-[var(--rule-strong)] hover:text-[var(--ink-primary)]',
+                  ]"
+                  @click="toggleDeepMode"
+                >
+                  <AppIcon name="sparkles" :size="12" />
+                  深度思考
+                </button>
+
+                <!-- Advanced Settings Popover Trigger -->
+                <button
+                  type="button"
+                  :aria-expanded="settingsOpen"
+                  aria-haspopup="dialog"
+                  :class="[
+                    'inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-[11.5px] font-medium transition-all',
+                    settingsOpen || activeSettingsCount > 0
+                      ? 'border-[var(--accent-primary-border)] bg-[var(--accent-primary-soft)]/70 text-[var(--accent-primary)]'
+                      : 'border-[var(--rule-hairline)] bg-[var(--surface-subtle)] text-[var(--ink-secondary)] hover:border-[var(--rule-strong)] hover:text-[var(--ink-primary)]',
+                  ]"
+                  @click="settingsOpen = !settingsOpen"
+                >
+                  <AppIcon name="shield" :size="12" />
+                  <span>高级设置</span>
+                  <span
+                    v-if="activeSettingsCount > 0"
+                    class="font-mono-data rounded-full bg-[var(--accent-primary)] px-1.5 py-0 text-[10px] text-white"
+                  >
+                    {{ activeSettingsCount }}
+                  </span>
+                </button>
+              </div>
+
+              <button
+                v-if="streaming"
+                type="button"
+                class="inline-flex items-center gap-1.5 rounded-xl bg-[var(--status-danger)] px-3.5 py-1.5 text-[12px] font-medium text-white shadow-xs transition-opacity hover:opacity-90"
+                @click="handleStopStreaming"
+              >
+                <AppIcon name="stop" :size="12" />
+                停止生成
+              </button>
+              <button
+                v-else
+                type="submit"
+                :disabled="!input.trim()"
+                class="inline-flex items-center gap-1.5 rounded-xl bg-[var(--accent-primary)] px-4 py-1.5 text-[12.5px] font-medium text-white shadow-xs transition-colors hover:bg-[var(--accent-primary-hover)] disabled:opacity-40"
+              >
+                <AppIcon name="send" :size="13" />
+                发送
+              </button>
+            </div>
+          </form>
+        </div>
       </div>
     </section>
 
-    <!-- Right collapsible inspection pane: PDF Trace / 4-5 Stage Retrieval Debug -->
+    <!-- Right On-Demand Split Panel (kotaemon-inspired: opens when clicking [1] citation or Debug, closable at ALL widths) -->
     <aside
       v-if="rightOpen"
-      class="fixed inset-y-0 right-0 top-[52px] z-30 flex w-[min(92vw,480px)] shrink-0 flex-col border-l border-[var(--rule-hairline)] bg-[var(--surface-panel)] shadow-2xl lg:static lg:z-auto lg:w-[390px] lg:shadow-none xl:w-[440px] 2xl:w-[500px]"
+      class="fixed inset-y-0 right-0 top-[52px] z-30 flex w-[min(92vw,500px)] shrink-0 flex-col border-l border-[var(--rule-hairline)] bg-[var(--surface-panel)] shadow-2xl lg:static lg:z-auto lg:w-[420px] lg:shadow-none xl:w-[460px] 2xl:w-[520px]"
     >
       <div class="flex items-center justify-between border-b border-[var(--rule-hairline)] bg-[var(--surface-panel)] px-3 py-2">
         <div
-          class="flex items-center gap-1 rounded-lg border border-[var(--rule-hairline)] bg-[var(--surface-recessed)]/85 p-0.5"
+          class="flex items-center gap-1 rounded-lg border border-[var(--rule-hairline)] bg-[var(--surface-recessed)]/80 p-0.5"
           role="tablist"
         >
           <button
@@ -1517,7 +1790,7 @@ function hasMetaFilters(filters?: RetrievalFilters): boolean {
             ]"
             @click="rightTab = 'pdf'"
           >
-            PDF 原文溯源
+            PDF 原文对照
           </button>
           <button
             type="button"
@@ -1538,7 +1811,8 @@ function hasMetaFilters(filters?: RetrievalFilters): boolean {
         <button
           type="button"
           aria-label="关闭右侧溯源栏"
-          class="rounded-lg p-1 text-[var(--ink-tertiary)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)] lg:hidden"
+          title="关闭对照栏"
+          class="rounded-lg p-1.5 text-[var(--ink-tertiary)] transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)]"
           @click="rightOpen = false"
         >
           <AppIcon name="close" :size="14" />
@@ -1570,7 +1844,7 @@ function hasMetaFilters(filters?: RetrievalFilters): boolean {
                 v-if="pdfTarget.supportScore !== undefined"
                 class="font-mono-data rounded-full bg-[var(--accent-primary-soft)] px-2 py-0.5 text-[10px] font-medium text-[var(--accent-primary)]"
               >
-                G3 支撑分 {{ (pdfTarget.supportScore * 100).toFixed(1) }}%
+                原文匹配度 {{ (pdfTarget.supportScore * 100).toFixed(1) }}%
               </span>
             </div>
             <p class="whitespace-pre-wrap text-[11.5px] leading-relaxed text-[var(--ink-secondary)]">

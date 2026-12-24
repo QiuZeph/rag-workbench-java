@@ -12,26 +12,37 @@ interface NavItem {
   icon: IconName;
 }
 
-const NAV_ITEMS: NavItem[] = [
-  { to: '/chat', label: '溯源问答', matchPrefix: '/chat', icon: 'chat' },
-  { to: '/docs', label: '文档中台', matchPrefix: '/docs', icon: 'document' },
-  { to: '/eval', label: '离线评测', matchPrefix: '/eval', icon: 'chart' },
+const PRIMARY_NAV: NavItem[] = [
+  { to: '/chat', label: '知识问答', matchPrefix: '/chat', icon: 'chat' },
+  { to: '/docs', label: '文档管理', matchPrefix: '/docs', icon: 'document' },
 ];
 
 const route = useRoute();
 const health = ref<HealthResponse | null>(null);
 const healthError = ref(false);
 const defaultReviewDocId = ref<string | null>(null);
+const showTools = ref(false);
 const showModels = ref(false);
+const toolsRef = ref<HTMLDivElement | null>(null);
 const popoverRef = ref<HTMLDivElement | null>(null);
 
 const pathname = computed(() => route.path);
 const isReviewRoute = computed(
   () => pathname.value.startsWith('/docs/') && pathname.value.endsWith('/review'),
 );
+const isEvalRoute = computed(() => pathname.value.startsWith('/eval'));
+const isToolsActive = computed(() => isReviewRoute.value || isEvalRoute.value);
+const reviewTarget = computed(() =>
+  defaultReviewDocId.value ? `/docs/${encodeURIComponent(defaultReviewDocId.value)}/review` : '/docs',
+);
 const storageLabel = computed(() =>
   health.value?.docStoreMode === 'es-only' ? 'ES Only' : 'ES + Milvus',
 );
+const statusShortLabel = computed(() => {
+  if (!health.value) return '';
+  if (health.value.status !== 'ready') return '服务降级';
+  return health.value.mode === 'mock' ? '在线演示' : '运行正常';
+});
 
 const serviceEntries = computed(() => {
   if (!health.value) return [];
@@ -54,7 +65,7 @@ function navLinkClass(active: boolean): string {
   return `inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-[13px] font-medium whitespace-nowrap transition-all ${
     active
       ? 'bg-[var(--surface-panel)] text-[var(--accent-primary)] shadow-[0_1px_3px_rgba(15,23,42,0.08)] ring-1 ring-[var(--rule-hairline)]'
-      : 'text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] hover:bg-[var(--surface-panel)]/60'
+      : 'text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] hover:bg-[var(--surface-panel)]/70'
   }`;
 }
 
@@ -88,30 +99,42 @@ function refreshProbe() {
 watch(
   () => route.path,
   () => {
+    showTools.value = false;
+    showModels.value = false;
     refreshProbe();
   },
   { immediate: true },
 );
 
 function handlePointerDown(event: MouseEvent) {
-  if (popoverRef.value && !popoverRef.value.contains(event.target as Node)) {
+  const target = event.target as Node;
+  if (showTools.value && toolsRef.value && !toolsRef.value.contains(target)) {
+    showTools.value = false;
+  }
+  if (showModels.value && popoverRef.value && !popoverRef.value.contains(target)) {
     showModels.value = false;
   }
 }
 
 function handleKeyDown(event: KeyboardEvent) {
-  if (event.key === 'Escape') showModels.value = false;
+  if (event.key === 'Escape') {
+    showTools.value = false;
+    showModels.value = false;
+  }
 }
 
-watch(showModels, (open) => {
-  if (open) {
-    document.addEventListener('mousedown', handlePointerDown);
-    document.addEventListener('keydown', handleKeyDown);
-  } else {
-    document.removeEventListener('mousedown', handlePointerDown);
-    document.removeEventListener('keydown', handleKeyDown);
-  }
-});
+watch(
+  () => showTools.value || showModels.value,
+  (open) => {
+    if (open) {
+      document.addEventListener('mousedown', handlePointerDown);
+      document.addEventListener('keydown', handleKeyDown);
+    } else {
+      document.removeEventListener('mousedown', handlePointerDown);
+      document.removeEventListener('keydown', handleKeyDown);
+    }
+  },
+);
 
 onBeforeUnmount(() => {
   probeController?.abort();
@@ -124,31 +147,31 @@ onBeforeUnmount(() => {
   <div class="flex min-h-screen flex-col bg-[var(--surface-canvas)] text-[var(--ink-primary)]">
     <header class="sticky top-0 z-30 border-b border-[var(--rule-hairline)] bg-[var(--surface-panel)]/95 backdrop-blur-sm">
       <div class="flex h-[52px] items-center justify-between gap-3 px-3 sm:px-4 lg:px-5">
-        <!-- Left: Brand & Pill Nav -->
-        <div class="flex min-w-0 items-center gap-3 lg:gap-5">
+        <!-- Left: Clean Brand & Calm Navigation -->
+        <div class="flex min-w-0 items-center gap-3 lg:gap-4">
           <RouterLink
-            to="/"
+            to="/chat"
             class="group flex shrink-0 items-center gap-2.5 text-[var(--ink-primary)] transition-colors"
           >
-            <span class="flex h-8 w-8 items-center justify-center rounded-lg bg-gradient-to-br from-[#4f46e5] to-[#6d28d9] text-white shadow-[0_2px_6px_rgba(79,70,229,0.28)] transition-transform group-hover:scale-[1.02]">
+            <span class="flex h-8 w-8 items-center justify-center rounded-lg bg-[var(--accent-primary)] text-white transition-transform group-hover:scale-[1.02]">
               <AppIcon name="archive" :size="16" />
             </span>
             <div class="hidden leading-tight sm:block">
               <span class="font-editorial block text-[14px] font-semibold tracking-tight text-[var(--ink-primary)]">
-                档案情报工作台
+                企业知识问答
               </span>
-              <span class="font-mono-data block text-[10px] font-medium text-[var(--ink-tertiary)]">
-                RAG Workbench
+              <span class="block text-[10.5px] font-medium text-[var(--ink-tertiary)]">
+                智能知识库
               </span>
             </div>
           </RouterLink>
 
           <nav
             aria-label="主导航"
-            class="archival-scroll flex max-w-full items-center gap-0.5 overflow-x-auto rounded-full border border-[var(--rule-hairline)] bg-[var(--surface-recessed)]/85 p-1"
+            class="flex items-center gap-0.5 rounded-full border border-[var(--rule-hairline)] bg-[var(--surface-recessed)]/80 p-1"
           >
             <RouterLink
-              v-for="item in NAV_ITEMS"
+              v-for="item in PRIMARY_NAV"
               :key="item.to"
               :to="item.to"
               :aria-current="isNavActive(item) ? 'page' : undefined"
@@ -162,64 +185,122 @@ onBeforeUnmount(() => {
               <span>{{ item.label }}</span>
             </RouterLink>
 
-            <RouterLink
-              :to="defaultReviewDocId ? `/docs/${encodeURIComponent(defaultReviewDocId)}/review` : '/docs'"
-              :aria-current="isReviewRoute ? 'page' : undefined"
-              :class="navLinkClass(isReviewRoute)"
-            >
-              <AppIcon
-                name="review"
-                :size="14"
-                :class="isReviewRoute ? 'text-[var(--accent-primary)]' : 'text-[var(--ink-tertiary)]'"
-              />
-              <span>审核台</span>
-            </RouterLink>
+            <!-- Engineering tools dropdown (keeps Review, Eval, Overview 1 click away without clutter) -->
+            <div ref="toolsRef" class="relative">
+              <button
+                type="button"
+                :aria-expanded="showTools"
+                aria-haspopup="menu"
+                :class="navLinkClass(isToolsActive || showTools)"
+                @click="showTools = !showTools"
+              >
+                <AppIcon
+                  name="review"
+                  :size="14"
+                  :class="isToolsActive || showTools ? 'text-[var(--accent-primary)]' : 'text-[var(--ink-tertiary)]'"
+                />
+                <span>{{ isReviewRoute ? '审核台' : isEvalRoute ? '离线评测' : '工程工具' }}</span>
+                <AppIcon
+                  name="chevron-down"
+                  :size="12"
+                  :class="['transition-transform', showTools ? 'rotate-180' : '']"
+                />
+              </button>
+
+              <div
+                v-if="showTools"
+                role="menu"
+                aria-label="工程工具菜单"
+                class="absolute left-0 top-10 z-50 w-60 rounded-xl border border-[var(--rule-hairline)] bg-[var(--surface-panel)] p-1.5 shadow-[var(--shadow-popover)]"
+              >
+                <RouterLink
+                  :to="reviewTarget"
+                  role="menuitem"
+                  :class="[
+                    'flex items-start gap-2.5 rounded-lg px-2.5 py-2 transition-colors',
+                    isReviewRoute
+                      ? 'bg-[var(--accent-primary-soft)] text-[var(--accent-primary)]'
+                      : 'text-[var(--ink-primary)] hover:bg-[var(--surface-hover)]',
+                  ]"
+                  @click="showTools = false"
+                >
+                  <AppIcon name="review" :size="15" class="mt-0.5 shrink-0" />
+                  <span class="min-w-0">
+                    <span class="block text-[12.5px] font-medium">切片审核台</span>
+                    <span class="block text-[11px] text-[var(--ink-tertiary)]">
+                      PDF 坐标对照与分块人工修订
+                    </span>
+                  </span>
+                </RouterLink>
+
+                <RouterLink
+                  to="/eval"
+                  role="menuitem"
+                  :class="[
+                    'flex items-start gap-2.5 rounded-lg px-2.5 py-2 transition-colors',
+                    isEvalRoute
+                      ? 'bg-[var(--accent-primary-soft)] text-[var(--accent-primary)]'
+                      : 'text-[var(--ink-primary)] hover:bg-[var(--surface-hover)]',
+                  ]"
+                  @click="showTools = false"
+                >
+                  <AppIcon name="chart" :size="15" class="mt-0.5 shrink-0" />
+                  <span class="min-w-0">
+                    <span class="block text-[12.5px] font-medium">离线评测看板</span>
+                    <span class="block text-[11px] text-[var(--ink-tertiary)]">
+                      B0–B5 消融指标与逐题 Diff
+                    </span>
+                  </span>
+                </RouterLink>
+
+                <div class="my-1 border-t border-[var(--rule-hairline)]" />
+
+                <RouterLink
+                  to="/overview"
+                  role="menuitem"
+                  class="flex items-start gap-2.5 rounded-lg px-2.5 py-2 text-[var(--ink-secondary)] transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)]"
+                  @click="showTools = false"
+                >
+                  <AppIcon name="archive" :size="15" class="mt-0.5 shrink-0" />
+                  <span class="min-w-0">
+                    <span class="block text-[12.5px] font-medium">系统能力总览</span>
+                    <span class="block text-[11px] text-[var(--ink-tertiary)]">
+                      查看架构模块与完整入口
+                    </span>
+                  </span>
+                </RouterLink>
+              </div>
+            </div>
           </nav>
         </div>
 
-        <!-- Right: Runtime Status & Model Popover -->
-        <div ref="popoverRef" class="relative flex shrink-0 items-center gap-2">
+        <!-- Right: Single Quiet Runtime Status Pill (expands to full diagnostics on click) -->
+        <div ref="popoverRef" class="relative flex shrink-0 items-center">
           <template v-if="health">
-            <div class="hidden items-center gap-2 rounded-full border border-[var(--rule-hairline)] bg-[var(--surface-subtle)] px-2.5 py-1 text-[11.5px] text-[var(--ink-secondary)] md:inline-flex">
-              <span
-                :class="[
-                  'h-2 w-2 rounded-full',
-                  health.status === 'ready'
-                    ? 'bg-[var(--status-verified)] shadow-[0_0_0_2px_var(--status-verified-bg)]'
-                    : 'bg-[var(--status-warn)] shadow-[0_0_0_2px_var(--status-warn-bg)]',
-                ]"
-              />
-              <span class="font-mono-data font-medium text-[var(--ink-primary)]">
-                {{ health.mode }}
-              </span>
-              <span class="h-3 w-px bg-[var(--rule-hairline)]" />
-              <span class="font-mono-data text-[var(--ink-secondary)]">{{ storageLabel }}</span>
-              <span class="hidden h-3 w-px bg-[var(--rule-hairline)] lg:inline-block" />
-              <span class="hidden items-center gap-1 lg:inline-flex">
-                <span class="text-[var(--ink-tertiary)]">已索引</span>
-                <strong class="font-mono-data font-semibold text-[var(--ink-primary)]">
-                  {{ health.indexedChunks }}
-                </strong>
-              </span>
-            </div>
-
             <button
               type="button"
               :aria-expanded="showModels"
               aria-haspopup="dialog"
               :class="[
-                'inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11.5px] transition-colors',
+                'inline-flex items-center gap-2 rounded-full border px-3 py-1.5 text-[12px] transition-colors',
                 showModels
                   ? 'border-[var(--accent-primary-border)] bg-[var(--accent-primary-soft)] text-[var(--accent-primary)]'
                   : 'border-[var(--rule-hairline)] bg-[var(--surface-panel)] text-[var(--ink-secondary)] hover:border-[var(--rule-strong)] hover:text-[var(--ink-primary)]',
               ]"
               @click="showModels = !showModels"
             >
-              <AppIcon name="cpu" :size="13" class="shrink-0" />
-              <span class="font-mono-data hidden max-w-[140px] truncate xl:inline">
-                {{ health.models.balanced }}
+              <span
+                :class="[
+                  'h-2 w-2 shrink-0 rounded-full',
+                  health.status === 'ready'
+                    ? 'bg-[var(--status-verified)] shadow-[0_0_0_2px_var(--status-verified-bg)]'
+                    : 'bg-[var(--status-warn)] shadow-[0_0_0_2px_var(--status-warn-bg)]',
+                ]"
+              />
+              <span class="font-medium text-[var(--ink-primary)]">{{ statusShortLabel }}</span>
+              <span class="hidden text-[11px] text-[var(--ink-tertiary)] sm:inline">
+                · {{ health.indexedChunks }} 段
               </span>
-              <span class="font-medium xl:hidden">运行态</span>
               <AppIcon
                 name="chevron-down"
                 :size="12"
@@ -239,7 +320,7 @@ onBeforeUnmount(() => {
                     运行时模型与存储状态
                   </span>
                   <span class="font-mono-data text-[10.5px] text-[var(--ink-tertiary)]">
-                    {{ health.mode }} · {{ storageLabel }} · {{ health.indexedChunks }} 块
+                    {{ health.mode }} · {{ storageLabel }} · {{ health.indexedChunks }} 段
                   </span>
                 </div>
                 <ArchivalBadge :tone="health.status === 'ready' ? 'success' : 'warn'" mono>
@@ -285,10 +366,10 @@ onBeforeUnmount(() => {
             </div>
           </template>
           <ArchivalBadge v-else-if="healthError" tone="danger" mono>
-            探针离线
+            服务未连接
           </ArchivalBadge>
           <span v-else class="font-mono-data text-[11px] text-[var(--ink-tertiary)]">
-            探针连接中…
+            连接中…
           </span>
         </div>
       </div>

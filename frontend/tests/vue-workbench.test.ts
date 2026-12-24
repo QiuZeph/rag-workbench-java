@@ -534,8 +534,25 @@ describe('Vue 3 RAG Workbench pages and components', () => {
     const wrapper = mount(ChatPage);
     await flushPromises();
 
-    // Switch role to ops, department to ops, heading keyword, deep mode
-    const opsBtn = wrapper.findAll('button').find((b) => b.text() === 'ops');
+    // Right PDF/debug drawer starts closed for an uncluttered Onyx-style default view
+    expect(wrapper.find('button[role="tab"]').exists()).toBe(false);
+
+    const scope = wrapper.findAll('button').find((b) => b.text().includes('检索文档范围'));
+    await scope!.trigger('click');
+    expect(wrapper.text()).toContain('MD · 通用');
+    expect(wrapper.text()).not.toMatch(/v2 ·|general|\bops\b/);
+    await wrapper.get('input[type="checkbox"]').setValue(true);
+
+    // Open Advanced Settings popover, switch role to ops, department to ops, heading keyword
+    const settingsBtn = wrapper.findAll('button').find((b) => b.text().includes('高级设置'));
+    expect(settingsBtn).toBeTruthy();
+    await settingsBtn!.trigger('click');
+
+    expect(wrapper.findAll('#chat-department-filter option').map((o) => o.text()))
+      .toEqual(['全部', '通用', '财务', '运维', '法务']);
+    const roleButtons = wrapper.findAll('[role="dialog"] button[aria-pressed]');
+    expect(roleButtons.map((b) => b.text())).toEqual(['管理员', '运维', '财务', '访客']);
+    const opsBtn = roleButtons.find((b) => b.text() === '运维');
     expect(opsBtn).toBeTruthy();
     await opsBtn!.trigger('click');
 
@@ -551,7 +568,11 @@ describe('Vue 3 RAG Workbench pages and components', () => {
     await wrapper.find('form').trigger('submit');
     await flushPromises();
 
-    expect(capturedChatBody).toMatchObject({
+    expect(capturedChatBody).toEqual({
+      question: 'VX-204B 额定功率是多少？',
+      docIds: ['doc-manual-1'],
+      enableSemanticVerify: false,
+      bypassCache: false,
       sessionId: 'sess-1',
       mode: 'deep',
       fastMode: false,
@@ -559,13 +580,27 @@ describe('Vue 3 RAG Workbench pages and components', () => {
       department: 'ops',
       headingPath: ['参数'],
     });
-    expect(wrapper.text()).toContain('Agentic 深度查证轨迹');
     expect(wrapper.text()).toContain('VX-204B 的额定功率为 7.5 kW');
-    expect(wrapper.text()).toContain('G1检索');
-    expect(wrapper.text()).toContain('G3 92%');
+    expect(wrapper.text()).toContain('深度查证 2 步');
+    expect(wrapper.text()).toContain('匹配度 92%');
+    expect(wrapper.text()).toContain('第 1、2 页');
 
-    // Switch right pane to retrieval debug and run
+    // Expand collapsible verification trace pill to inspect full engineering details
+    const traceBtn = wrapper.findAll('button').find((b) => b.text().includes('查证详情'));
+    expect(traceBtn).toBeTruthy();
+    await traceBtn!.trigger('click');
+    await flushPromises();
+    expect(wrapper.text()).toContain('Agentic 深度查证轨迹');
+    expect(wrapper.text()).toContain('G1检索');
+
+    // Click citation card to open kotaemon-style right PDF split view, then switch to retrieval debug
+    const citationCard = wrapper.findAll('button').find((b) => b.text().includes('对照原文'));
+    expect(citationCard).toBeTruthy();
+    await citationCard!.trigger('click');
+    await flushPromises();
+
     const debugTab = wrapper.findAll('button[role="tab"]').find((b) => b.text().includes('三路检索调试'));
+    expect(debugTab).toBeTruthy();
     await debugTab!.trigger('click');
     await flushPromises();
 
@@ -581,6 +616,78 @@ describe('Vue 3 RAG Workbench pages and components', () => {
     await glossaryBtn!.trigger('click');
     await flushPromises();
     expect(wrapper.findComponent(GlossaryModal).text()).toContain('调节交流电机转速的设备');
+  });
+
+  it('shows a Chinese connection error when chat fetch fails', async () => {
+    fetchMock.mockImplementation(async (input, init) => {
+      if (String(input) === '/api/chat') throw new TypeError('Failed to fetch');
+      if (init?.method === 'POST') return jsonResponse({ sessionId: 's1', createdAt: 1 });
+      return jsonResponse({ items: [] });
+    });
+    const wrapper = mount(ChatPage);
+    await flushPromises();
+    await wrapper.get('textarea').setValue('测试问题');
+    await wrapper.get('form').trigger('submit');
+    await flushPromises();
+    expect(wrapper.text()).toContain('连接后端服务失败，请稍后重试');
+    expect(wrapper.text()).not.toMatch(/Failed to fetch|NETWORK_ERROR|继续追问/);
+    wrapper.unmount();
+  });
+
+  it('keeps upload and parse values unchanged behind Chinese labels', async () => {
+    let jobRequests = 0;
+    fetchMock.mockImplementation(async (input, init) => {
+      if (init?.method === 'POST' && String(input) === '/api/docs') {
+        return jsonResponse({ document: SAMPLE_DOC, deduplicated: true });
+      }
+      if (String(input).endsWith('/parse')) return jsonResponse({ jobId: 'job-1', status: 'parsing' });
+      if (String(input).endsWith('/job')) {
+        jobRequests += 1;
+        return jsonResponse({
+          job: { jobId: 'job-1', type: 'parse', state: jobRequests === 1 ? 'running' : 'done', stage: 'chunking', progress: 50 },
+        });
+      }
+      return jsonResponse({ items: [SAMPLE_DOC] });
+    });
+    const router = createWorkbenchRouter(createMemoryHistory());
+    await router.push('/docs');
+    const wrapper = mount(DocsPage, { global: { plugins: [router] } });
+    await flushPromises();
+
+    expect(wrapper.findAll('#upload-department-select option').map((o) => o.text()))
+      .toEqual(['通用', '财务', '运维', '法务']);
+    expect(wrapper.findAll('aside button[aria-pressed]').map((b) => b.text()))
+      .toEqual(['全员', '财务', '运维', '管理员']);
+    expect(wrapper.findAll('aside input[type="radio"]').map((o) => o.attributes('value')))
+      .toEqual(['general_section', 'policy_clause', 'table_kv', 'scan_ocr']);
+    await wrapper.get('input[value="table_kv"]').setValue(true);
+    await wrapper.get('#upload-department-select').setValue('ops');
+    await wrapper.get('select[aria-label="选择文档审核模式"]').setValue('auto');
+    await wrapper.findAll('aside button').find((b) => b.text() === '运维')!.trigger('click');
+    const file = new File(['test'], '数据.csv');
+    const input = wrapper.get('#doc-file-input');
+    Object.defineProperty(input.element, 'files', { value: [file] });
+    await input.trigger('change');
+    await flushPromises();
+    const upload = fetchMock.mock.calls.find(([url, init]) => url === '/api/docs' && init?.method === 'POST');
+    const form = upload![1]!.body as FormData;
+    expect(Object.fromEntries(form.entries())).toEqual({
+      file, pipelineType: 'table_kv', department: 'ops', accessRoles: '["ops"]', reviewMode: 'auto',
+    });
+    expect(wrapper.text()).toContain('角色 运维、管理员');
+    await wrapper.findAll('button').find((b) => b.text() === '重新解析')!.trigger('click');
+    const dialog = wrapper.get('[role="dialog"]');
+    expect(dialog.text()).not.toMatch(/table_kv|vlm_ocr|pdfjs|mineru|parserMode/);
+    await dialog.findAll('select')[1].setValue('pdfjs');
+    await dialog.findAll('button').find((b) => b.text() === '开始解析')!.trigger('click');
+    await flushPromises();
+    expect(jobRequests).toBe(1);
+    expect(wrapper.text()).toContain('划分文档段落');
+    const parse = fetchMock.mock.calls.find(([url]) => url === '/api/docs/doc-spec-1/parse');
+    expect(JSON.parse(String(parse![1]?.body))).toEqual({
+      pipelineType: 'table_kv', parserMode: 'pdfjs', enableOcrFix: false,
+    });
+    wrapper.unmount();
   });
 
   it('handles DocsPage ACL/reviewMode updates and rechunk 409 forceOverwrite flow', async () => {
@@ -637,16 +744,29 @@ describe('Vue 3 RAG Workbench pages and components', () => {
     expect(wrapper.text()).toContain('文档摘要：');
     expect(wrapper.text()).toContain('摘要已生成');
 
+    expect(wrapper.text()).toContain('访问权限');
+    expect(wrapper.text()).toContain('审核中');
+    expect(wrapper.text()).toContain('已入库');
+    expect(wrapper.text()).not.toMatch(/general_section|policy_clause|table_kv|scan_ocr|ON_RISK|AUTO|MANUAL|ACL|indexed|reviewing|general|finance|ops|admin/);
+    expect(wrapper.findAll('select[aria-label="选择文档审核模式"] option').map((o) => [o.attributes('value'), o.text()]))
+      .toEqual([
+        ['on_risk', '发现异常时人工复核（默认）'],
+        ['auto', '解析后自动入库'],
+        ['manual', '全部强制人工审核'],
+      ]);
+
     // Open access & reviewMode modal and save
     const accessBtn = wrapper.findAll('button').find((b) => b.text().includes('权限与审核'));
     await accessBtn!.trigger('click');
+    expect(wrapper.get('[role="dialog"]').text()).toContain('已选：运维、管理员');
     await wrapper.find('#modal-department-select').setValue('finance');
     await wrapper.find('#modal-review-mode-select').setValue('manual');
     const saveBtn = wrapper.findAll('button').find((b) => b.text().includes('保存并同步索引'));
     await saveBtn!.trigger('click');
     await flushPromises();
 
-    expect(patchedPayload).toMatchObject({
+    expect(patchedPayload).toEqual({
+      accessRoles: ['ops', 'admin'],
       department: 'finance',
       reviewMode: 'manual',
     });
@@ -667,7 +787,13 @@ describe('Vue 3 RAG Workbench pages and components', () => {
     await flushPromises();
 
     expect(rechunkAttempts).toBe(2);
-    expect(wrapper.text()).toContain('已从 Layout 快照重新切片');
+    expect(wrapper.text()).toContain('已从版面快照重新切片');
+    expect(wrapper.text()).toContain('待审核');
+    const retries = fetchMock.mock.calls.filter(([url]) => url === '/api/docs/doc-spec-1/rechunk');
+    expect(retries.map(([, init]) => JSON.parse(String(init?.body)))).toEqual([
+      { pipelineType: 'table_kv', forceOverwrite: false },
+      { pipelineType: 'table_kv', forceOverwrite: true },
+    ]);
   });
 
   it('handles ReviewPage quality issues acknowledgement, inline edit, and approve', async () => {
@@ -768,6 +894,10 @@ describe('Vue 3 RAG Workbench pages and components', () => {
 
     expect(wrapper.text()).toContain('当前报告为部分评测结果');
     expect(wrapper.text()).toContain('PROVIDER_TIMEOUT');
+    expect(wrapper.text()).toContain('Recall@5');
+    expect(wrapper.text()).toContain('MRR');
+    expect(wrapper.text()).toContain('Refusal Accuracy');
+    expect(wrapper.text()).not.toContain('代码版本');
     expect(wrapper.text()).toContain('B1');
     expect(wrapper.text()).toContain('q-002');
     expect(wrapper.text()).toContain('LLM-as-Judge 生成抽检对比');
@@ -791,7 +921,7 @@ describe('Vue 3 RAG Workbench pages and components', () => {
 
     const appWrapper = mount(App, { global: { plugins: [router] } });
     await flushPromises();
-    expect(appWrapper.text()).toContain('档案情报工作台');
+    expect(appWrapper.text()).toContain('企业知识问答');
     expect(appWrapper.text()).toContain('离线消融评测看板');
 
     const selected = vi.fn();

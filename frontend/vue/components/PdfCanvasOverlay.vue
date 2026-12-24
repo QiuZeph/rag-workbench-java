@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import type { ChunkPosition } from '@/shared/contracts';
-import { getDocumentFileUrl } from '@/lib/api-client';
+import { fetchBackend, getDocumentFileUrl } from '@/lib/api-client';
 import { normalizeBBox, uniqueSortedPages } from '@/lib/format';
 import AppIcon from './AppIcon.vue';
 import ArchivalBadge from './ArchivalBadge.vue';
@@ -153,7 +153,7 @@ async function loadPdf() {
   loadingPdf.value = true;
 
   try {
-    const res = await fetch(getDocumentFileUrl(props.docId), {
+    const res = await fetchBackend(getDocumentFileUrl(props.docId), {
       signal: abortController.signal,
       cache: 'no-store',
     });
@@ -453,7 +453,7 @@ function handleFitWidth() {
         v-if="pageOverlays.length > 0"
         class="font-mono-data text-[10px] text-[var(--ink-tertiary)]"
       >
-        pageSize {{ pageOverlays[0].position.pageSize[0].toFixed(1) }}×{{
+        页面尺寸 {{ pageOverlays[0].position.pageSize[0].toFixed(1) }}×{{
           pageOverlays[0].position.pageSize[1].toFixed(1)
         }}
         pt · {{ pageOverlays.length }} 框
@@ -514,10 +514,10 @@ function handleFitWidth() {
                 width: `${item.box.widthPct}%`,
                 height: `${item.box.heightPct}%`,
               }"
-              :title="`第 ${item.position.page} 页 · rect [${item.position.rect.map((v) => v.toFixed(1)).join(', ')}] pt · pageSize [${item.position.pageSize.map((v) => v.toFixed(1)).join(', ')}] pt`"
+              :title="`第 ${item.position.page} 页 · 区域 [${item.position.rect.map((v) => v.toFixed(1)).join(', ')}] pt · 页面尺寸 [${item.position.pageSize.map((v) => v.toFixed(1)).join(', ')}] pt`"
             >
               <span class="font-mono-data absolute -top-5 left-0 whitespace-nowrap rounded bg-[var(--accent-primary)] px-1.5 py-0.5 text-[10px] font-semibold text-white shadow-xs">
-                {{ highlightLabel ? `${highlightLabel} ` : '' }}P{{ item.position.page }}
+                {{ highlightLabel ? `${highlightLabel} ` : '' }}第 {{ item.position.page }} 页
               </span>
             </div>
           </div>

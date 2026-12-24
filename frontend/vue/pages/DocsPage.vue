@@ -24,7 +24,9 @@ import {
 import {
   ACCESS_ROLE_PATTERN,
   DEPARTMENT_OPTIONS,
-  DEPARTMENT_SHORT_LABEL,
+  departmentLabel,
+  formatDocRoles,
+  roleLabel,
   DOCUMENT_ROLE_OPTIONS,
   DOCUMENT_STATUS_META,
   ENRICHMENT_STATUS_META,
@@ -33,6 +35,7 @@ import {
   JOB_STAGE_LABEL,
   normalizeDocDepartment,
   normalizeDocRoles,
+  PARSER_MODE_LABEL,
   PIPELINE_META,
   QUALITY_STATUS_META,
   REVIEW_MODE_META,
@@ -69,8 +72,8 @@ const ACCEPTED_EXT = '.pdf,.docx,.xlsx,.csv,.md,.txt';
 
 const ROLE_PRESETS: Array<{ label: string; roles: string[] }> = [
   { label: '全员可见', roles: ['all'] },
-  { label: '财务 + 管理', roles: ['finance', 'admin'] },
-  { label: '运维 + 管理', roles: ['ops', 'admin'] },
+  { label: '财务和管理员', roles: ['finance', 'admin'] },
+  { label: '运维和管理员', roles: ['ops', 'admin'] },
   { label: '仅管理员', roles: ['admin'] },
 ];
 
@@ -123,13 +126,13 @@ function toggleRoleSelection(current: string[], target: string): string[] {
 function getExtBadgeStyle(ext: string): string {
   switch (ext.toLowerCase()) {
     case 'pdf':
-      return 'bg-[#fff1f2] text-[#be123c] border-[#fecdd3]';
+      return 'bg-[var(--status-danger-bg)] text-[var(--status-danger)] border-[var(--status-danger-border)]';
     case 'docx':
     case 'doc':
-      return 'bg-[#eff6ff] text-[#1d4ed8] border-[#bfdbfe]';
+      return 'bg-[var(--status-reference-bg)] text-[var(--status-reference)] border-[var(--status-reference-border)]';
     case 'xlsx':
     case 'csv':
-      return 'bg-[#ecfdf5] text-[#047857] border-[#a7f3d0]';
+      return 'bg-[var(--status-verified-bg)] text-[var(--status-verified)] border-[var(--status-verified-border)]';
     default:
       return 'bg-[var(--accent-primary-soft)] text-[var(--accent-primary)] border-[var(--accent-primary-border)]';
   }
@@ -195,7 +198,7 @@ async function fetchDocs() {
   }
 }
 
-const activeJobDocIds = computed(() => {
+const activeJobDocIds = computed<string[]>((previous) => {
   const ids = new Set<string>();
   for (const d of docs.value) {
     if (d.status === 'parsing' || d.status === 'indexing') {
@@ -206,6 +209,10 @@ const activeJobDocIds = computed(() => {
     if (job.state === 'queued' || job.state === 'running') {
       ids.add(docId);
     }
+  }
+  // Updating job progress must not restart the immediate poll for the same documents.
+  if (previous && previous.length === ids.size && previous.every((id) => ids.has(id))) {
+    return previous;
   }
   return Array.from(ids);
 });
@@ -296,12 +303,12 @@ async function handleFileUpload(file: File) {
       reviewMode: uploadReviewMode.value,
     });
     uploadNotice.value = { doc: result.document, deduplicated: result.deduplicated };
-    const docDept = normalizeDocDepartment(result.document.department);
-    const docRoles = normalizeDocRoles(result.document.accessRoles);
+    const docDept = departmentLabel(result.document.department);
+    const docRoles = formatDocRoles(result.document.accessRoles);
     showToast(
       result.deduplicated
-        ? `检测到相同 sha256，已幂等复用「${result.document.name}」（${docDept} / ${docRoles.join(', ')}）`
-        : `已上传「${result.document.name}」（v${result.document.version} · ${docDept} / ${docRoles.join(', ')}）`,
+        ? `文件已存在，已沿用「${result.document.name}」（${docDept} / ${docRoles}）`
+        : `已上传「${result.document.name}」（第 ${result.document.version} 版 · ${docDept} / ${docRoles}）`,
     );
     await fetchDocs();
   } catch (err) {
@@ -357,7 +364,7 @@ async function handleTriggerParse() {
     Number.isFinite(childTarget) &&
     childTarget > parentTarget
   ) {
-    errorMsg.value = '子块目标长度（childTarget）不能大于父块目标长度（parentTarget）。';
+    errorMsg.value = '子块长度不能大于父块长度。';
     return;
   }
 
@@ -393,7 +400,7 @@ async function handleTriggerParse() {
         finishedAt: null,
       },
     };
-    showToast(`已启动异步解析（任务 ${jobId.slice(0, 8)}）`);
+    showToast('已开始解析文档');
     await fetchDocs();
   } catch (err) {
     errorMsg.value = err instanceof Error ? err.message : '启动解析失败';
@@ -429,7 +436,7 @@ async function handleConfirmRechunk() {
     Number.isFinite(childTarget) &&
     childTarget > parentTarget
   ) {
-    dlg.error = '子块目标长度（childTarget）不能大于父块目标长度（parentTarget）。';
+    dlg.error = '子块长度不能大于父块长度。';
     return;
   }
 
@@ -462,7 +469,7 @@ async function handleConfirmRechunk() {
     }
     rechunkDialog.value = null;
     showToast(
-      `已从 Layout 快照重新切片「${res.document.name}」（共 ${res.chunks.length} 块 · 状态 ${res.document.status}）`,
+      `已从版面快照重新切片「${res.document.name}」（共 ${res.chunks.length} 块 · ${DOCUMENT_STATUS_META[res.document.status].label}）`,
     );
     await fetchDocs();
   } catch (err) {
@@ -537,11 +544,11 @@ async function handleSaveAccess() {
     });
     docs.value = docs.value.map((item) => (item.id === res.document.id ? res.document : item));
     accessDialog.value = null;
-    const updatedDept = normalizeDocDepartment(res.document.department);
-    const updatedRoles = normalizeDocRoles(res.document.accessRoles);
+    const updatedDept = departmentLabel(res.document.department);
+    const updatedRoles = formatDocRoles(res.document.accessRoles);
     const modeLabel = REVIEW_MODE_META[res.document.reviewMode ?? dlg.reviewMode].shortLabel;
     showToast(
-      `已更新「${res.document.name}」元数据（${updatedDept} / ${updatedRoles.join(', ')} · ${modeLabel}），同步索引分块 ${res.syncedChunks} 条`,
+      `已更新「${res.document.name}」的访问权限与审核模式（${updatedDept} / ${updatedRoles} · ${modeLabel}），已同步 ${res.syncedChunks} 个分块`,
     );
     await fetchDocs();
   } catch (err) {
@@ -572,15 +579,10 @@ async function handleApprove(doc: DocumentItem) {
         },
       };
     }
-    showToast(`「${doc.name}」已审核通过，正在批量写入 ES 与 Milvus`);
+    showToast(`「${doc.name}」已审核通过，正在入库`);
     await fetchDocs();
   } catch (err) {
-    errorMsg.value =
-      err instanceof ApiClientError
-        ? `${err.code}: ${err.message}`
-        : err instanceof Error
-          ? err.message
-          : '审批入库失败';
+    errorMsg.value = err instanceof Error ? err.message : '审批入库失败';
   } finally {
     busyDocId.value = null;
   }
@@ -600,7 +602,7 @@ async function handleReindex(doc: DocumentItem) {
         state: 'queued',
         stage: 'embedding',
         progress: 10,
-        message: '正在重新计算向量与倒排索引…',
+        message: '正在更新检索索引…',
         retryCount: 0,
         startedAt: Date.now(),
         finishedAt: null,
@@ -704,16 +706,16 @@ function canReindexDoc(doc: DocumentItem): boolean {
     <div class="flex flex-wrap items-center justify-between gap-4 border-b border-[var(--rule-hairline)] pb-4">
       <div>
         <h1 class="font-editorial text-[22px] font-semibold text-[var(--ink-primary)]">
-          文档上传与预处理中台
+          文档管理
         </h1>
         <p class="mt-1 text-[13px] text-[var(--ink-secondary)]">
-          按文档类型路由 4 类业务解析流水线，异步追踪解析与向量化状态，直达分块审核台。
+          上传文档后，可在这里查看解析进度、审核内容和管理访问权限。
         </p>
       </div>
 
       <div class="flex flex-wrap items-center gap-2.5 text-[12px]">
         <div class="flex items-center gap-2 rounded-xl border border-[var(--rule-hairline)] bg-[var(--surface-panel)] px-3.5 py-2 shadow-2xs">
-          <span class="text-[var(--ink-tertiary)]">档案总数</span>
+          <span class="text-[var(--ink-tertiary)]">文档总数</span>
           <span class="font-mono-data text-[15px] font-semibold text-[var(--ink-primary)]">
             {{ summary.total }}
           </span>
@@ -725,13 +727,13 @@ function canReindexDoc(doc: DocumentItem): boolean {
           </span>
         </div>
         <div class="flex items-center gap-2 rounded-xl border border-[var(--rule-hairline)] bg-[var(--surface-panel)] px-3.5 py-2 shadow-2xs">
-          <span class="text-[var(--ink-tertiary)]">总切片</span>
+          <span class="text-[var(--ink-tertiary)]">切片总数</span>
           <span class="font-mono-data text-[15px] font-semibold text-[var(--ink-primary)]">
             {{ summary.totalChunks }}
           </span>
         </div>
         <div class="flex items-center gap-2 rounded-xl border border-[var(--status-warn-border)] bg-[var(--status-warn-bg)]/70 px-3.5 py-2">
-          <span class="text-[var(--status-warn)]">待审块</span>
+          <span class="text-[var(--status-warn)]">待审切片</span>
           <span class="font-mono-data text-[15px] font-semibold text-[var(--status-warn)]">
             {{ summary.totalReview }}
           </span>
@@ -770,11 +772,11 @@ function canReindexDoc(doc: DocumentItem): boolean {
               <AppIcon name="upload" :size="14" />
             </span>
             <h2 class="font-editorial text-[15.5px] font-semibold text-[var(--ink-primary)]">
-              上传档案与路由配置
+              上传文档
             </h2>
           </div>
           <p class="mt-1.5 text-[12px] leading-relaxed text-[var(--ink-secondary)]">
-            支持 PDF、DOCX、XLSX、CSV、MD、TXT（单文件上限 50 MB，基于 sha256 自动去重）。
+            每个文件不超过 50 MB，自动识别重复文件。
           </p>
 
           <!-- Dropzone -->
@@ -793,7 +795,7 @@ function canReindexDoc(doc: DocumentItem): boolean {
               <AppIcon name="upload" :size="18" />
             </span>
             <p class="mt-2.5 text-[13px] font-medium text-[var(--ink-primary)]">
-              {{ uploading ? '正在校验哈希并落盘…' : '拖拽文件至此，或点击选取' }}
+              {{ uploading ? '正在上传文档…' : '将文件拖到这里，或点击下方按钮' }}
             </p>
             <p class="font-mono-data mt-1 text-[10.5px] text-[var(--ink-tertiary)]">
               .pdf · .docx · .xlsx · .csv · .md · .txt
@@ -821,12 +823,12 @@ function canReindexDoc(doc: DocumentItem): boolean {
             class="mt-3.5 rounded-xl border border-[var(--rule-hairline)] bg-[var(--surface-subtle)] p-3 text-[12px]"
           >
             <div class="flex items-center justify-between gap-2">
-              <span class="font-medium text-[var(--ink-primary)]">最近上传回执</span>
+              <span class="font-medium text-[var(--ink-primary)]">最近上传</span>
               <ArchivalBadge :tone="uploadNotice.deduplicated ? 'warn' : 'success'" mono>
                 {{
                   uploadNotice.deduplicated
-                    ? 'sha256 去重复用'
-                    : `v${uploadNotice.doc.version} 新建`
+                    ? '文件已存在'
+                    : `第 ${uploadNotice.doc.version} 版`
                 }}
               </ArchivalBadge>
             </div>
@@ -835,7 +837,7 @@ function canReindexDoc(doc: DocumentItem): boolean {
             </p>
             <div class="mt-1.5 flex flex-wrap items-center gap-1.5">
               <ArchivalBadge tone="neutral" mono>
-                部门:{{ normalizeDocDepartment(uploadNotice.doc.department) }}
+                部门 {{ departmentLabel(uploadNotice.doc.department) }}
               </ArchivalBadge>
               <ArchivalBadge
                 :tone="
@@ -845,18 +847,15 @@ function canReindexDoc(doc: DocumentItem): boolean {
                 "
                 mono
               >
-                角色:{{ normalizeDocRoles(uploadNotice.doc.accessRoles).join(',') }}
+                角色 {{ formatDocRoles(uploadNotice.doc.accessRoles) }}
               </ArchivalBadge>
             </div>
-            <p class="font-mono-data mt-1.5 break-all text-[10px] text-[var(--ink-tertiary)]">
-              sha256: {{ uploadNotice.doc.sha256.slice(0, 24) }}…
-            </p>
           </div>
 
           <!-- Pipeline selector -->
           <fieldset class="mt-4 space-y-2 border-t border-[var(--rule-hairline)] pt-4">
             <legend class="mb-1.5 text-[12px] font-semibold text-[var(--ink-primary)]">
-              业务预处理流水线
+              文档解析方式
             </legend>
             <label
               v-for="pType in PIPELINE_LIST"
@@ -879,9 +878,6 @@ function canReindexDoc(doc: DocumentItem): boolean {
                   />
                   {{ PIPELINE_META[pType].label }}
                 </span>
-                <span class="font-mono-data text-[10px] text-[var(--ink-tertiary)]">
-                  {{ pType }}
-                </span>
               </div>
               <p class="mt-1 pl-5 text-[11px] leading-relaxed text-[var(--ink-secondary)]">
                 {{ PIPELINE_META[pType].description }}
@@ -893,7 +889,6 @@ function canReindexDoc(doc: DocumentItem): boolean {
           <div class="mt-4 space-y-2 rounded-xl border border-[var(--rule-hairline)] bg-[var(--surface-subtle)] p-3">
             <div class="flex items-center justify-between gap-2">
               <span class="text-[12px] font-semibold text-[var(--ink-primary)]">入库审核模式</span>
-              <span class="font-mono-data text-[10px] text-[var(--ink-tertiary)]">默认 ON_RISK</span>
             </div>
             <select
               v-model="uploadReviewMode"
@@ -914,10 +909,10 @@ function canReindexDoc(doc: DocumentItem): boolean {
             <div class="flex items-center justify-between gap-2">
               <span class="flex items-center gap-1.5 text-[12px] font-semibold text-[var(--ink-primary)]">
                 <AppIcon name="shield" :size="13" class="text-[var(--accent-primary)]" />
-                权限元数据（ACL）
+                访问权限
               </span>
               <span class="font-mono-data text-[10px] text-[var(--ink-tertiary)]">
-                {{ uploadRoles.includes('all') ? '全员可检索' : `受限 · ${uploadRoles.length} 角色` }}
+                {{ uploadRoles.includes('all') ? '全员可检索' : `限 ${uploadRoles.length} 个角色访问` }}
               </span>
             </div>
 
@@ -950,7 +945,7 @@ function canReindexDoc(doc: DocumentItem): boolean {
                   type="button"
                   :aria-pressed="uploadRoles.includes(roleOpt.value)"
                   :class="[
-                    'font-mono-data rounded-full border px-2.5 py-0.5 text-[11px] transition-colors',
+                    'rounded-full border px-2.5 py-0.5 text-[11px] transition-colors',
                     uploadRoles.includes(roleOpt.value)
                       ? 'border-[var(--accent-primary-border)] bg-[var(--accent-primary-soft)] font-semibold text-[var(--accent-primary)]'
                       : 'border-[var(--rule-hairline)] bg-[var(--surface-panel)] text-[var(--ink-secondary)] hover:border-[var(--rule-strong)]',
@@ -961,12 +956,12 @@ function canReindexDoc(doc: DocumentItem): boolean {
                 </button>
               </div>
               <div class="mt-2 flex flex-wrap items-center gap-1.5 text-[10.5px] text-[var(--ink-tertiary)]">
-                <span>快速预设：</span>
+                <span class="w-full">快速设置</span>
                 <button
                   v-for="preset in ROLE_PRESETS"
                   :key="preset.label"
                   type="button"
-                  class="underline decoration-dotted underline-offset-2 transition-colors hover:text-[var(--accent-primary)]"
+                  class="text-[var(--accent-primary)] hover:underline"
                   @click="uploadRoles = [...preset.roles]"
                 >
                   {{ preset.label }}
@@ -990,7 +985,7 @@ function canReindexDoc(doc: DocumentItem): boolean {
             <input
               v-model="searchQuery"
               type="search"
-              placeholder="按文件名或 sha256 前缀筛选…"
+              placeholder="搜索文件名或文件指纹…"
               class="w-full rounded-lg border border-[var(--rule-hairline)] bg-[var(--surface-subtle)] py-1.5 pl-8 pr-3 text-[12px] text-[var(--ink-primary)] placeholder:text-[var(--ink-tertiary)] focus:border-[var(--accent-primary)] focus:bg-[var(--surface-panel)] focus:outline-none"
             />
           </div>
@@ -1001,7 +996,7 @@ function canReindexDoc(doc: DocumentItem): boolean {
               aria-label="按状态筛选"
               class="rounded-lg border border-[var(--rule-hairline)] bg-[var(--surface-subtle)] px-2.5 py-1.5 text-[12px] text-[var(--ink-primary)] focus:border-[var(--accent-primary)] focus:outline-none"
             >
-              <option value="">全部状态（{{ ALL_STATUSES.length }} 态）</option>
+              <option value="">全部状态</option>
               <option v-for="st in ALL_STATUSES" :key="st" :value="st">
                 {{ DOCUMENT_STATUS_META[st].label }}
               </option>
@@ -1009,10 +1004,10 @@ function canReindexDoc(doc: DocumentItem): boolean {
 
             <select
               v-model="pipelineFilter"
-              aria-label="按流水线筛选"
+              aria-label="按解析方式筛选"
               class="rounded-lg border border-[var(--rule-hairline)] bg-[var(--surface-subtle)] px-2.5 py-1.5 text-[12px] text-[var(--ink-primary)] focus:border-[var(--accent-primary)] focus:outline-none"
             >
-              <option value="">全部流水线</option>
+              <option value="">全部解析方式</option>
               <option v-for="p in PIPELINE_LIST" :key="p" :value="p">
                 {{ PIPELINE_META[p].shortLabel }}
               </option>
@@ -1025,11 +1020,7 @@ function canReindexDoc(doc: DocumentItem): boolean {
             >
               <option value="">全部部门</option>
               <option v-for="dept in availableDepartments" :key="dept" :value="dept">
-                {{
-                  DEPARTMENT_SHORT_LABEL[dept]
-                    ? `${DEPARTMENT_SHORT_LABEL[dept]}（${dept}）`
-                    : dept
-                }}
+                {{ departmentLabel(dept) }}
               </option>
             </select>
 
@@ -1049,7 +1040,7 @@ function canReindexDoc(doc: DocumentItem): boolean {
               aria-label="按质检状态筛选"
               class="rounded-lg border border-[var(--rule-hairline)] bg-[var(--surface-subtle)] px-2.5 py-1.5 text-[12px] text-[var(--ink-primary)] focus:border-[var(--accent-primary)] focus:outline-none"
             >
-              <option value="">全部质检态</option>
+              <option value="">全部质检状态</option>
               <option v-for="qs in QUALITY_STATUS_LIST" :key="qs" :value="qs">
                 {{ QUALITY_STATUS_META[qs].label }}
               </option>
@@ -1085,7 +1076,7 @@ function canReindexDoc(doc: DocumentItem): boolean {
         <!-- Ledger -->
         <div class="overflow-hidden rounded-2xl border border-[var(--rule-hairline)] bg-[var(--surface-panel)] shadow-[var(--shadow-card)]">
           <div v-if="loading" class="p-12 text-center text-[13px] text-[var(--ink-secondary)]">
-            正在读取文档台账…
+            正在加载文档…
           </div>
 
           <div v-else-if="filteredDocs.length === 0" class="p-12 text-center">
@@ -1106,8 +1097,8 @@ function canReindexDoc(doc: DocumentItem): boolean {
               :key="doc.id"
               class="p-4 transition-colors hover:bg-[var(--surface-hover)]/65"
             >
-              <div class="flex flex-wrap items-start justify-between gap-3">
-                <div class="flex min-w-0 flex-1 items-start gap-3">
+              <div class="space-y-3">
+                <div class="flex min-w-0 items-start gap-3">
                   <!-- File-type badge -->
                   <span
                     :class="[
@@ -1120,10 +1111,10 @@ function canReindexDoc(doc: DocumentItem): boolean {
 
                   <div class="min-w-0 flex-1">
                     <div class="flex flex-wrap items-center gap-1.5">
-                      <h3 class="truncate text-[14px] font-semibold text-[var(--ink-primary)]">
+                      <h3 :title="doc.name" class="truncate text-[14px] font-semibold text-[var(--ink-primary)]">
                         {{ doc.name }}
                       </h3>
-                      <ArchivalBadge tone="neutral" mono>v{{ doc.version }}</ArchivalBadge>
+                      <ArchivalBadge tone="neutral" mono>第 {{ doc.version }} 版</ArchivalBadge>
                       <DocumentStatusBadge :status="doc.status" />
                       <ArchivalBadge tone="info">
                         {{ PIPELINE_META[doc.pipelineType].shortLabel }}
@@ -1140,7 +1131,7 @@ function canReindexDoc(doc: DocumentItem): boolean {
                         :tone="QUALITY_STATUS_META[doc.qualityStatus]?.tone ?? 'neutral'"
                         mono
                       >
-                        {{ QUALITY_STATUS_META[doc.qualityStatus]?.label ?? doc.qualityStatus
+                        {{ QUALITY_STATUS_META[doc.qualityStatus]?.label ?? '未知质检状态'
                         }}{{ doc.qualityIssueCount ? `(${doc.qualityIssueCount})` : '' }}
                       </ArchivalBadge>
                       <ArchivalBadge
@@ -1157,20 +1148,13 @@ function canReindexDoc(doc: DocumentItem): boolean {
                         {{ ENRICHMENT_STATUS_META[doc.enrichmentStatus].label }}
                       </ArchivalBadge>
                       <ArchivalBadge tone="neutral" mono>
-                        部门:{{
-                          DEPARTMENT_SHORT_LABEL[normalizeDocDepartment(doc.department)] ??
-                          normalizeDocDepartment(doc.department)
-                        }}{{
-                          DEPARTMENT_SHORT_LABEL[normalizeDocDepartment(doc.department)]
-                            ? `(${normalizeDocDepartment(doc.department)})`
-                            : ''
-                        }}
+                        部门 {{ departmentLabel(doc.department) }}
                       </ArchivalBadge>
                       <ArchivalBadge
                         :tone="normalizeDocRoles(doc.accessRoles).includes('all') ? 'success' : 'accent'"
                         mono
                       >
-                        角色:{{ normalizeDocRoles(doc.accessRoles).join(',') }}
+                        角色 {{ formatDocRoles(doc.accessRoles) }}
                       </ArchivalBadge>
                     </div>
 
@@ -1178,11 +1162,8 @@ function canReindexDoc(doc: DocumentItem): boolean {
                       <span class="font-mono-data">
                         {{ doc.ext.toUpperCase() }} · {{ formatBytes(doc.bytes) }}
                       </span>
-                      <span class="font-mono-data" :title="doc.sha256">
-                        sha256:{{ doc.sha256.slice(0, 10) }}
-                      </span>
                       <span class="font-mono-data">页数 {{ doc.pageCount ?? '—' }}</span>
-                      <span class="font-mono-data">分块 {{ doc.chunkCount }}</span>
+                      <span class="font-mono-data">切片 {{ doc.chunkCount }}</span>
                       <span
                         :class="[
                           'font-mono-data',
@@ -1193,9 +1174,11 @@ function canReindexDoc(doc: DocumentItem): boolean {
                       >
                         待审 {{ doc.needsReviewCount }}
                       </span>
-                      <span v-if="doc.parser" class="font-mono-data text-[11px] text-[var(--ink-tertiary)]">
-                        parser:{{ doc.parser }}
-                      </span>
+                      <details class="text-[11px] text-[var(--ink-tertiary)]">
+                        <summary class="cursor-pointer">技术信息</summary>
+                        <div class="mt-1 break-all">文件指纹 {{ doc.sha256 }}</div>
+                        <div v-if="doc.parser">解析器 {{ doc.parser }}</div>
+                      </details>
                       <span class="font-mono-data text-[11px] text-[var(--ink-tertiary)]">
                         更新 {{ formatTimestamp(doc.updatedAt) }}
                       </span>
@@ -1209,7 +1192,7 @@ function canReindexDoc(doc: DocumentItem): boolean {
                       {{ doc.docSummary }}
                       <span
                         v-if="doc.docKeywords && doc.docKeywords.length > 0"
-                        class="font-mono-data ml-2 text-[10.5px] text-[var(--accent-primary)]"
+                        class="ml-2 inline-block text-[11px] text-[var(--accent-primary)]"
                       >
                         {{ doc.docKeywords.map((k) => `#${k}`).join(' ') }}
                       </span>
@@ -1219,7 +1202,7 @@ function canReindexDoc(doc: DocumentItem): boolean {
                       v-if="doc.sourceUrl"
                       class="font-mono-data mt-1.5 truncate text-[10.5px] text-[var(--ink-tertiary)]"
                     >
-                      来源 URL: {{ doc.sourceUrl }}
+                      来源链接 {{ doc.sourceUrl }}
                     </p>
 
                     <p
@@ -1232,7 +1215,7 @@ function canReindexDoc(doc: DocumentItem): boolean {
                 </div>
 
                 <!-- Actions -->
-                <div class="flex flex-wrap items-center gap-1.5">
+                <div class="flex flex-wrap items-center gap-1.5 sm:pl-12">
                   <button
                     type="button"
                     :disabled="isDocRunning(doc) || busyDocId === doc.id"
@@ -1328,7 +1311,7 @@ function canReindexDoc(doc: DocumentItem): boolean {
                       "
                       mono
                     >
-                      {{ jobsByDoc[doc.id].type === 'parse' ? 'PARSE' : 'INDEX' }} ·
+                      {{ jobsByDoc[doc.id].type === 'parse' ? '解析' : '入库' }} ·
                       {{ JOB_STAGE_LABEL[jobsByDoc[doc.id].stage] }}
                     </ArchivalBadge>
                     <span class="text-[var(--ink-secondary)]">
@@ -1377,7 +1360,7 @@ function canReindexDoc(doc: DocumentItem): boolean {
               id="parse-modal-title"
               class="font-editorial text-[16.5px] font-semibold text-[var(--ink-primary)]"
             >
-              配置异步解析流水线
+              解析设置
             </h2>
             <p class="mt-1 truncate text-[12px] text-[var(--ink-secondary)]">
               目标文档：{{ parseDialog.doc.name }}
@@ -1395,37 +1378,37 @@ function canReindexDoc(doc: DocumentItem): boolean {
 
         <div class="mt-4 space-y-3.5 text-[12px]">
           <div>
-            <label class="mb-1 block font-medium text-[var(--ink-primary)]">业务流水线</label>
+            <label class="mb-1 block font-medium text-[var(--ink-primary)]">文档解析方式</label>
             <select
               v-model="parseDialog.pipelineType"
               class="w-full rounded-lg border border-[var(--rule-hairline)] bg-[var(--surface-subtle)] px-2.5 py-2 text-[var(--ink-primary)] focus:border-[var(--accent-primary)] focus:outline-none"
             >
               <option v-for="p in PIPELINE_LIST" :key="p" :value="p">
-                {{ PIPELINE_META[p].label }}（{{ p }}）
+                {{ PIPELINE_META[p].label }}
               </option>
             </select>
           </div>
 
           <div>
             <label class="mb-1 block font-medium text-[var(--ink-primary)]">
-              解析器档位（parserMode）
+              版面识别方式
             </label>
             <select
               v-model="parseDialog.parserMode"
               class="w-full rounded-lg border border-[var(--rule-hairline)] bg-[var(--surface-subtle)] px-2.5 py-2 text-[var(--ink-primary)] focus:border-[var(--accent-primary)] focus:outline-none"
             >
-              <option value="auto">auto（按文本密度自动路由）</option>
-              <option value="pdfjs">pdfjs（原生文本流与坐标提取）</option>
-              <option value="vlm_ocr">vlm_ocr（云端多模态视觉 OCR）</option>
-              <option value="mineru">mineru（复杂公式/多栏版面解析）</option>
+              <option value="auto">{{ PARSER_MODE_LABEL.auto }}</option>
+              <option value="pdfjs">{{ PARSER_MODE_LABEL.pdfjs }}</option>
+              <option value="vlm_ocr">{{ PARSER_MODE_LABEL.vlm_ocr }}</option>
+              <option value="mineru">{{ PARSER_MODE_LABEL.mineru }}</option>
             </select>
           </div>
 
           <label class="flex cursor-pointer items-center justify-between rounded-xl border border-[var(--rule-hairline)] bg-[var(--surface-subtle)] px-3.5 py-2.5">
             <div>
-              <span class="font-medium text-[var(--ink-primary)]">启用双轨 OCR 纠错</span>
+              <span class="font-medium text-[var(--ink-primary)]">校正识别文字</span>
               <p class="mt-0.5 text-[11px] text-[var(--ink-tertiary)]">
-                对疑似识别错字执行规则 + LLM 复核并标记差异摘要
+                复核疑似错字并标记修改内容
               </p>
             </div>
             <input
@@ -1439,7 +1422,7 @@ function canReindexDoc(doc: DocumentItem): boolean {
             class="rounded-xl border border-[var(--rule-hairline)] bg-[var(--surface-subtle)] p-3"
           >
             <summary class="cursor-pointer font-medium text-[var(--ink-secondary)]">
-              高级切片与表格 / URL 参数（可选）
+              分段、表格与链接设置（可选）
             </summary>
             <div class="mt-3 space-y-2.5">
               <div class="grid grid-cols-3 gap-2">
@@ -1493,8 +1476,8 @@ function canReindexDoc(doc: DocumentItem): boolean {
                     class="w-full rounded-lg border border-[var(--rule-hairline)] bg-[var(--surface-panel)] px-2 py-1 text-[11.5px]"
                   >
                     <option value="">默认</option>
-                    <option value="row_kv">row_kv（行转 KV）</option>
-                    <option value="qa">qa（问答列对）</option>
+                    <option value="row_kv">按行整理字段和值</option>
+                    <option value="qa">按问题和答案配对</option>
                   </select>
                 </div>
                 <div>
@@ -1516,7 +1499,7 @@ function canReindexDoc(doc: DocumentItem): boolean {
                   type="checkbox"
                   class="accent-[var(--accent-primary)]"
                 />
-                抓取文档内安全链接作为子文档（enableUrlSubdocs）
+                将文档中的安全链接另存为子文档
               </label>
             </div>
           </details>
@@ -1535,7 +1518,7 @@ function canReindexDoc(doc: DocumentItem): boolean {
             class="rounded-lg bg-[var(--accent-primary)] px-4 py-1.5 text-[12px] font-medium text-white shadow-xs transition-colors hover:bg-[var(--accent-primary-hover)]"
             @click="handleTriggerParse"
           >
-            启动异步解析
+            开始解析
           </button>
         </div>
       </div>
@@ -1557,10 +1540,10 @@ function canReindexDoc(doc: DocumentItem): boolean {
               id="rechunk-modal-title"
               class="font-editorial text-[16px] font-semibold text-[var(--ink-primary)]"
             >
-              从 Layout 快照重新切片
+              从版面快照重新切片
             </h2>
             <p class="mt-1 truncate text-[12px] text-[var(--ink-secondary)]">
-              目标文档：{{ rechunkDialog.doc.name }}（零解析器重复调用）
+              目标文档：{{ rechunkDialog.doc.name }}（无需重新解析）
             </p>
           </div>
           <button
@@ -1584,14 +1567,14 @@ function canReindexDoc(doc: DocumentItem): boolean {
 
         <div class="mt-4 space-y-3.5 text-[12px]">
           <div>
-            <label class="mb-1 block font-medium text-[var(--ink-primary)]">切片流水线</label>
+            <label class="mb-1 block font-medium text-[var(--ink-primary)]">文档解析方式</label>
             <select
               v-model="rechunkDialog.pipelineType"
               :disabled="rechunkDialog.saving"
               class="w-full rounded-lg border border-[var(--rule-hairline)] bg-[var(--surface-subtle)] px-2.5 py-2 text-[var(--ink-primary)] focus:border-[var(--accent-primary)] focus:outline-none"
             >
               <option v-for="p in PIPELINE_LIST" :key="p" :value="p">
-                {{ PIPELINE_META[p].label }}（{{ p }}）
+                {{ PIPELINE_META[p].label }}
               </option>
             </select>
           </div>
@@ -1651,7 +1634,7 @@ function canReindexDoc(doc: DocumentItem): boolean {
             />
             <div>
               <span class="font-medium text-[var(--ink-primary)]">
-                强制覆盖已发布 / 人工修订分块（forceOverwrite）
+                强制覆盖已发布 / 人工修订分块
               </span>
               <p class="mt-0.5 text-[11px] text-[var(--ink-secondary)]">
                 对已入库、已归档或已人工编辑的文档需显式确认覆盖；重切片后的候选分块需审核发布后才参与检索。
@@ -1719,7 +1702,7 @@ function canReindexDoc(doc: DocumentItem): boolean {
           </button>
         </div>
         <p class="mt-2.5 text-[11.5px] text-[var(--ink-tertiary)]">
-          保存后将同步更新 ES 与 Milvus 标量权限字段与文档审核策略，并在检索前置过滤中即时生效。
+          保存后，新的访问权限和审核模式将立即生效。
         </p>
 
         <div
@@ -1736,7 +1719,7 @@ function canReindexDoc(doc: DocumentItem): boolean {
               for="modal-department-select"
               class="mb-1 block font-medium text-[var(--ink-primary)]"
             >
-              所属部门（department）
+              所属部门
             </label>
             <select
               id="modal-department-select"
@@ -1752,7 +1735,7 @@ function canReindexDoc(doc: DocumentItem): boolean {
                 v-if="!DEPARTMENT_OPTIONS.some((d) => d.value === accessDialog?.department)"
                 :value="accessDialog.department"
               >
-                {{ accessDialog.department }}
+                {{ departmentLabel(accessDialog.department) }}
               </option>
             </select>
           </div>
@@ -1762,7 +1745,7 @@ function canReindexDoc(doc: DocumentItem): boolean {
               for="modal-review-mode-select"
               class="mb-1 block font-medium text-[var(--ink-primary)]"
             >
-              入库审核模式（reviewMode）
+              入库审核模式
             </label>
             <select
               id="modal-review-mode-select"
@@ -1778,9 +1761,9 @@ function canReindexDoc(doc: DocumentItem): boolean {
 
           <div>
             <div class="mb-1.5 flex items-center justify-between">
-              <span class="font-medium text-[var(--ink-primary)]">允许访问角色（accessRoles）</span>
+              <span class="font-medium text-[var(--ink-primary)]">允许访问角色</span>
               <span class="font-mono-data text-[10px] text-[var(--ink-tertiary)]">
-                已选：{{ accessDialog.accessRoles.join(', ') }}
+                已选：{{ formatDocRoles(accessDialog.accessRoles) }}
               </span>
             </div>
 
@@ -1792,7 +1775,7 @@ function canReindexDoc(doc: DocumentItem): boolean {
                 :disabled="accessDialog.saving"
                 :aria-pressed="accessDialog.accessRoles.includes(role)"
                 :class="[
-                  'font-mono-data rounded-full border px-2.5 py-1 text-[11px] transition-colors',
+                  'rounded-full border px-2.5 py-1 text-[11px] transition-colors',
                   accessDialog.accessRoles.includes(role)
                     ? 'border-[var(--accent-primary-border)] bg-[var(--accent-primary-soft)] font-semibold text-[var(--accent-primary)]'
                     : 'border-[var(--rule-hairline)] bg-[var(--surface-subtle)] text-[var(--ink-secondary)] hover:border-[var(--rule-strong)]',
@@ -1802,7 +1785,7 @@ function canReindexDoc(doc: DocumentItem): boolean {
                   accessDialog.error = null;
                 "
               >
-                {{ role }}
+                {{ roleLabel(role) }}
               </button>
             </div>
 
@@ -1828,7 +1811,7 @@ function canReindexDoc(doc: DocumentItem): boolean {
                 v-model="accessDialog.customRole"
                 type="text"
                 :disabled="accessDialog.saving"
-                placeholder="添加自定义角色（如 legal_lead）…"
+                placeholder="输入自定义角色标识…"
                 class="font-mono-data flex-1 rounded-lg border border-[var(--rule-hairline)] bg-[var(--surface-subtle)] px-2.5 py-1.5 text-[11px] text-[var(--ink-primary)] placeholder:text-[var(--ink-tertiary)] focus:border-[var(--accent-primary)] focus:outline-none"
                 @keydown.enter.prevent="handleAddCustomRole"
               />

@@ -4,9 +4,9 @@ import type { RetrievalFilters, RetrieveDebugResult, RetrieveHit } from '@/share
 import { debugRetrieve } from '@/lib/api-client';
 import {
   CHUNK_KIND_LABEL,
-  DEPARTMENT_SHORT_LABEL,
+  departmentLabel,
   formatLatencyMs,
-  ROLE_SHORT_LABEL,
+  roleLabel,
   uniqueSortedPages,
 } from '@/lib/format';
 import AppIcon from './AppIcon.vue';
@@ -216,14 +216,14 @@ async function handleRun() {
           随请求下传：
         </span>
         <ArchivalBadge :tone="accessRole && accessRole !== 'admin' ? 'accent' : 'neutral'" mono>
-          角色:{{ accessRole ?? 'admin' }}
+          角色 {{ roleLabel(accessRole ?? 'admin') }}
         </ArchivalBadge>
         <ArchivalBadge v-if="department && department !== 'all'" tone="info" mono>
-          部门:{{ DEPARTMENT_SHORT_LABEL[department] ?? department }}({{ department }})
+          部门 {{ departmentLabel(department) }}
         </ArchivalBadge>
         <ArchivalBadge v-else tone="neutral" mono>部门:all</ArchivalBadge>
         <ArchivalBadge v-if="normalizedHeadingList.length > 0" tone="accent" mono>
-          章节:{{ normalizedHeadingList.join(' / ') }}
+          章节 {{ normalizedHeadingList.join(' / ') }}
         </ArchivalBadge>
         <ArchivalBadge v-if="bypassCache" tone="warn" mono>跳过缓存</ArchivalBadge>
       </div>
@@ -267,19 +267,13 @@ async function handleRun() {
         >
           <span class="text-[var(--ink-tertiary)]">生效前置过滤：</span>
           <ArchivalBadge v-if="result.appliedFilters?.accessRole" tone="accent" mono>
-            角色:{{
-              ROLE_SHORT_LABEL[result.appliedFilters.accessRole] ??
-              result.appliedFilters.accessRole
-            }}({{ result.appliedFilters.accessRole }})
+            角色 {{ roleLabel(result.appliedFilters.accessRole) }}
           </ArchivalBadge>
           <ArchivalBadge v-if="result.appliedFilters?.department" tone="info" mono>
-            部门:{{
-              DEPARTMENT_SHORT_LABEL[result.appliedFilters.department] ??
-              result.appliedFilters.department
-            }}({{ result.appliedFilters.department }})
+            部门 {{ departmentLabel(result.appliedFilters.department) }}
           </ArchivalBadge>
           <ArchivalBadge v-if="result.appliedFilters?.headingPath?.length" tone="neutral" mono>
-            章节:{{ result.appliedFilters.headingPath.join(' / ') }}
+            章节 {{ result.appliedFilters.headingPath.join(' / ') }}
           </ArchivalBadge>
         </div>
 
@@ -433,7 +427,7 @@ async function handleRun() {
                 <span class="font-mono-data text-[10px] text-[var(--ink-tertiary)]">
                   {{
                     uniqueSortedPages(hit.positions).length > 0
-                      ? `P${uniqueSortedPages(hit.positions).join(',P')}`
+                      ? `第 ${uniqueSortedPages(hit.positions).join('、')} 页`
                       : '无坐标'
                   }}{{ hit.parentContent ? ' · 已回填父块' : '' }}
                 </span>

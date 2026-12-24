@@ -15,7 +15,7 @@ import NotFoundPage from './pages/NotFoundPage.vue';
 
 export const routes: RouteRecordRaw[] = [
   {
-    path: '/',
+    path: '/overview',
     name: 'home',
     component: HomePage,
   },
@@ -23,6 +23,10 @@ export const routes: RouteRecordRaw[] = [
     path: '/',
     component: WorkbenchShell,
     children: [
+      {
+        path: '',
+        redirect: '/chat',
+      },
       {
         path: 'chat',
         name: 'chat',

@@ -3,25 +3,26 @@ import type {
   ChunkPosition,
   DocumentStatus,
   ParseJobStatus,
+  ParserMode,
   PipelineType,
   ReviewMode,
 } from '@/shared/contracts';
 
 export const REVIEW_MODE_META: Record<ReviewMode, { label: string; shortLabel: string; description: string }> = {
   auto: {
-    label: 'AUTO 自动入库',
-    shortLabel: 'AUTO 自动',
-    description: '通过严重错误校验后自动向量化入库（高风险部门/关键词仍强制人工审核）',
+    label: '解析后自动入库',
+    shortLabel: '自动入库',
+    description: '通过校验后自动入库。涉及高风险部门或关键词时仍需人工审核。',
   },
   on_risk: {
-    label: 'ON_RISK 异常审核（默认）',
-    shortLabel: 'ON_RISK 异常审',
-    description: '正常文档自动入库，存在质量风险的文档进入人工审核台',
+    label: '发现异常时人工复核（默认）',
+    shortLabel: '异常时复核',
+    description: '正常文档自动入库，发现质量问题时交由人工复核。',
   },
   manual: {
-    label: 'MANUAL 强制审核',
-    shortLabel: 'MANUAL 强审',
-    description: '所有文档须经人工复核批准后才允许发布入库',
+    label: '全部强制人工审核',
+    shortLabel: '强制人工审核',
+    description: '每份文档都需人工审核通过后才能入库。',
   },
 };
 
@@ -94,24 +95,24 @@ export function formatLatencyMs(ms: number | undefined | null): string {
 }
 
 export const DEPARTMENT_OPTIONS = [
-  { value: 'general', label: '通用（general）', shortLabel: '通用' },
-  { value: 'finance', label: '财务（finance）', shortLabel: '财务' },
-  { value: 'ops', label: '运维（ops）', shortLabel: '运维' },
-  { value: 'legal', label: '法务（legal）', shortLabel: '法务' },
+  { value: 'general', label: '通用', shortLabel: '通用' },
+  { value: 'finance', label: '财务', shortLabel: '财务' },
+  { value: 'ops', label: '运维', shortLabel: '运维' },
+  { value: 'legal', label: '法务', shortLabel: '法务' },
 ] as const;
 
 export const DOCUMENT_ROLE_OPTIONS = [
-  { value: 'all', label: '全员（all）', shortLabel: 'all' },
-  { value: 'finance', label: '财务（finance）', shortLabel: 'finance' },
-  { value: 'ops', label: '运维（ops）', shortLabel: 'ops' },
-  { value: 'admin', label: '管理员（admin）', shortLabel: 'admin' },
+  { value: 'all', label: '全员', shortLabel: '全员' },
+  { value: 'finance', label: '财务', shortLabel: '财务' },
+  { value: 'ops', label: '运维', shortLabel: '运维' },
+  { value: 'admin', label: '管理员', shortLabel: '管理员' },
 ] as const;
 
 export const QUERY_ROLE_OPTIONS = [
-  { value: 'admin', label: '管理员（admin）', shortLabel: 'admin' },
-  { value: 'ops', label: '运维（ops）', shortLabel: 'ops' },
-  { value: 'finance', label: '财务（finance）', shortLabel: 'finance' },
-  { value: 'guest', label: '访客（guest）', shortLabel: 'guest' },
+  { value: 'admin', label: '管理员', shortLabel: '管理员' },
+  { value: 'ops', label: '运维', shortLabel: '运维' },
+  { value: 'finance', label: '财务', shortLabel: '财务' },
+  { value: 'guest', label: '访客', shortLabel: '访客' },
 ] as const;
 
 export const DEPARTMENT_SHORT_LABEL: Record<string, string> = {
@@ -128,6 +129,7 @@ export const ROLE_SHORT_LABEL: Record<string, string> = {
   ops: '运维',
   finance: '财务',
   guest: '访客',
+  legal: '法务',
 };
 
 export const SUBSET_META: Record<string, { label: string; description: string }> = {
@@ -147,6 +149,19 @@ export function normalizeDocDepartment(department?: string | null): string {
 export function normalizeDocRoles(accessRoles?: string[] | null): string[] {
   const cleaned = (accessRoles ?? []).map((r) => r.trim()).filter(Boolean);
   return cleaned.length > 0 ? cleaned : ['all'];
+}
+
+export function departmentLabel(department?: string | null): string {
+  const value = normalizeDocDepartment(department);
+  return Object.hasOwn(DEPARTMENT_SHORT_LABEL, value) ? DEPARTMENT_SHORT_LABEL[value] : value;
+}
+
+export function roleLabel(role: string): string {
+  return Object.hasOwn(ROLE_SHORT_LABEL, role) ? ROLE_SHORT_LABEL[role] : role;
+}
+
+export function formatDocRoles(roles?: string[] | null): string {
+  return normalizeDocRoles(roles).map(roleLabel).join('、');
 }
 
 export function parseHeadingKeywords(raw: string): string[] {
@@ -182,25 +197,32 @@ export interface PipelineMeta {
 
 export const PIPELINE_META: Record<PipelineType, PipelineMeta> = {
   general_section: {
-    label: '通用章节流水线',
+    label: '通用章节',
     shortLabel: '通用章节',
-    description: '按标题层级递归切分，父子块（1000/220）保留 15% 重叠',
+    description: '按标题划分章节，保留相邻段落的上下文',
   },
   policy_clause: {
-    label: '制度条款流水线',
+    label: '制度条款',
     shortLabel: '制度条款',
-    description: '按条款编号整条切分不腰斩，自动合并零散短条',
+    description: '按编号保留完整条款，合并零散短条',
   },
   table_kv: {
-    label: '表格键值流水线',
+    label: '表格报表',
     shortLabel: '表格报表',
-    description: '合并单元格填充、行转自解释 KV 句与跨页表头去重',
+    description: '自动填充合并单元格并规整跨页表头',
   },
   scan_ocr: {
-    label: '扫描 OCR 流水线',
-    shortLabel: '扫描 OCR',
-    description: '云端 VLM/OCR 版面解析、双轨纠错并强制进入审核态',
+    label: '扫描件',
+    shortLabel: '扫描件',
+    description: '识别版面并纠正错字，完成后交由人工审核',
   },
+};
+
+export const PARSER_MODE_LABEL: Record<ParserMode, string> = {
+  auto: '根据文本密度自动选择',
+  pdfjs: '提取原文和位置',
+  vlm_ocr: '云端图文识别',
+  mineru: '识别复杂公式和多栏版面',
 };
 
 export const CHUNK_KIND_LABEL: Record<ChunkKind, string> = {
@@ -212,13 +234,13 @@ export const CHUNK_KIND_LABEL: Record<ChunkKind, string> = {
 
 export const JOB_STAGE_LABEL: Record<ParseJobStatus['stage'], string> = {
   upload_check: '校验原文件',
-  parser_route: '版面解析路由',
+  parser_route: '解析版面',
   table_merge: '跨页表合并',
-  ocr_fix: '双轨 OCR 纠错',
-  chunking: '业务切片',
-  embedding: '批量向量化',
-  es_write: '写入 ES BM25',
-  milvus_write: '写入 Milvus 向量库',
+  ocr_fix: '校正识别文字',
+  chunking: '划分文档段落',
+  embedding: '处理文档内容',
+  es_write: '建立关键词索引',
+  milvus_write: '建立语义索引',
   done: '任务完成',
   failed: '任务失败',
 };

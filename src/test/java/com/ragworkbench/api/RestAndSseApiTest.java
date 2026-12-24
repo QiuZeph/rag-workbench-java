@@ -248,6 +248,34 @@ class RestAndSseApiTest {
     }
 
     @Test
+    void seededConversationCanSwitchTopicsCompareAndRecoverAfterRefusal() throws Exception {
+        for (String mode : List.of("basic", "deep")) {
+            String id = tree(post("/api/sessions", Map.of()), 201).path("sessionId").asText();
+            assertThat(turn(id, mode, "VX-204B 的额定功率和检查周期是多少？")).contains("7.5 kW", "60 days");
+            assertThat(turn(id, mode, "那它的检查周期呢？")).contains("60 days");
+            assertThat(turn(id, mode, "过滤器积灰怎么办？")).contains("断电清理");
+            assertThat(turn(id, mode, "北美仓库的退货政策是什么？")).contains("未找到");
+            assertThat(turn(id, mode, "VX-204A 和 VX-204B 的功率对比")).contains("5.5 kW", "7.5 kW");
+            assertThat(turn(id, mode, "你好")).contains("你好").doesNotContain("kW");
+            assertThat(turn(id, mode, "VX-204B 的保修期是多久？")).contains("未找到").doesNotContain("kW");
+            assertThat(turn(id, mode, "LOTO 检修前的安全步骤是什么？")).contains("加锁挂牌");
+            if (mode.equals("deep")) {
+                assertThat(turn(id, mode, "VX-204C 的额定功率是多少？检修前有哪些安全步骤？"))
+                        .contains("11 kW", "加锁挂牌", "[1]", "[2]");
+            }
+        }
+    }
+
+    private String turn(String id, String mode, String question) throws Exception {
+        // Other tests upload unrelated documents into this shared application context.
+        var stream = events(sendJson("POST", "/api/chat", Map.of("sessionId", id, "mode", mode,
+                "docIds", List.of("demo-maintenance", "demo-specification"), "question", question)));
+        assertThat(stream).noneMatch(ChatEvent.Error.class::isInstance);
+        assertThat(stream.getLast()).isInstanceOf(ChatEvent.Done.class);
+        return tokens(stream);
+    }
+
+    @Test
     void sessionDetailCannotReadForeignScope() throws Exception {
         String id = tree(post("/api/sessions", Map.of("title", "Scoped", "accessRole", " reader ", "department", " ops ")), 201)
                 .path("sessionId").asText();

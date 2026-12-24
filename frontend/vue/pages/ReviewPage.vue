@@ -27,7 +27,9 @@ import {
 } from '@/lib/api-client';
 import {
   CHUNK_KIND_LABEL,
+  DOCUMENT_STATUS_META,
   JOB_STAGE_LABEL,
+  PARSER_MODE_LABEL,
   PIPELINE_META,
   QUALITY_STATUS_META,
   REVIEW_MODE_META,
@@ -406,12 +408,12 @@ async function handleConfirmReparse() {
       state: 'queued',
       stage: 'parser_route',
       progress: 10,
-      message: `单块换档重解析（${reparseMode.value}）已入队…`,
+      message: `单块换档重解析（${PARSER_MODE_LABEL[reparseMode.value]}）已入队…`,
       retryCount: 0,
       startedAt: Date.now(),
       finishedAt: null,
     };
-    notice.value = `已触发单块重解析（${reparseMode.value} · ${reparseDpi.value} DPI）`;
+    notice.value = `已触发单块重解析（${PARSER_MODE_LABEL[reparseMode.value]} · ${reparseDpi.value} DPI）`;
   } catch (err) {
     errorMsg.value = err instanceof Error ? err.message : '单块重解析失败';
   } finally {
@@ -452,7 +454,7 @@ async function handleConfirmRechunk() {
         finishedAt: null,
       };
     }
-    notice.value = `已从 Layout 快照重新切片（共 ${res.chunks.length} 块 · 状态 ${res.document.status}）。`;
+    notice.value = `已从版面快照重新切片（共 ${res.chunks.length} 块 · ${DOCUMENT_STATUS_META[res.document.status].label}）。`;
     await loadData();
   } catch (err) {
     if (err instanceof ApiClientError && err.code === 'MANUAL_EDITS_PROTECTED') {
@@ -941,7 +943,7 @@ async function handleApproveAndIndex() {
                 <span>
                   {{
                     uniqueSortedPages(chunk.positions).length > 0
-                      ? `P${uniqueSortedPages(chunk.positions).join(',P')}`
+                      ? `第 ${uniqueSortedPages(chunk.positions).join('、')} 页`
                       : '无坐标'
                   }}
                 </span>
@@ -1005,7 +1007,7 @@ async function handleApproveAndIndex() {
                   确认无误
                 </button>
                 <span v-else class="font-mono-data text-[10px] text-[var(--ink-tertiary)]">
-                  {{ iss.status === 'acknowledged' ? '已人工确认' : iss.status }}
+                  {{ iss.status === 'acknowledged' ? '已人工确认' : iss.status === 'resolved' ? '已解决' : '待处理' }}
                 </span>
               </div>
             </div>
@@ -1150,9 +1152,9 @@ async function handleApproveAndIndex() {
                   v-model="reparseMode"
                   class="rounded-lg border border-[var(--rule-hairline)] bg-[var(--surface-subtle)] px-2.5 py-1.5 focus:border-[var(--accent-primary)] focus:outline-none"
                 >
-                  <option value="vlm_ocr">vlm_ocr（云端 VLM OCR）</option>
-                  <option value="mineru">mineru（复杂版面）</option>
-                  <option value="pdfjs">pdfjs（原生文本层）</option>
+                  <option value="vlm_ocr">{{ PARSER_MODE_LABEL.vlm_ocr }}</option>
+                  <option value="mineru">{{ PARSER_MODE_LABEL.mineru }}</option>
+                  <option value="pdfjs">{{ PARSER_MODE_LABEL.pdfjs }}</option>
                 </select>
                 <input
                   v-model.number="reparseDpi"
@@ -1249,7 +1251,7 @@ async function handleApproveAndIndex() {
               id="review-rechunk-title"
               class="font-editorial text-[16px] font-semibold text-[var(--ink-primary)]"
             >
-              从 Layout 快照重新切片
+              从版面快照重新切片
             </h2>
             <p class="mt-1 text-[12px] text-[var(--ink-secondary)]">{{ doc.name }}</p>
           </div>
@@ -1280,7 +1282,7 @@ async function handleApproveAndIndex() {
               class="w-full rounded-lg border border-[var(--rule-hairline)] bg-[var(--surface-subtle)] px-2.5 py-2"
             >
               <option v-for="p in PIPELINE_LIST" :key="p" :value="p">
-                {{ PIPELINE_META[p].label }}（{{ p }}）
+                {{ PIPELINE_META[p].label }}
               </option>
             </select>
           </div>
@@ -1293,7 +1295,7 @@ async function handleApproveAndIndex() {
             />
             <span>
               <strong class="block font-medium text-[var(--ink-primary)]">
-                强制覆盖已有人工修订 / 已发布分块（forceOverwrite）
+                强制覆盖已有人工修订 / 已发布分块
               </strong>
               <span class="text-[11px] text-[var(--ink-secondary)]">
                 勾选后将覆盖当前人工修订记录并重新生成质检报告。

@@ -66,10 +66,10 @@ const workspaces = computed<WorkspaceCard[]>(() => [
   {
     to: '/docs',
     routeLabel: '/docs',
-    title: '文档上传与预处理中台',
+    title: '文档管理',
     summary:
-      '支持 PDF、Word、Excel、CSV、Markdown 上传去重与 ACL 权限配置，选择 4 类业务流水线异步解析，实时追踪阶段进度与质量门禁。',
-    capability: 'sha256 去重 · 10 态状态机 · 质检与 Layout 重切片',
+      '支持 PDF、Word、Excel、CSV、Markdown 上传去重与访问权限配置，可按文档类型选择解析方式，查看处理进度与质检结果。',
+    capability: '重复文件检测 · 进度跟踪 · 质检与重新切片',
     icon: 'document',
     primary: false,
   },
@@ -101,7 +101,7 @@ const workspaces = computed<WorkspaceCard[]>(() => [
     <header class="sticky top-0 z-20 border-b border-[var(--rule-hairline)] bg-[var(--surface-panel)]/95 backdrop-blur-sm">
       <div class="mx-auto flex h-[52px] max-w-6xl items-center justify-between gap-3 px-4 sm:px-6">
         <div class="flex items-center gap-2.5">
-          <span class="flex h-8 w-8 items-center justify-center rounded-lg bg-gradient-to-br from-[#4f46e5] to-[#6d28d9] text-white shadow-[0_2px_6px_rgba(79,70,229,0.28)]">
+          <span class="flex h-8 w-8 items-center justify-center rounded-lg bg-[var(--accent-primary)] text-white">
             <AppIcon name="archive" :size="16" />
           </span>
           <div class="leading-tight">
@@ -109,7 +109,7 @@ const workspaces = computed<WorkspaceCard[]>(() => [
               档案情报工作台
             </span>
             <span class="font-mono-data block text-[10px] text-[var(--ink-tertiary)]">
-              RAG Workbench
+              智能知识库
             </span>
           </div>
         </div>
@@ -128,7 +128,7 @@ const workspaces = computed<WorkspaceCard[]>(() => [
             to="/docs"
             class="rounded-full px-3 py-1 text-[var(--ink-secondary)] transition-colors hover:bg-[var(--surface-panel)] hover:text-[var(--accent-primary)]"
           >
-            文档中台
+            文档管理
           </RouterLink>
           <RouterLink
             to="/eval"
@@ -145,7 +145,7 @@ const workspaces = computed<WorkspaceCard[]>(() => [
         <div class="flex flex-wrap items-center gap-2">
           <span class="font-mono-data inline-flex items-center gap-1.5 rounded-full border border-[var(--accent-primary-border)] bg-[var(--accent-primary-soft)] px-3 py-1 text-[11px] font-medium text-[var(--accent-primary)]">
             <span class="h-1.5 w-1.5 rounded-full bg-[var(--accent-primary)]" />
-            Enterprise Knowledge Base &amp; Verifiable RAG
+            系统能力总览
           </span>
           <ArchivalBadge
             v-if="health"
@@ -155,7 +155,7 @@ const workspaces = computed<WorkspaceCard[]>(() => [
             后端 {{ health.status }} · {{ health.mode }} · 已索引 {{ health.indexedChunks }} 块
           </ArchivalBadge>
           <ArchivalBadge v-else-if="healthOffline" tone="neutral" mono>
-            后端探针未连接
+            服务未连接
           </ArchivalBadge>
         </div>
 
@@ -168,7 +168,7 @@ const workspaces = computed<WorkspaceCard[]>(() => [
         <div class="mt-7 flex flex-wrap items-center gap-3">
           <RouterLink
             to="/chat"
-            class="inline-flex items-center gap-2 rounded-xl bg-[var(--accent-primary)] px-4.5 py-2.5 text-[13.5px] font-medium text-white shadow-[0_3px_10px_rgba(79,70,229,0.28)] transition-colors hover:bg-[var(--accent-primary-hover)]"
+            class="inline-flex items-center gap-2 rounded-xl bg-[var(--accent-primary)] px-4.5 py-2.5 text-[13.5px] font-medium text-white shadow-[var(--shadow-card)] transition-colors hover:bg-[var(--accent-primary-hover)]"
           >
             <AppIcon name="chat" :size="15" />
             进入溯源问答
@@ -179,7 +179,7 @@ const workspaces = computed<WorkspaceCard[]>(() => [
             class="inline-flex items-center gap-2 rounded-xl border border-[var(--rule-strong)] bg-[var(--surface-panel)] px-4.5 py-2.5 text-[13.5px] font-medium text-[var(--ink-primary)] shadow-2xs transition-colors hover:border-[var(--accent-primary-border)] hover:bg-[var(--accent-primary-soft)]/40 hover:text-[var(--accent-primary)]"
           >
             <AppIcon name="document" :size="15" />
-            打开文档中台
+            打开文档管理
           </RouterLink>
         </div>
       </section>
@@ -189,7 +189,7 @@ const workspaces = computed<WorkspaceCard[]>(() => [
           v-for="ws in workspaces"
           :key="ws.title"
           :to="ws.to"
-          class="group flex flex-col justify-between rounded-2xl border border-[var(--rule-hairline)] bg-[var(--surface-panel)] p-6 shadow-[var(--shadow-card)] transition-all hover:-translate-y-0.5 hover:border-[var(--accent-primary-border)] hover:shadow-[0_8px_24px_-8px_rgba(79,70,229,0.16)]"
+          class="group flex flex-col justify-between rounded-2xl border border-[var(--rule-hairline)] bg-[var(--surface-panel)] p-6 shadow-[var(--shadow-card)] transition-all hover:-translate-y-0.5 hover:border-[var(--accent-primary-border)]"
         >
           <div>
             <div class="flex items-center justify-between gap-2">

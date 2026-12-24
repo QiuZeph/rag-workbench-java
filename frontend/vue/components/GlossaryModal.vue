@@ -23,7 +23,7 @@ const term = ref('');
 const synonyms = ref('');
 const definition = ref('');
 const contextTags = ref('');
-const domain = ref('设备维护');
+const domain = ref('电商运营');
 const usageExample = ref('');
 const saving = ref(false);
 
@@ -232,7 +232,7 @@ async function handleCreate() {
               v-model="term"
               type="text"
               required
-              placeholder="如：变频器"
+              placeholder="如：技术服务费"
               class="w-full rounded-lg border border-[var(--rule-hairline)] bg-[var(--surface-panel)] px-2.5 py-1.5 text-[var(--ink-primary)] focus:border-[var(--accent-primary)] focus:outline-none"
             />
           </div>
@@ -243,7 +243,7 @@ async function handleCreate() {
               v-model="domain"
               type="text"
               required
-              placeholder="如：设备维护"
+              placeholder="如：电商运营"
               class="w-full rounded-lg border border-[var(--rule-hairline)] bg-[var(--surface-panel)] px-2.5 py-1.5 text-[var(--ink-primary)] focus:border-[var(--accent-primary)] focus:outline-none"
             />
           </div>
@@ -255,7 +255,7 @@ async function handleCreate() {
             <input
               v-model="synonyms"
               type="text"
-              placeholder="如：VFD, 变频模块, 变频驱动"
+              placeholder="如：类目佣金, 平台扣点, 抽佣"
               class="w-full rounded-lg border border-[var(--rule-hairline)] bg-[var(--surface-panel)] px-2.5 py-1.5 text-[var(--ink-primary)] focus:border-[var(--accent-primary)] focus:outline-none"
             />
           </div>
@@ -278,7 +278,7 @@ async function handleCreate() {
             <input
               v-model="contextTags"
               type="text"
-              placeholder="如：电机, 控制柜"
+              placeholder="如：费率, 类目, 结算"
               class="w-full rounded-lg border border-[var(--rule-hairline)] bg-[var(--surface-panel)] px-2.5 py-1.5 text-[var(--ink-primary)] focus:border-[var(--accent-primary)] focus:outline-none"
             />
           </div>
@@ -288,7 +288,7 @@ async function handleCreate() {
             <input
               v-model="usageExample"
               type="text"
-              placeholder="如：检查变频器散热风扇。"
+              placeholder="如：查询数码家电类目的技术服务费率。"
               class="w-full rounded-lg border border-[var(--rule-hairline)] bg-[var(--surface-panel)] px-2.5 py-1.5 text-[var(--ink-primary)] focus:border-[var(--accent-primary)] focus:outline-none"
             />
           </div>

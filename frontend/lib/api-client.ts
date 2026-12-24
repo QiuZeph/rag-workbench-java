@@ -132,8 +132,17 @@ async function parseError(res: Response): Promise<ApiClientError> {
   return new ApiClientError(res.status, 'HTTP_ERROR', fallbackMessage, res.status >= 500);
 }
 
+export async function fetchBackend(url: string, init?: RequestInit): Promise<Response> {
+  try {
+    return await fetch(url, init);
+  } catch (error) {
+    if (init?.signal?.aborted || !(error instanceof TypeError)) throw error;
+    throw new ApiClientError(0, 'NETWORK_ERROR', '连接后端服务失败，请稍后重试', true);
+  }
+}
+
 async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(url, {
+  const res = await fetchBackend(url, {
     cache: 'no-store',
     ...init,
     headers: {
@@ -696,7 +705,7 @@ export async function streamChat(
     ...rest,
     ...sanitizeFilters({ accessRole, department, headingPath, bypassCache }),
   };
-  const res = await fetch('/api/chat', {
+  const res = await fetchBackend('/api/chat', {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',

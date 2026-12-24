@@ -13,6 +13,7 @@ import com.ragworkbench.provider.LlmCompletionRequest.Message;
 import com.ragworkbench.provider.LlmCompletionRequest.Tier;
 import com.ragworkbench.retrieve.HybridRetrievalService;
 import com.ragworkbench.retrieve.RetrievalOptions;
+import com.ragworkbench.retrieve.QueryRouter;
 import com.ragworkbench.shared.AccessPolicy;
 import com.ragworkbench.storage.cache.DistributedLock;
 import com.ragworkbench.storage.repo.Repository;
@@ -348,10 +349,15 @@ public class ChatService {
                     previous, accessScope, 0, List.of()));
         }
         var retainedDependencies = historyValid ? historical : List.<SourceDependency>of();
-        var state = SessionStateResolver.resolveState(previous, request, gateway, cancel, null, true, sessionFilters);
+        var route = QueryRouter.ruleRoute(request.question());
+        boolean greeting = properties.mode() == RagMode.MOCK && route != null && route.intent() == RouteIntent.CHITCHAT;
+        var state = greeting
+                ? new SessionState(previous.sessionId(), previous.turns(), request.question(), previous.entities(),
+                        sessionFilters, previous.lastCitations(), previous.hydeCache())
+                : SessionStateResolver.resolveState(previous, request, gateway, cancel, null, true, sessionFilters);
         ChatMode effectiveMode = validateMode(request.mode(), request.fastMode());
         String degradeNotice = null;
-        if (effectiveMode == ChatMode.DEEP) {
+        if (effectiveMode == ChatMode.DEEP && !greeting) {
             String history = SessionStateResolver.previousSummary(previous);
             var outcome = agentic.execute(request.question(), state.resolvedQuery(), filters, state.filters().docIds(),
                     retainedDependencies, request.bypassCache(), request.enableSemanticVerify(), history, true, emit, cancel);
@@ -404,7 +410,12 @@ public class ChatService {
         cancel.throwIfCancelled();
         boolean chitchat = debug.route().intent() == RouteIntent.CHITCHAT;
         var level = chitchat ? EvidenceLevel.NORMAL : verifier.evidenceLevel(debug.finalTop(), properties.evidence());
-        var sources = selectSources(debug.finalTop(), level);
+        var selected = selectSources(debug.finalTop(), level);
+        if (properties.mode() == RagMode.MOCK && !selected.isEmpty() && DemoEvidence.isSeeded(selected.getFirst())
+                && DemoEvidence.answer(state.resolvedQuery(), selected).isBlank()) {
+            level = EvidenceLevel.REFUSED;
+        }
+        var sources = level == EvidenceLevel.REFUSED ? List.<RetrieveHit>of() : selected;
         var displayHits = level == EvidenceLevel.REFUSED ? debug.finalTop().stream().limit(3).toList() : debug.finalTop();
         verifySourcesAuthorized(displayHits, filters, explicitDocIds, cancel, retainedDependencies);
         emit.accept(new ChatEvent.Meta(debug.route(), state.resolvedQuery(), debug.termHits(), debug.hydeDoc(),
@@ -721,6 +732,7 @@ public class ChatService {
     static String mockAnswer(String query, List<RetrieveHit> hits) {
         if (hits.isEmpty()) return "";
         var hit = hits.getFirst();
+        if (DemoEvidence.isSeeded(hit)) return DemoEvidence.answer(query, hits);
         if (hit.kind() == ChunkKind.TABLE) {
             var best = hit.snippet().lines().filter(line -> line.startsWith("|")).skip(2)
                     .sorted(Comparator.comparingDouble((String row) -> RerankClient.termCoverage(query, row)).reversed()).findFirst();

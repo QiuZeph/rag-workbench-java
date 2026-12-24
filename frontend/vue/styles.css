@@ -3,42 +3,37 @@
 
 :root {
   /* Bright Enterprise KB Surfaces (cool light neutral) */
-  --surface-canvas: #f6f7fb;
+  --surface-canvas: #f7f8fa;
   --surface-panel: #ffffff;
-  --surface-subtle: #f9fafd;
-  --surface-recessed: #eef0f6;
-  --surface-hover: #f2f4fa;
+  --surface-subtle: #f1f4f8;
+  --surface-recessed: #e9eef4;
+  --surface-hover: #e8eef5;
 
   /* Typography Ink Hierarchy */
-  --ink-primary: #141824;
-  --ink-secondary: #4b5568;
-  --ink-tertiary: #7b8498;
+  --ink-primary: #162536;
+  --ink-secondary: #44566a;
+  --ink-tertiary: #5c6e82;
 
   /* Fine Structural Hairlines */
-  --rule-hairline: #e4e7f0;
-  --rule-strong: #cdd3e3;
+  --rule-hairline: #e2e8f0;
+  --rule-strong: #cbd5e1;
 
-  /* Restrained Blue-Violet Brand Accent */
-  --accent-primary: #4f46e5;
-  --accent-primary-hover: #4338ca;
-  --accent-primary-soft: #eef0ff;
-  --accent-primary-fill: rgba(79, 70, 229, 0.16);
-  --accent-primary-border: #c7d2fe;
-  --accent-violet: #6d28d9;
-
-  /* Legacy alias tokens mapped cleanly to brand accent */
-  --accent-amber: #4f46e5;
-  --accent-amber-soft: #eef0ff;
-  --accent-amber-fill: rgba(79, 70, 229, 0.16);
-  --accent-amber-border: #4f46e5;
+  /* Steel blue */
+  --accent-primary: #25578a;
+  --accent-primary-hover: #1e4976;
+  --accent-primary-soft: #edf3f9;
+  --accent-primary-fill: rgba(37, 87, 138, 0.16);
+  --accent-primary-border: #c5d8ea;
+  --bubble-user: #e8f0f8;
+  --bubble-ink: #14263a;
 
   /* Crisp Semantic Status Palette */
   --status-verified: #047857;
   --status-verified-bg: #ecfdf5;
   --status-verified-border: #a7f3d0;
-  --status-reference: #1d4ed8;
-  --status-reference-bg: #eff6ff;
-  --status-reference-border: #bfdbfe;
+  --status-reference: var(--accent-primary);
+  --status-reference-bg: var(--accent-primary-soft);
+  --status-reference-border: var(--accent-primary-border);
   --status-warn: #b45309;
   --status-warn-bg: #fffbeb;
   --status-warn-border: #fde68a;
@@ -122,18 +117,16 @@
 
 /* Subtle top-of-page brand surface wash for hero / empty states */
 .kb-hero-wash {
-  background-image:
-    radial-gradient(48rem 22rem at 18% -12%, rgba(79, 70, 229, 0.08), transparent 62%),
-    radial-gradient(36rem 18rem at 86% -8%, rgba(109, 40, 217, 0.06), transparent 60%);
+  background: linear-gradient(var(--accent-primary-soft), transparent 18rem);
 }
 
 /* PDF Citation BBox Highlight */
 @keyframes bbox-reveal {
   0% {
-    box-shadow: 0 0 0 5px rgba(79, 70, 229, 0.32);
+    box-shadow: 0 0 0 5px rgba(37, 87, 138, 0.32);
   }
   100% {
-    box-shadow: 0 0 0 0 rgba(79, 70, 229, 0);
+    box-shadow: 0 0 0 0 rgba(37, 87, 138, 0);
   }
 }
 

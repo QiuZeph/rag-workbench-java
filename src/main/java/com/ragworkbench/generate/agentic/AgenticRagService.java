@@ -8,6 +8,7 @@ import com.ragworkbench.error.RagException;
 import com.ragworkbench.generate.AnswerVerifier;
 import com.ragworkbench.generate.ChatService;
 import com.ragworkbench.generate.TableEvidenceGuard;
+import com.ragworkbench.generate.DemoEvidence;
 import com.ragworkbench.generate.agentic.AgenticModels.*;
 import com.ragworkbench.provider.*;
 import com.ragworkbench.provider.LlmCompletionRequest.Message;
@@ -2561,7 +2562,7 @@ public class AgenticRagService {
             for (String rawCell : cells) {
                 String c = rawCell.strip();
                 if (c.isEmpty()) continue;
-                if (c.matches("\\d+(?:\\.\\d+)?(?:\\s*(?:元|%|天|小时|个月|年|kg|g|ml|cm|mm))?")) {
+                if (c.matches("\\d+(?:\\.\\d+)?(?:\\s*(?:元|%|天|小时|个月|年|kg|g|ml|cm|mm|kW|days?))?")) {
                     hasPureNumeric = true;
                     break;
                 }
@@ -3002,6 +3003,34 @@ public class AgenticRagService {
                 .distinct()
                 .limit(properties.maxSubQuestions())
                 .toList();
+        if (ragProperties.mode() == RagMode.MOCK && parts.size() == 1) {
+            var models = DemoEvidence.models(parts.getFirst());
+            if (models.size() > 1 && models.size() <= properties.maxSubQuestions()
+                    && question.matches(".*(?:对比|比较|分别|区别).*")
+                    && !TableEvidenceGuard.hasAnyGlobalTableExtremumClause(question)) {
+                boolean ecommerce = models.stream().allMatch(DemoEvidence::isEcommerceEntity);
+                if (ecommerce && question.matches(".*(?:佣金|费率|服务费|发货|时效|履约).*")) {
+                    String fields = question.matches(".*(?:佣金|费率|服务费).*") && !question.matches(".*(?:发货|时效|履约).*")
+                            ? "佣金费率"
+                            : question.matches(".*(?:发货|时效|履约).*") && !question.matches(".*(?:佣金|费率|服务费).*")
+                                    ? "发货时效"
+                                    : "佣金费率和发货时效";
+                    parts = models.stream().map(code -> code + " 的" + fields).toList();
+                } else if (ecommerce && question.matches(".*(?:保证金|押金|年费).*")) {
+                    parts = models.stream().map(code -> code + " 的类目保证金和年费返还标准").toList();
+                } else if (!ecommerce && question.matches(".*(?:功率|周期|参数|规格).*")) {
+                    String fields = question.contains("功率") && !question.contains("周期") ? "额定功率"
+                            : question.contains("周期") && !question.contains("功率") ? "检查周期" : "额定功率和检查周期";
+                    parts = models.stream().map(model -> model + " 的" + fields).toList();
+                }
+            } else if (question.matches(".*(?:七天|7天|无理由).*") && question.matches(".*(?:运费险|理赔|退货运费).*")) {
+                parts = List.of("七天无理由退货规则", "退货运费险如何理赔");
+            } else if (question.matches(".*(?:结算|账期|回款).*") && question.matches(".*(?:对账|开票|账单).*")) {
+                parts = List.of("商家结算周期与账期", "平台对账与开票时间");
+            } else if (question.matches(".*(?:价保|价格保护|最低价).*") && question.matches(".*(?:跨店满减|满减|叠加).*")) {
+                parts = List.of("大促价格保护与最低价校验规则", "跨店满减与优惠券叠加顺序");
+            }
+        }
         if (parts.isEmpty()) {
             parts = List.of(question == null || question.isBlank() ? "核心问题" : question.strip());
         }
@@ -3031,6 +3060,7 @@ public class AgenticRagService {
             var candidates = slot.evidenceIds().stream()
                     .map(viewById::get)
                     .filter(Objects::nonNull)
+                    .filter(e -> ragProperties.mode() != RagMode.MOCK || DemoEvidence.supports(slot.factQuestion(), e.hit()))
                     .sorted(Comparator.comparingDouble((EvidenceEntry e) -> RerankClient.termCoverage(slot.factQuestion(), e.content())).reversed())
                     .toList();
             if (candidates.isEmpty()) {
