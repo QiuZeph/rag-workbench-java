@@ -14,20 +14,21 @@
 ## 整体链路
 
 ```mermaid
-flowchart TD
-    subgraph 入库与预处理流水线
-        D["上传文档 (PDF / DOCX / XLSX / MD)"] --> MQ["RocketMQ 异步解析队列"]
-        MQ --> PR["按页分流解析 (PDFBox 原生表格 / MinerU / 局部 VLM)"]
-        PR --> LJ["阅读顺序重排 + 跨页表合并 + 落盘 Layout JSON 快照"]
-        LJ --> QC["结构化切片 + 四维自动质检 (ERROR / REVIEW / WARNING)"]
-        QC -->|"常规无风险自动放行 / 风险或高敏文档进 Vue 3 审核台"| IDX["增量向量化 + ES & Milvus 双写 + 版本原子切换"]
+flowchart TB
+    subgraph Ingest["入库与预处理流水线"]
+        direction LR
+        D["上传文档 (PDF / DOCX / XLSX / MD)"] --> MQ["RocketMQ 异步削峰"]
+        MQ --> PR["按页分流 (PDFBox / MinerU / VLM)"]
+        PR --> QC["结构化切片 + 四维质检 / 审核台"]
+        QC --> IDX["ES & Milvus 双写 + 版本切换"]
     end
 
-    subgraph 在线检索与多轮问答
-        Q["用户提问 (Web 工作台 / MCP)"] --> RT["问题路由 (规则预判 + 轻量模型 + 按需 HyDE)"]
-        RT --> HR["ES BM25 + Milvus 向量召回 -> RRF 融合 -> Rerank -> 父块回补"]
-        HR -->|"简单单跳问题"| VF["二次权限/版本复核 + 引用与数值算式校验 + 流式输出"]
-        HR -->|"复杂多跳/对比问题 (Agentic Deep)"| AG["Java 状态机: 拆子问题槽位 -> 并发检索 -> 缺证定向改写补检 -> 冲突条款并列"]
+    subgraph Query["在线检索与多轮问答"]
+        direction LR
+        Q["用户提问 (Web / MCP)"] --> RT["问题路由 + 按需 HyDE"]
+        RT --> HR["BM25 + 向量 -> RRF -> Rerank -> 父块"]
+        HR -->|"简单单跳"| VF["权限/版本复核 + 引用数值校验"]
+        HR -->|"复杂多跳 (Deep)"| AG["Java 状态机 (拆槽 / 并发检 / 补检)"]
         AG --> VF
     end
 
@@ -57,7 +58,7 @@ flowchart TD
 | `src/main/java/com/ragworkbench/` | Java 后端源码（`ingest` 解析切分与质检、`retrieve` 路由与混检精排、`generate` 基础与 Agentic 多轮问答、`mcp` 工具服务、`eval` 消融评测、`storage` 存储与队列协调） |
 | `src/test/java/com/ragworkbench/` | JUnit 5 离线单测与集成回归测试（表格提取、检索、数值与引用核验、权限隔离、状态机一致性等） |
 | `frontend/` | **Vue 3 前端工作台**（流式溯源问答、文档管理、PDF 原页坐标联动审核台、评测看板），详见 [前端说明](./frontend/README.md) |
-| `eval/` & `evaluation/` | 48 题 B0–B5 检索消融数据集、Python RAGAS/DeepEval 评测脚本、短问题 HyDE 对照及真实 PDF 表格结构严格核验工程，详见 [评测说明](./evaluation/README.md) |
+| `eval/` & `evaluation/` | 48 题 B0–B5 检索消融数据集、100 题电商分集评测集（开发/验证/留出）、Python RAGAS/DeepEval 评测脚本及真实 PDF 表格结构严格核验工程，详见 [评测说明](./evaluation/README.md) |
 | `deploy/` | 本地中间件 Docker Compose 与反向代理配置 |
 | `docs/` | [预处理质检与 Agentic 架构说明](./docs/agentic-and-preprocess-upgrade.md)、[真实 PDF 表格结构评测报告](./docs/pdf-table-structure-eval.md)、[证据核验与表格范围边界](./docs/evidence-boundaries.md)、[多并发检索与缓存压测报告](./docs/rag-concurrency-benchmark.md) |
 | `scripts/` | [多并发检索与缓存压测脚本](./scripts/benchmark-rag-concurrency.mjs) |
@@ -70,9 +71,9 @@ flowchart TD
 默认配置（`RAG_MODE=mock`）使用内存存储与确定性模拟模型启动，装好 **Java 21 + Maven 3.9+** 和 **Node.js 20+（含 pnpm）** 即可直接跑通前后端全流程：
 
 ```powershell
-# 终端 1：打包并启动 Java 后端（监听 http://127.0.0.1:8080，自动加载演示文档）
+# 终端 1：打包并启动 Java 后端（监听 http://127.0.0.1:8080，自动加载电商演示文档与评测看板）
 mvn -B package -DskipTests
-java -jar target/rag-workbench-java-0.1.0-SNAPSHOT.jar --rag.seed-demo=true
+java -jar target/rag-workbench-java-0.1.0-SNAPSHOT.jar --rag.seed-demo=true --rag.demo-profile=ecommerce
 ```
 
 ```powershell
